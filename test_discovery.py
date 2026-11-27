@@ -14,6 +14,7 @@ Run:  PYTHONPATH=. python3 test_discovery.py
 import time
 
 from bacnet import encoding as enc
+from bacnet import netinfo
 from bacnet.client import BacnetClient
 from bacnet.simulator import BacnetSimulator
 from server import instance_in_ranges, parse_instance_ranges
@@ -130,10 +131,34 @@ def test_live_scan():
         client.close()
 
 
+def test_netinfo():
+    """Adapter enumeration drives the directed-broadcast destinations."""
+    print("\nAdapter enumeration")
+    adapters = netinfo.list_adapters()
+    check("adapters enumerated", isinstance(adapters, list))
+    check("loopback excluded", all(not a["loopback"] for a in adapters))
+    for adapter in adapters:
+        check(f"{adapter['ip']} has a netmask", bool(adapter["netmask"]))
+        check(f"{adapter['ip']} prefix in range", 0 < adapter["prefix"] <= 32,
+              adapter["prefix"])
+        # broadcast must be the top address of the adapter's own subnet
+        check(f"{adapter['ip']} broadcast is subnet top",
+              adapter["broadcast"].rsplit(".", 1)[0] ==
+              adapter["network"].rsplit(".", 1)[0] or adapter["prefix"] < 24,
+              f"{adapter['network']}/{adapter['prefix']} -> {adapter['broadcast']}")
+    broadcasts = netinfo.directed_broadcasts(adapters)
+    check("directed broadcasts unique", len(broadcasts) == len(set(broadcasts)))
+    check("limited broadcast never used as directed",
+          "255.255.255.255" not in broadcasts)
+    check("find_adapter round-trips", (not adapters) or
+          netinfo.find_adapter(adapters[0]["ip"]) is not None)
+
+
 def main():
     test_parser()
     test_encoding()
     test_live_scan()
+    test_netinfo()
     print(f"\n{PASS} passed, {FAIL} failed")
     return 1 if FAIL else 0
 

@@ -10,6 +10,7 @@ from typing import Optional
 from flask import Flask, jsonify, request, send_from_directory
 
 from bacnet import BacnetClient, BacnetSimulator, MstpClient, MstpTransport
+from bacnet import netinfo
 from bacnet.client import DEMO_PORT
 from bacnet.constants import (
     OBJECT_SHORT, OBJECT_TYPES, PROPERTIES, SEGMENTATION, SYSTEM_STATUS, UNITS,
@@ -17,7 +18,7 @@ from bacnet.constants import (
 )
 
 APP_NAME = "bacpro"
-APP_VERSION = "1.1.0"
+APP_VERSION = "1.1.1"
 
 
 def _static_dir() -> str:
@@ -520,6 +521,24 @@ def api_simulator_stop():
     return jsonify({"running": simulator.running})
 
 
+@app.route("/api/interfaces")
+def api_interfaces():
+    """The PC's IPv4 adapters, so the operator can pick the BACnet VLAN.
+
+    A commissioning laptop is usually on several networks at once (wired to the
+    plant, Wi-Fi to the office, VPN to head office).  The OS sends a limited
+    broadcast out of whichever one owns the default route, which is often not
+    the BACnet subnet -- so we expose the list and let the operator choose.
+    """
+    adapters = netinfo.list_adapters()
+    return jsonify({
+        "adapters": adapters,
+        "broadcasts": netinfo.directed_broadcasts(adapters),
+        "bound_ip": ip_client.local_ip or "",
+        "local_port": ip_client.local_port,
+    })
+
+
 @app.route("/api/discover")
 def api_discover():
     timeout = min(max(float(request.args.get("timeout", 3)), 1.0), 15.0)
@@ -542,8 +561,15 @@ def api_discover():
         addresses = [iam["mac"] for iam in found]
     else:
         targets = parse_targets(request.args.get("targets", ""))
+        iface = request.args.get("iface", "").strip()
+        if iface:
+            ip_client.set_local_ip(iface)
+        extra = [addr for addr in
+                 (a.strip() for a in request.args.get("broadcasts", "").split(","))
+                 if addr]
         try:
-            found = ip_client.who_is(targets=targets, ranges=ranges, timeout=timeout)
+            found = ip_client.who_is(targets=targets, ranges=ranges, timeout=timeout,
+                                     broadcasts=extra or None)
         except Exception as exc:  # noqa: BLE001
             return jsonify({"error": str(exc)}), 502
         if ranges:

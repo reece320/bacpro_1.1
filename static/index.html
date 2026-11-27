@@ -5,7 +5,7 @@
 <meta name="viewport" content="width=device-width, initial-scale=1">
 <title>bacpro — BACnet Commissioning</title>
 <link rel="icon" href="favicon.svg">
-<link rel="stylesheet" href="styles.css?v=14">
+<link rel="stylesheet" href="styles.css?v=15">
 </head>
 <body>
 <svg width="0" height="0" style="position:absolute" aria-hidden="true">
@@ -70,7 +70,7 @@
       <svg class="ico"><use href="#i-network"></use></svg><span>Network</span>
     </button>
     <div class="rail-spacer"></div>
-    <div class="rail-foot">v1.1</div>
+    <div class="rail-foot">v1.1.1</div>
   </nav>
 
   <aside class="sidebar">
@@ -89,6 +89,11 @@
         <span>Device ID <em>single or range</em></span>
         <input id="instanceInput" placeholder="1001  or  1001-1050" autocomplete="off">
       </label>
+      <label class="field">
+        <span>Network adapter <em>this PC</em></span>
+        <select id="ifaceSelect"><option value="">All adapters</option></select>
+      </label>
+      <div class="iface-note" id="ifaceNote">Broadcasting on every local subnet</div>
       <label class="field">
         <span>Directed targets <em>optional</em></span>
         <input id="targetsInput" placeholder="192.168.1.10, 10.0.5.255:47808" autocomplete="off">
@@ -174,6 +179,6 @@
   <span id="statusUpdated">Not scanned yet</span>
 </footer>
 
-<script src="app.js?v=19"></script>
+<script src="app.js?v=20"></script>
 </body>
 </html>

@@ -29,6 +29,7 @@
   const POLL_MS = 4000;
 
   const state = {
+    iface: "",               // local adapter IP to bind the Who-Is socket to
     transport: "ip",
     devices: [],
     selected: null,          // { address, instance, device }
@@ -214,6 +215,47 @@
   }
 
   /* --------------------------------------------------------------- discovery */
+  /* Which NIC the Who-Is leaves by.  A site laptop is usually on several
+     networks at once, and 255.255.255.255 only reaches the default route's
+     subnet -- so the adapter is selectable and every adapter's directed
+     broadcast is targeted as well. */
+  async function loadInterfaces() {
+    try {
+      const data = await api("/api/interfaces");
+      state.adapters = data.adapters || [];
+      state.broadcasts = data.broadcasts || [];
+      const sel = $("#ifaceSelect");
+      if (!sel) return;
+      const current = state.iface || "";
+      sel.innerHTML = '<option value="">All adapters</option>' +
+        state.adapters.map((a) =>
+          `<option value="${esc(a.ip)}">${esc(a.name)} \u2014 ${esc(a.ip)}/${a.prefix}` +
+          (a.up ? "" : " (down)") + "</option>").join("");
+      sel.value = state.adapters.some((a) => a.ip === current) ? current : "";
+      state.iface = sel.value;
+      syncIfaceNote();
+    } catch (err) {
+      /* an interface list is a nicety -- never block a scan on it */
+    }
+  }
+
+  function syncIfaceNote() {
+    const note = $("#ifaceNote");
+    if (!note) return;
+    const chosen = (state.adapters || []).find((a) => a.ip === state.iface);
+    if (chosen) {
+      note.textContent = `Sending from ${chosen.ip} \u00b7 directed broadcast ${chosen.broadcast}`;
+      note.classList.add("pinned");
+    } else {
+      const list = (state.broadcasts || []).join(", ");
+      note.textContent = list
+        ? `Broadcasting on every local subnet: ${list}`
+        : "Broadcasting on every local subnet";
+      note.classList.remove("pinned");
+    }
+  }
+
+
   async function discover() {
     const btn = $("#scanBtn");
     btn.disabled = true;
@@ -227,6 +269,7 @@
         timeout: $("#timeoutSelect").value,
         targets: $("#targetsInput").value.trim(),
         instances,
+        iface: state.iface || "",
       });
       const data = await api("/api/discover?" + params.toString());
       state.devices = data.devices || [];
@@ -2327,6 +2370,13 @@
       if (state.selected) loadDevice(true);
       else discover();
     });
+    const ifaceSel = $("#ifaceSelect");
+    if (ifaceSel) {
+      ifaceSel.addEventListener("change", () => {
+        state.iface = ifaceSel.value;
+        syncIfaceNote();
+      });
+    }
     $("#mstpBtn").addEventListener("click", () => {
       const connected = state.status && state.status.mstp && state.status.mstp.connected;
       if (connected) disconnectMstp();
@@ -2361,6 +2411,7 @@
     refreshStatus();
     loadAudit();
     loadPorts();
+    loadInterfaces();
     setInterval(() => {
       if (state.live && state.selected && state.view === "devices") loadDevice(false);
     }, POLL_MS);

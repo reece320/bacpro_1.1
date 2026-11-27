@@ -15,6 +15,7 @@ import time
 from typing import Iterable, Optional
 
 from . import encoding as enc
+from . import netinfo
 
 BVLC_TYPE = 0x81
 BVLC_RESULT = 0x00
@@ -96,20 +97,11 @@ class BacnetTimeout(BacnetError):
 
 class BacnetClient:
     def __init__(self, port: int = DEFAULT_PORT, timeout: float = 4.0,
-                 demo_target: bool = True):
+                 demo_target: bool = True, local_ip: str = ""):
         self.timeout = timeout
         self.demo_target = demo_target
-        self.sock = socket.socket(socket.AF_INET, socket.SOCK_DGRAM)
-        self.sock.setsockopt(socket.SOL_SOCKET, socket.SO_REUSEADDR, 1)
-        self.sock.setsockopt(socket.SOL_SOCKET, socket.SO_BROADCAST, 1)
-        self.local_port = port
-        try:
-            self.sock.bind(("0.0.0.0", port))
-        except OSError:
-            # Port already taken (another BACnet tool?) fall back to ephemeral.
-            self.sock.bind(("0.0.0.0", 0))
-            self.local_port = self.sock.getsockname()[1]
-        self.sock.settimeout(0.25)
+        self.local_ip = local_ip or ""
+        self.sock = self._make_socket(self.local_ip, port)
 
         self._pending: dict[int, dict] = {}
         self._pending_lock = threading.Lock()
@@ -127,6 +119,47 @@ class BacnetClient:
     # ------------------------------------------------------------------
     # Lifecycle
     # ------------------------------------------------------------------
+    def _make_socket(self, local_ip: str, port: int):
+        """Bind a UDP socket to one adapter (or all of them when local_ip is '').
+
+        Binding to a specific adapter matters: an unbound socket sends
+        255.255.255.255 out of whichever NIC owns the default route, which on a
+        site laptop is frequently the Wi-Fi card or a VPN, not the BACnet VLAN.
+        """
+        sock = socket.socket(socket.AF_INET, socket.SOCK_DGRAM)
+        sock.setsockopt(socket.SOL_SOCKET, socket.SO_REUSEADDR, 1)
+        sock.setsockopt(socket.SOL_SOCKET, socket.SO_BROADCAST, 1)
+        bind_ip = local_ip or "0.0.0.0"
+        try:
+            sock.bind((bind_ip, port))
+        except OSError:
+            if bind_ip != "0.0.0.0":
+                # The chosen adapter cannot own 47808 -- fall back to any.
+                try:
+                    sock.bind(("0.0.0.0", port))
+                except OSError:
+                    sock.bind(("0.0.0.0", 0))
+            else:
+                # Port already taken (another BACnet tool?) fall back to ephemeral.
+                sock.bind(("0.0.0.0", 0))
+        sock.settimeout(0.25)
+        self.local_port = sock.getsockname()[1]
+        return sock
+
+    def set_local_ip(self, local_ip: str) -> int:
+        """Re-bind the client to a different adapter.  Returns the bound port."""
+        local_ip = local_ip or ""
+        if local_ip == self.local_ip:
+            return self.local_port
+        old = self.sock
+        self.local_ip = local_ip
+        self.sock = self._make_socket(local_ip, DEFAULT_PORT)
+        try:
+            old.close()
+        except OSError:
+            pass
+        return self.local_port
+
     def close(self):
         self._running = False
         try:
@@ -174,12 +207,17 @@ class BacnetClient:
     # ------------------------------------------------------------------
     def _recv_loop(self):
         while self._running:
+            sock = self.sock
             try:
-                data, addr = self.sock.recvfrom(8192)
+                data, addr = sock.recvfrom(8192)
             except socket.timeout:
                 continue
             except OSError:
-                break
+                # A rebind closes the old socket under us; keep serving the new one.
+                if not self._running:
+                    break
+                time.sleep(0.02)
+                continue
             try:
                 self._handle_frame(data, addr)
             except Exception:
@@ -403,7 +441,9 @@ class BacnetClient:
     def who_is(self, targets: Optional[Iterable[tuple]] = None,
                low: Optional[int] = None, high: Optional[int] = None,
                ranges: Optional[Iterable[tuple]] = None,
-               timeout: Optional[float] = None) -> list[dict]:
+               timeout: Optional[float] = None,
+               broadcasts: Optional[Iterable[str]] = None,
+               auto_broadcast: bool = True) -> list[dict]:
         """Send Who-Is and collect I-Am replies.
 
         ``ranges`` is a list of inclusive (low, high) device-instance ranges.
@@ -436,8 +476,16 @@ class BacnetClient:
         if self.demo_target:
             destinations.append(("127.0.0.1", DEMO_PORT))
         destinations.append(("255.255.255.255", DEFAULT_PORT))
-        # Common directed broadcast on a /24 lab network
-        destinations.append(("192.168.1.255", DEFAULT_PORT))
+        # Directed (subnet) broadcasts.  A limited broadcast is dropped by most
+        # routers and by plenty of managed switches, so every adapter's own
+        # broadcast address gets its own copy of the Who-Is.
+        auto = netinfo.directed_broadcasts() if auto_broadcast else []
+        for addr in list(broadcasts or []) + auto:
+            if not addr:
+                continue
+            destination = (addr, DEFAULT_PORT)
+            if destination not in destinations:
+                destinations.append(destination)
 
         with self._iam_lock:
             self._iams.clear()

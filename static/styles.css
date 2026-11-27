@@ -517,3 +517,13 @@ table.reg td.bool-off { color: var(--ink-3); }
 table.reg.traffic td { font-family: var(--mono); font-size: 10.5px; white-space: nowrap; }
 table.reg.traffic td.num { font-family: inherit; }
 table.reg.traffic td.err { color: var(--red-dark); font-weight: 600; font-family: inherit; }
+
+/* Adapter note under the network-adapter picker */
+.iface-note {
+  margin: -4px 0 10px;
+  font-size: 10.5px;
+  line-height: 1.45;
+  color: var(--ink-3);
+  padding-left: 2px;
+}
+.iface-note.pinned { color: var(--teal); font-weight: 500; }

@@ -144,13 +144,23 @@ signing the binary resolves this.
    answers only if its instance falls inside the window. This is the fastest way to
    find one known device on a busy network, and it also works over MS/TP, where the
    range is applied to the I-Am replies.
-4. Leave **Directed targets** blank for a normal broadcast Who-Is, or enter specific
+4. Check **Network adapter**. This is the NIC the Who-Is leaves by, and it matters
+   more than anything else on this page. A commissioning laptop is usually on three
+   networks at once — wired to the plant, Wi-Fi to the office, VPN to head office —
+   and `255.255.255.255` only reaches whichever one owns the default route. If that is
+   the Wi-Fi card, the BACnet devices never see the broadcast and you get zero results
+   on a network that is perfectly healthy. Pick the adapter whose subnet matches the
+   site, and bacpro binds its socket to that IP and sends to that subnet's *directed*
+   broadcast (the line underneath shows it, e.g. `Sending from 10.20.30.5 · directed
+   broadcast 10.20.31.255`). Left on **All adapters**, bacpro sends to every local
+   subnet's directed broadcast, which is the right default on a single-homed laptop.
+5. Leave **Directed targets** blank for a normal broadcast Who-Is, or enter specific
    addresses for routed networks:
    - `192.168.1.10` — a single device
    - `192.168.1.255` — a subnet broadcast
    - `10.0.5.20:47808` — a specific address and port
    - Multiple entries separated by commas or spaces.
-5. Pick a **Who-Is timeout** (2 s is fine on a flat LAN; 5–8 s for large or routed
+6. Pick a **Who-Is timeout** (2 s is fine on a flat LAN; 5–8 s for large or routed
    networks) and press **Scan**.
 
 Every device that answers I-Am appears in the station list with its instance number,
@@ -162,6 +172,31 @@ of a name (`vav`), a vendor, or an address (`192.168.1.10`). The counter switche
 > **UDP port:** bacpro binds to UDP **47808** (the standard BACnet port) for its client
 > socket. If another BACnet tool is already running on your laptop, close it first, or
 > expect discovery to be one-sided.
+
+### Why a scan can come back empty
+
+Work down this list — it is ordered by how often each one is the actual cause.
+
+1. **Wrong adapter.** See step 4 above. If the laptop is wired to the plant *and* on
+   Wi-Fi, the default route is usually Wi-Fi, so a limited broadcast never touches the
+   BACnet VLAN. Pick the adapter explicitly.
+2. **Windows Firewall.** The first time bacpro binds UDP 47808 Windows pops a prompt;
+   if it was dismissed or the machine is on a domain policy, inbound UDP 47808 is
+   silently dropped and no I-Am ever arrives. Allow `bacpro.exe` on the *private* and
+   *domain* profiles, or add an inbound rule for UDP 47808.
+3. **Wrong subnet.** If the site is `10.20.30.0/22` and the laptop is on `10.20.30.0/24`,
+   the directed broadcast `10.20.31.255` is not on-link for you. Put the device IPs in
+   **Directed targets** instead — unicast Who-Is still works across a router.
+4. **Managed switch dropping broadcasts.** Plenty of plant switches have broadcast
+   storm control or `no ip directed-broadcast`. Unicast targets or a BBMD get around it.
+5. **Devices on another subnet.** Broadcasts do not cross routers, full stop. Register
+   with the site BBMD as a foreign device (section 7), or list the IPs.
+6. **A device with a duplicate instance or a stale ARP entry.** Rare, but two devices
+   claiming the same instance will both answer and the list will look odd rather than
+   empty — that one is obvious when it happens.
+
+A quick sanity check that the network itself is fine: run `ping <device-ip>` from the
+laptop. If ping fails, it is routing or VLAN, not bacpro.
 
 ### Directed discovery
 
@@ -516,10 +551,10 @@ python test_mstp.py         # 23 passed, 0 failed
 python test_bbmd.py         # 13 passed, 0 failed
 python test_modbus.py       # 51 passed, 0 failed
 python test_modbus_api.py   # 43 passed, 0 failed
-python test_discovery.py    # 32 passed, 0 failed
+python test_discovery.py    # 40 passed, 0 failed
 ```
 
-177 checks in total. The MS/TP test runs against an in-process loopback slave, so it needs
+185 checks in total. The MS/TP test runs against an in-process loopback slave, so it needs
 no serial hardware: real frame encoding, CRC validation, token passing, Who-Is,
 ReadProperty, WriteProperty, priority-array readback, and relinquish.
 
@@ -536,7 +571,8 @@ through. If a test passes, an independent stack agrees with our bytes.
 | GET | `/api/status` | Transport, simulator, MS/TP link state |
 | GET | `/api/modbus/traffic` | Last transactions as raw hex (`limit` 1–200) |
 | POST | `/api/modbus/traffic/clear` | Empty the traffic buffer |
-| GET | `/api/discover` | Who-Is scan (`transport`, `timeout`, `targets`, `instances`) |
+| GET | `/api/interfaces` | Local IPv4 adapters, netmasks and directed broadcast addresses |
+| GET | `/api/discover` | Who-Is scan (`transport`, `timeout`, `targets`, `instances`, `iface`) |
 | GET | `/api/device` | Full object inventory for one device |
 | GET | `/api/read` | Read one property |
 | GET | `/api/priority` | Read a point's 16-slot priority array |
