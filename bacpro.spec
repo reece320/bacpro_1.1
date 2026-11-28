@@ -24,6 +24,15 @@ datas = [
 ]
 
 hiddenimports = [
+    # psutil is imported inside a try/except in bacnet/netinfo.py.  If it is
+    # ever missing from the frozen build, netinfo silently falls back to a /24
+    # assumption, which produces the wrong directed broadcast on a /22 or /16
+    # site subnet -- and discovery then finds nothing.  Name it explicitly.
+    # Collect its submodules instead of hard-coding platform names: the
+    # Windows-only and POSIX-only C extensions do not both exist on either
+    # platform, and a hard-coded name that is absent makes PyInstaller warn
+    # (or fail under --strict) on the other OS.
+    "psutil",
     "serial",
     "serial.tools",
     "serial.tools.list_ports",
@@ -33,6 +42,12 @@ hiddenimports = [
     "jinja2",
     "werkzeug",
 ]
+
+try:
+    from PyInstaller.utils.hooks import collect_submodules
+    hiddenimports += collect_submodules("psutil")
+except Exception:  # noqa: BLE001 - PyInstaller is always present in a build
+    pass
 
 a = Analysis(
     ["run.py"],

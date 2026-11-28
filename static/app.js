@@ -121,7 +121,8 @@
     badge.classList.toggle("mstp", which === "mstp");
     $("#statusTransport").textContent =
       which === "mstp" ? "Transport: MS/TP RS-485" : "Transport: BACnet/IP";
-    $("#statusPort").textContent = which === "mstp" ? "Serial" : "UDP 47808";
+    $("#statusPort").textContent =
+      which === "mstp" ? "Serial" : `UDP ${(state.status && state.status.client_port) || 47808}`;
     if (which === "mstp") loadPorts();
   }
 
@@ -896,6 +897,19 @@
     if (inventory) inventory.innerHTML = "<h3>Object inventory</h3>" + infoInventoryRows();
   }
 
+  /* A BACnet REAL is a 32-bit float, so 61.97 arrives as 61.970001220703125.
+   * The full IEEE-754 tail is noise in a commissioning console; six significant
+   * figures is more precision than any field sensor actually has. */
+  function rawValue(value) {
+    if (typeof value === "number") {
+      if (!Number.isFinite(value)) return String(value);
+      if (Number.isInteger(value)) return String(value);
+      return String(Number(value.toPrecision(6)));
+    }
+    if (value === null || value === undefined) return "\u2014";
+    return JSON.stringify(value);
+  }
+
   function openDrawer(o) {
     state.point = o;
     state.priority = null;
@@ -985,7 +999,7 @@
       `<dt>Status flags</dt><dd>${esc(flagText)}</dd>` +
       `<dt>Units</dt><dd>${esc(o.units || "—")}</dd>` +
       `<dt>Commandable</dt><dd>${commandable ? "Yes" : "No"}</dd>` +
-      `<dt>Raw value</dt><dd>${esc(JSON.stringify(o.present_value))}</dd>` +
+      `<dt>Raw value</dt><dd>${esc(rawValue(o.present_value))}</dd>` +
       "</dl>";
     body.appendChild(kv);
 
@@ -995,18 +1009,31 @@
       const table = el("table", "prio-table");
       table.id = "prioTable";
       const values = state.priority || new Array(16).fill(null);
-      for (let i = 0; i < 16; i += 1) {
-        const v = values[i];
+      // Two columns of eight.  Sixteen stacked rows push the command controls
+      // below the fold, so the operator has to scroll before they can write a
+      // point; side by side, the whole panel fits.
+      for (let row = 0; row < 8; row += 1) {
         const tr = el("tr");
-        if (v !== null && v !== undefined) tr.classList.add("active");
-        tr.innerHTML =
-          `<td>${i + 1}</td><td>${esc(formatPriorityValue(v, o))}</td>` +
-          `<td>${v === null || v === undefined ? "—" : "active"}</td>`;
+        [row, row + 8].forEach((slot) => {
+          const v = values[slot];
+          const active = v !== null && v !== undefined;
+          const num = el("td", "prio-num");
+          num.textContent = String(slot + 1);
+          const val = el("td", "prio-value");
+          // Highlight the slot, not the row: with two columns a row holds two
+          // independent priorities, and shading both would imply they share a
+          // value.
+          val.classList.add(active ? "active" : "prio-null");
+          val.textContent = formatPriorityValue(v, o);
+          tr.appendChild(num);
+          tr.appendChild(val);
+        });
         table.appendChild(tr);
       }
       prio.appendChild(table);
       if (activeSlot >= 0) {
         const note = el("div", "muted");
+        note.id = "prioNote";
         note.style.cssText = "font-size:10.5px;margin-top:6px";
         note.textContent = `Currently driven from priority ${activeSlot + 1}.`;
         prio.appendChild(note);
@@ -1048,13 +1075,24 @@
     if (table) {
       const values = state.priority || new Array(16).fill(null);
       const rows = table.querySelectorAll("tr");
-      for (let i = 0; i < 16 && i < rows.length; i += 1) {
-        const v = values[i];
-        const active = v !== null && v !== undefined;
-        rows[i].classList.toggle("active", active);
-        const cells = rows[i].children;
-        if (cells[1]) cells[1].textContent = formatPriorityValue(v, o);
-        if (cells[2]) cells[2].textContent = active ? "active" : "\u2014";
+      // Two priorities per row: cells are [num, value, num, value].
+      for (let row = 0; row < 8 && row < rows.length; row += 1) {
+        const cells = rows[row].children;
+        [0, 8].forEach((offset, column) => {
+          const v = values[row + offset];
+          const active = v !== null && v !== undefined;
+          const cell = cells[column * 2 + 1];
+          if (!cell) return;
+          cell.textContent = formatPriorityValue(v, o);
+          cell.classList.toggle("active", active);
+          cell.classList.toggle("prio-null", !active);
+        });
+      }
+      const note = $("#prioNote");
+      if (note) {
+        const slot = values.findIndex((v) => v !== null && v !== undefined);
+        note.hidden = slot < 0;
+        if (slot >= 0) note.textContent = `Currently driven from priority ${slot + 1}.`;
       }
     }
   }
@@ -2308,7 +2346,7 @@
       const devices = data.devices || [];
       $("#simDetail").textContent = isRunning
         ? `${devices.length} device${devices.length === 1 ? "" : "s"}`
-        : "3 devices";
+        : "Stopped";
       toast(isRunning ? "Demo network started" : "Demo network stopped", "info");
       if (isRunning) {
         setTransport("ip");
@@ -2339,18 +2377,23 @@
       const sim = data.simulator || {};
       $("#simDot").classList.toggle("on", !!sim.running);
       $("#simBtn").textContent = sim.running ? "Stop" : "Start";
-      if (sim.running && sim.devices) {
-        $("#simDetail").textContent = `${sim.devices.length} device${sim.devices.length === 1 ? "" : "s"}`;
-      }
+      $("#simDetail").textContent = sim.running && sim.devices
+        ? `${sim.devices.length} device${sim.devices.length === 1 ? "" : "s"}`
+        : "Stopped";
       if (state.transport === "ip" && !mstp.connected) {
         setConnPill("ok", "Ready");
       }
       // A client that does not own 47808 can send but cannot hear a broadcast
       // I-Am.  That looks exactly like "no devices on the network", so it gets
       // a persistent, dismissible warning rather than a silent fallback.
+      if (state.transport === "ip" && !mstp.connected) {
+        $("#statusPort").textContent = `UDP ${data.client_port || 47808}`;
+      }
+      // Informational, not an error: discovery still works from an ephemeral
+      // port, and on a BMS host it is the normal state of affairs.
       if (data.client_port_warning && !state.portWarned) {
         state.portWarned = true;
-        toast(data.client_port_warning, "error", 12000);
+        toast(data.client_port_warning, "info", 9000);
       }
       if (state.view === "network") renderNetworkView();
     } catch (err) {

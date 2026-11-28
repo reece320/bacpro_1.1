@@ -14,6 +14,7 @@ to do to find devices on a site network that is not the default route.
 from __future__ import annotations
 
 import ipaddress
+import os
 import socket
 from typing import Optional
 
@@ -49,6 +50,9 @@ def _from_psutil() -> list[dict]:
         except Exception:
             continue
         net = iface.network
+        # psutil's isup is unreliable on Windows Server: it reports False for
+        # adapters that are carrying traffic.  It is used only to order the
+        # list (real adapters first), never to exclude one.
         up = bool(stats.get(name).isup) if name in stats else True
         adapters.append({
             "name": name,
@@ -60,6 +64,86 @@ def _from_psutil() -> list[dict]:
             "loopback": ip.startswith("127."),
             "up": up,
         })
+    return adapters
+
+
+def _from_ipconfig() -> list[dict]:
+    """Windows fallback: read real addresses and masks from ipconfig.
+
+    The stdlib-only path below has to assume a /24, which is wrong on the /22
+    and /16 subnets that building networks commonly use.  A wrong mask means a
+    wrong directed broadcast, so the Who-Is goes to an address no device is
+    listening on.  ipconfig is present on every Windows install and reports the
+    true mask.
+
+    The parse is deliberately *language independent*.  Windows localises the
+    labels ("Subnet Mask", "Subnetzmaske", "Masque de sous-reseau", ...), so
+    matching on English words silently yields nothing on a non-English build.
+    Instead we rely on the fixed order ipconfig prints per adapter: address,
+    then mask, then gateway.  Every one of those values is a dotted quad, so we
+    take the first quad as the address and the first subsequent quad that is a
+    *valid contiguous netmask* as the mask.  A gateway such as 10.0.0.1 is not
+    a valid mask, so it cannot be mistaken for one.
+    """
+    import re
+    import subprocess
+
+    try:
+        completed = subprocess.run(
+            ["ipconfig"], capture_output=True, text=True, timeout=10,
+            creationflags=getattr(subprocess, "CREATE_NO_WINDOW", 0))
+    except (OSError, subprocess.SubprocessError):
+        return []
+
+    quad = re.compile(r"\b(\d{1,3}(?:\.\d{1,3}){3})\b")
+    adapters: list[dict] = []
+    block: list[str] = []
+    name = "adapter"
+
+    def flush():
+        if not block:
+            return
+        quads: list[str] = []
+        for line in block:
+            quads.extend(quad.findall(line))
+        if not quads:
+            return                      # "Media disconnected" and friends
+        ip = quads[0]
+        mask = None
+        for candidate in quads[1:]:
+            if _prefix_from_mask(candidate) is not None:
+                mask = candidate
+                break
+        if mask is None:
+            return
+        prefix = _prefix_from_mask(mask)
+        try:
+            iface = ipaddress.IPv4Interface(f"{ip}/{prefix}")
+        except Exception:
+            return
+        net = iface.network
+        adapters.append({
+            "name": name, "ip": ip, "netmask": mask, "prefix": prefix,
+            "network": str(net.network_address),
+            "broadcast": str(net.broadcast_address),
+            "loopback": ip.startswith("127."), "up": True,
+        })
+
+    for raw in (completed.stdout or "").splitlines():
+        line = raw.strip()
+        # An adapter header is a label line ending in a colon, with no address
+        # and no dot leaders, e.g. "Ethernet adapter Ethernet:" or
+        # "Drahtlos-LAN-Adapter Drahtlosnetzwerkverbindung:".  A field whose
+        # value happens to be empty ("... DNS-Suffix . . . :") also ends in a
+        # colon, so the dot leaders are what tell the two apart.
+        if (line.endswith(":") and not quad.search(line)
+                and " . " not in line and "..." not in line):
+            flush()
+            block = []
+            name = line.rstrip(":") or "adapter"
+            continue
+        block.append(line)
+    flush()
     return adapters
 
 
@@ -99,6 +183,8 @@ def _from_stdlib() -> list[dict]:
 def list_adapters() -> list[dict]:
     """Every IPv4 adapter, loopback excluded, up first, then by address."""
     adapters = _from_psutil() if psutil else []
+    if not adapters and os.name == "nt":
+        adapters = _from_ipconfig()
     if not adapters:
         adapters = _from_stdlib()
     adapters = [a for a in adapters if not a["loopback"]]
@@ -110,8 +196,8 @@ def directed_broadcasts(adapters: Optional[list[dict]] = None) -> list[str]:
     """Unique directed broadcast addresses, e.g. ['10.20.31.255', '192.168.1.255']."""
     seen: list[str] = []
     for adapter in adapters if adapters is not None else list_adapters():
-        if not adapter.get("up"):
-            continue
+        # Deliberately NOT filtered on "up": a wrongly-down adapter is a real
+        # adapter, and skipping it is how a scan loses its directed broadcast.
         addr = adapter.get("broadcast")
         if addr and addr not in seen and addr != "255.255.255.255":
             seen.append(addr)

@@ -6,6 +6,7 @@ pool without racing on recvfrom().
 """
 from __future__ import annotations
 
+import logging
 import os
 import queue
 import random
@@ -17,6 +18,8 @@ from typing import Iterable, Optional
 
 from . import encoding as enc
 from . import netinfo
+
+log = logging.getLogger(__name__)
 
 BVLC_TYPE = 0x81
 BVLC_RESULT = 0x00
@@ -241,6 +244,10 @@ class BacnetClient:
                  demo_target: bool = True, local_ip: str = ""):
         self.timeout = timeout
         self.demo_target = demo_target
+        # Port of the built-in simulator.  Configurable so the demo can be
+        # isolated from a real 47808 on the same machine (and so tests can run
+        # several simulators without colliding).
+        self.demo_port = DEMO_PORT
         self.local_ip = local_ip or ""
         self.port = port
         # Discovery needs two different kinds of socket, and conflating them is
@@ -311,11 +318,27 @@ class BacnetClient:
 
         adapters = netinfo.list_adapters()
         if local_ip:
-            adapters = [a for a in adapters if a.get("ip") == local_ip] or [
-                {"ip": local_ip, "broadcast": None, "name": local_ip, "up": True}]
-        else:
-            adapters = [a for a in adapters
-                        if not a.get("loopback") and a.get("up") and a.get("ip")]
+            chosen = [a for a in adapters if a.get("ip") == local_ip]
+            if chosen:
+                adapters = chosen
+            else:
+                # The saved adapter address no longer exists -- the machine was
+                # moved to another network, or the setting came from a previous
+                # site.  A synthetic entry here would have no broadcast address
+                # and no route, leaving the scan with a single limited
+                # broadcast out of the wrong NIC.  Use every real adapter
+                # instead; discovery matters more than honouring a stale
+                # preference.
+                self.local_ip = ""
+        # Every adapter with an address gets a sender.  Do NOT filter on "up":
+        # psutil reports adapters as down on Windows Server while they are
+        # passing traffic, and dropping them leaves the scan with only a
+        # limited broadcast out of the default-route NIC -- which on a server is
+        # usually the management port, not the BACnet VLAN.  A bind to an
+        # adapter that really is down simply fails and is skipped by
+        # _bind_sender.
+        adapters = [a for a in adapters
+                    if not a.get("loopback") and a.get("ip")]
 
         for adapter in adapters:
             entry = self._bind_sender(adapter)
@@ -337,6 +360,10 @@ class BacnetClient:
             if fallback:
                 self.socks.append(fallback)
 
+        log.info("discovery sockets: %s",
+                 ", ".join(f"{e['role']}:{e['ip'] or '0.0.0.0'}:{e['port']}"
+                           f"{'/' + e['broadcast'] if e.get('broadcast') else ''}"
+                           for e in self.socks))
         self.sock = self.socks[0]["sock"]
         self.local_port = self.socks[0]["port"]
         self.local_ports = [entry["port"] for entry in self.socks]
@@ -353,19 +380,32 @@ class BacnetClient:
         # back to an ephemeral port and tell the operator why discovery is quiet.
         sock.setsockopt(socket.SOL_SOCKET, socket.SO_BROADCAST, 1)
         bound = port
-        try:
-            sock.bind(("0.0.0.0", port))
-        except OSError:
+        # A previous receiver can take a moment to disappear after close() (its
+        # reader thread has to leave recvfrom() first).  Retry briefly before
+        # concluding that another application owns the port -- otherwise a
+        # routine adapter switch silently downgrades to an ephemeral port.
+        for attempt in range(6):
             try:
-                sock.bind(("0.0.0.0", 0))
-                bound = sock.getsockname()[1]
-                self.bind_fallback = True
+                sock.bind(("0.0.0.0", port))
+                bound = port
+                break
             except OSError:
+                if attempt < 5:
+                    time.sleep(0.05)
+                    continue
+                # Still held: another BACnet application owns 47808.  That is
+                # normal on the machine that hosts the BMS server, so fall back
+                # to an ephemeral port rather than failing to start.
                 try:
-                    sock.close()
+                    sock.bind(("0.0.0.0", 0))
+                    bound = sock.getsockname()[1]
+                    self.bind_fallback = True
                 except OSError:
-                    pass
-                return None
+                    try:
+                        sock.close()
+                    except OSError:
+                        pass
+                    return None
         sock.settimeout(0.25)
         return {"sock": sock, "ip": "", "port": bound, "broadcast": None,
                 "name": "all", "role": "recv"}
@@ -396,12 +436,19 @@ class BacnetClient:
         if local_ip == self.local_ip:
             return self.local_port
         old = list(self.socks)
+        old_threads = list(self._threads)
         # Release before re-binding: the receiver owns 47808, and a new
         # receiver cannot claim it while the old socket is still open.  Doing
         # this the other way round makes every adapter switch fall back to an
         # ephemeral port, which silently loses broadcast I-Am.
         for entry in old:
             self._release(entry["sock"])
+        # ...and wait for the readers to notice.  A thread parked in recvfrom()
+        # keeps the file description alive, so the port stays bound until that
+        # call returns; binding the new receiver before then is what makes an
+        # adapter switch intermittently land on an ephemeral port.
+        for thread in old_threads:
+            thread.join(timeout=1.0)
         self.local_ip = local_ip
         self._open_sockets(local_ip, self.port)
         self._threads = []
@@ -818,7 +865,7 @@ class BacnetClient:
             senders = [sockets[0]]
         explicit = list(targets or [])
         if self.demo_target:
-            explicit.append(("127.0.0.1", DEMO_PORT))
+            explicit.append(("127.0.0.1", self.demo_port))
 
         def sender_for(host: str):
             """Pick the socket whose source address can actually reach host."""
@@ -852,9 +899,24 @@ class BacnetClient:
         for dest in explicit:
             plan.append((sender_for(str(dest[0])), dest))
 
+        # Also fire the Who-Is from the receiving socket itself.  A device is
+        # free to answer the BVLC source port of the request, and that port is
+        # this receiver -- so the reply is delivered even when 47808 is held by
+        # the site's own BACnet software (the normal case on a BAS server) and
+        # even when Windows Firewall blocks unsolicited inbound 47808, because
+        # a reply to an outbound datagram is permitted by the stateful filter.
+        receiver_entry = next((e for e in sockets if e.get("role") == "recv"), None)
+        if receiver_entry:
+            for _sock, dest in list(plan):
+                if (receiver_entry["sock"], dest) not in plan:
+                    plan.append((receiver_entry["sock"], dest))
+
         with self._iam_lock:
             self._iams.clear()
 
+        log.info("Who-Is plan: %s",
+                 ", ".join(f"{sock.getsockname()[0]}:{sock.getsockname()[1]}"
+                           f"->{dest[0]}:{dest[1]}" for sock, dest in plan))
         foreign = getattr(self, "_foreign", None)
 
         def burst():

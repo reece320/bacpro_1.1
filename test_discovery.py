@@ -154,6 +154,56 @@ def test_netinfo():
           netinfo.find_adapter(adapters[0]["ip"]) is not None)
 
 
+def test_down_adapter_is_not_dropped():
+    """psutil calls real adapters 'down' on Windows Server; they must still count."""
+    print("\nAdapter robustness")
+    from bacnet import netinfo as _netinfo
+
+    fake = [
+        {"name": "mgmt", "ip": "10.0.0.5", "netmask": "255.255.255.0",
+         "prefix": 24, "network": "10.0.0.0", "broadcast": "10.0.0.255",
+         "loopback": False, "up": True},
+        {"name": "bacnet", "ip": "172.20.4.9", "netmask": "255.255.252.0",
+         "prefix": 22, "network": "172.20.4.0", "broadcast": "172.20.7.255",
+         "loopback": False, "up": False},          # wrongly reported down
+    ]
+    broadcasts = _netinfo.directed_broadcasts(fake)
+    check("a down-flagged adapter still yields its directed broadcast",
+          "172.20.7.255" in broadcasts, broadcasts)
+    check("both subnets are covered", len(broadcasts) == 2, broadcasts)
+
+    # /22 mask must not be truncated to a /24 broadcast.
+    check("/22 broadcast is the subnet top", "172.20.7.255" in broadcasts, broadcasts)
+
+    # And the client must at least *attempt* a sender on that adapter.  The
+    # fake addresses do not exist on this machine, so the bind fails; what is
+    # being checked is that the adapter was not filtered out before the bind.
+    from bacnet import BacnetClient as _Client
+    from bacnet import client as _client_mod
+    original = _client_mod.netinfo.list_adapters
+    attempted = []
+    real_bind = _Client._bind_sender
+
+    def recording_bind(self, adapter):
+        attempted.append(adapter.get("ip"))
+        return real_bind(self, adapter)
+
+    _client_mod.netinfo.list_adapters = lambda: fake
+    _Client._bind_sender = recording_bind
+    try:
+        client = _Client(port=0, demo_target=False, timeout=0.5)
+        try:
+            check("a down-flagged adapter is still attempted",
+                  "172.20.4.9" in attempted, attempted)
+            check("every adapter with an address is attempted",
+                  set(attempted) >= {"10.0.0.5", "172.20.4.9"}, attempted)
+        finally:
+            client.close()
+    finally:
+        _Client._bind_sender = real_bind
+        _client_mod.netinfo.list_adapters = original
+
+
 def test_socket_layout():
     """The receiver/sender split is what makes discovery work on a multi-NIC PC."""
     print("\nSocket layout")
@@ -265,11 +315,169 @@ def test_socket_layout():
         client.close()
 
 
+
+def test_ipconfig_parser():
+    """The Windows fallback must work on a localised install, not just English.
+
+    Windows translates the ipconfig labels, so a parser that matches on
+    "Subnet Mask" finds nothing on a German or French build and silently
+    degrades to a /24 assumption -- which is the wrong directed broadcast on
+    the /22 and /16 subnets that plant networks use.
+    """
+    print("\nWindows ipconfig fallback")
+    import subprocess
+    import types
+
+    english = """
+Windows IP Configuration
+
+Ethernet adapter Plant:
+
+   Connection-specific DNS Suffix  . : corp.local
+   IPv4 Address. . . . . . . . . . . : 172.20.4.9
+   Subnet Mask . . . . . . . . . . . : 255.255.252.0
+   Default Gateway . . . . . . . . . : 172.20.4.1
+
+Wireless LAN adapter Wi-Fi:
+
+   Media State . . . . . . . . . . . : Media disconnected
+   Connection-specific DNS Suffix  . :
+
+Ethernet adapter Management:
+
+   IPv4 Address. . . . . . . . . . . : 10.0.0.5
+   Subnet Mask . . . . . . . . . . . : 255.255.255.0
+   Default Gateway . . . . . . . . . : 10.0.0.1
+"""
+
+    german = """
+Windows-IP-Konfiguration
+
+Ethernet-Adapter Ethernet:
+
+   Verbindungsspezifisches DNS-Suffix . . . :
+   IPv4-Adresse  . . . . . . . . . . . . : 172.20.4.9
+   Subnetzmaske  . . . . . . . . . . . . : 255.255.252.0
+   Standardgateway . . . . . . . . . . . : 172.20.4.1
+"""
+
+    original = subprocess.run
+
+    def parse(text):
+        subprocess.run = lambda *a, **k: types.SimpleNamespace(stdout=text)
+        try:
+            return netinfo._from_ipconfig()
+        finally:
+            subprocess.run = original
+
+    got = parse(english)
+    by_ip = {a["ip"]: a for a in got}
+    check("English ipconfig yields both real adapters",
+          set(by_ip) == {"172.20.4.9", "10.0.0.5"}, list(by_ip))
+    check("disconnected adapter is skipped", "0.0.0.0" not in by_ip)
+    check("real /22 mask is read, not assumed /24",
+          by_ip["172.20.4.9"]["prefix"] == 22, by_ip["172.20.4.9"]["prefix"])
+    check("/22 directed broadcast is the subnet top",
+          by_ip["172.20.4.9"]["broadcast"] == "172.20.7.255",
+          by_ip["172.20.4.9"]["broadcast"])
+    check("gateway is not mistaken for a netmask",
+          by_ip["10.0.0.5"]["netmask"] == "255.255.255.0",
+          by_ip["10.0.0.5"]["netmask"])
+
+    de = parse(german)
+    check("localised ipconfig still yields the adapter", len(de) == 1, de)
+    check("localised mask parsed correctly",
+          de and de[0]["prefix"] == 22, de and de[0]["prefix"])
+    check("localised broadcast correct",
+          de and de[0]["broadcast"] == "172.20.7.255", de and de[0]["broadcast"])
+
+
+def test_host_machine_port_busy():
+    """bacpro on the BMS host: the server already owns UDP 47808.
+
+    This is the case that matters when bacpro is installed on the machine that
+    hosts the BACnet server.  The receiver cannot have 47808, so it falls back
+    to an ephemeral port.  Discovery must still work, because a device answers
+    the source address of the Who-Is -- which is now that ephemeral port.
+    """
+    print("\nHost machine with UDP 47808 already taken")
+    import socket
+
+    sim = BacnetSimulator(port=47841)
+    sim.start()
+    # Occupy the port bacpro will ask for.  47808 is the real-world case, but
+    # this sandbox sometimes already has it, so fall back to any free port:
+    # the code path being tested (bind fails -> ephemeral fallback) is identical.
+    blocker = socket.socket(socket.AF_INET, socket.SOCK_DGRAM)
+    wanted = 47808
+    try:
+        blocker.bind(("0.0.0.0", wanted))
+    except OSError:
+        blocker.close()
+        blocker = socket.socket(socket.AF_INET, socket.SOCK_DGRAM)
+        blocker.bind(("0.0.0.0", 0))
+        wanted = blocker.getsockname()[1]
+    client = BacnetClient(port=wanted, demo_target=False)
+    time.sleep(0.3)
+    try:
+        check("client fell back off the busy port", client.bind_fallback is True)
+        check("client is listening on an ephemeral port",
+              client.local_port != wanted and client.local_port > 0,
+              client.local_port)
+        found = sorted(d["device_instance"] for d in
+                       client.who_is(targets=[("127.0.0.1", 47841)], timeout=1.5))
+        check("discovery still works while the port is held", found == [1001, 2002, 3003],
+              found)
+        if found:
+            value = client.read_property(("127.0.0.1", 47841), 0, 101, 85)
+            check("read works through the fallback socket",
+                  isinstance(value, float), value)
+    finally:
+        client.close()
+        blocker.close()
+        sim.stop()
+
+
+def test_demo_isolation():
+    """A real-site scan must never include the simulated building."""
+    print("\nDemo network isolation")
+    from bacnet.client import BacnetClient as _Client
+    sim = BacnetSimulator(port=47851)
+    sim.start()
+    time.sleep(0.3)
+    try:
+        # demo_target False: the simulator is running but must not be scanned.
+        quiet = _Client(port=47852, demo_target=False)
+        try:
+            found = quiet.who_is(targets=[], timeout=0.8, auto_broadcast=False)
+            check("no demo devices leak into a real scan", found == [], found)
+        finally:
+            quiet.close()
+
+        # demo_target True: the demo building is included on purpose.
+        loud = _Client(port=47853, demo_target=True)
+        loud.demo_port = 47851          # the simulator started above
+        try:
+            found = sorted(d["device_instance"] for d in
+                           loud.who_is(targets=[], timeout=1.2,
+                                       auto_broadcast=False))
+            check("demo scan finds the simulated building",
+                  found == [1001, 2002, 3003], found)
+        finally:
+            loud.close()
+    finally:
+        sim.stop()
+
+
 def main():
     test_parser()
     test_encoding()
     test_live_scan()
     test_netinfo()
+    test_down_adapter_is_not_dropped()
+    test_ipconfig_parser()
+    test_host_machine_port_busy()
+    test_demo_isolation()
     test_socket_layout()
     print(f"\n{PASS} passed, {FAIL} failed")
     return 1 if FAIL else 0

@@ -18,7 +18,7 @@ from bacnet.constants import (
 )
 
 APP_NAME = "bacpro"
-APP_VERSION = "1.2.1"
+APP_VERSION = "1.2.2"
 
 
 def _static_dir() -> str:
@@ -65,9 +65,12 @@ def api_ping():
 
 
 simulator = BacnetSimulator(DEMO_PORT)
-simulator.start()
-
-ip_client = BacnetClient(demo_target=True, timeout=3.0)
+# The demo network is NOT started automatically.  It used to be, and because
+# the client also targeted 127.0.0.1 unconditionally, every scan on a real site
+# came back with three simulated devices mixed in with the real controllers.
+# A commissioning tool must never invent a device.  The demo starts only when
+# the operator asks for it, and the client only targets loopback while it runs.
+ip_client = BacnetClient(demo_target=False, timeout=3.0)
 CACHE: dict[str, dict] = {}
 EXECUTOR = ThreadPoolExecutor(max_workers=12)
 AUDIT: list[dict] = []
@@ -549,17 +552,23 @@ def api_status():
             "requests": simulator.requests,
         },
         "client_port": ip_client.local_port,
-        # A BACnet/IP client must own UDP 47808 to receive broadcast I-Am
-        # replies.  If it fell back to an ephemeral port, unicast still works
-        # but discovery will look dead -- say so instead of failing silently.
+        # Owning UDP 47808 is the ideal: it is the only way to hear an I-Am
+        # that a device *broadcasts*.  But it is not required to discover, and
+        # on a host machine it is usually impossible because the BMS server
+        # already holds the port.  In that state bacpro sends the Who-Is from
+        # its own ephemeral socket, and a device that answers the request's
+        # source address -- which is what ASHRAE 135 requires -- replies
+        # straight back to us.  So this is a note, not a failure.
         "firewall": firewall.ensure_rule(),
         "firewall_warning": firewall.warning(),
         "client_port_ok": ip_client.local_port == 47808,
         "client_port_warning": None if ip_client.local_port == 47808 else (
-            "UDP 47808 is already in use, so bacpro is listening on port "
-            f"{ip_client.local_port}. Broadcast I-Am replies go to 47808 and "
-            "will not reach this window. Close the other BACnet tool (or the "
-            "other bacpro instance) and restart, or use Directed targets."
+            f"UDP 47808 is held by another BACnet application on this machine "
+            f"(normal when bacpro runs on the BMS host), so bacpro is using "
+            f"port {ip_client.local_port}. Discovery still works: devices that "
+            "reply to the request's source port are found normally, and "
+            "Directed targets always work. Only devices that broadcast their "
+            "I-Am to 47808 will be missed."
         ),
         "transport": "mstp" if mstp_connected() else "ip",
         "mstp": {
@@ -584,6 +593,8 @@ def api_status():
 def api_simulator_start():
     try:
         simulator.start()
+        # Only now does a scan include the simulated building.
+        ip_client.demo_target = True
         return jsonify({"running": simulator.running, "devices": simulator.summary()})
     except OSError as exc:
         return jsonify({"error": f"Could not start simulator: {exc}"}), 500
@@ -592,6 +603,7 @@ def api_simulator_start():
 @app.route("/api/simulator/stop", methods=["POST"])
 def api_simulator_stop():
     simulator.stop()
+    ip_client.demo_target = False
     return jsonify({"running": simulator.running})
 
 
@@ -618,7 +630,15 @@ def api_discover():
     timeout = min(max(float(request.args.get("timeout", 3)), 1.0), 15.0)
     transport = request.args.get("transport", "auto")
     started = time.time()
-    ranges = parse_instance_ranges(request.args.get("instances", ""))
+    raw_ranges = (request.args.get("instances") or "").strip()
+    ranges = parse_instance_ranges(raw_ranges)
+    if raw_ranges and not ranges:
+        # A typo must not silently turn a targeted scan into a full sweep of
+        # the network -- on a busy site that is minutes of Who-Is traffic.
+        return jsonify({
+            "error": f"'{raw_ranges}' is not a device ID or range. "
+                     "Use 1001 or 1001-1050."
+        }), 400
 
     if transport == "mstp" or (transport == "auto" and mstp_connected()):
         if not mstp_connected():
@@ -644,6 +664,16 @@ def api_discover():
         try:
             found = ip_client.who_is(targets=targets, ranges=ranges, timeout=timeout,
                                      broadcasts=extra or None)
+            # If an adapter was pinned and it found nothing, the pin is more
+            # likely to be wrong than the whole network is empty: the saved
+            # address may belong to a previous site, or the adapter may be the
+            # management port rather than the BACnet VLAN.  One retry across
+            # every adapter costs a couple of seconds and turns a dead scan into
+            # a working one far more often than it is wasted time.
+            if not found and iface and not targets:
+                ip_client.set_local_ip("")
+                found = ip_client.who_is(targets=targets, ranges=ranges,
+                                         timeout=timeout, broadcasts=extra or None)
         except Exception as exc:  # noqa: BLE001
             return jsonify({"error": str(exc)}), 502
         if ranges:
@@ -694,7 +724,8 @@ def api_discover():
         "elapsed_ms": round((time.time() - started) * 1000),
         "transport": "mstp" if (transport == "mstp" or
                                 (transport == "auto" and mstp_connected())) else "ip",
-        "demo_target": ip_client.demo_target and not mstp_connected(),
+        "demo_target": bool(simulator.running and ip_client.demo_target
+                                and not mstp_connected()),
     })
 
 

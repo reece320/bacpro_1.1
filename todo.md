@@ -63,3 +63,29 @@
 - [x] Full review pass: all tests, browser walkthrough of every view
 - [x] Rebuild binary, verify; Windows .exe via CI workflow + Inno Setup installer
 - [x] Docs updated
+
+## 10. v1.2.2 — discovery on a server (two sites, zero devices)
+- [x] Root cause: psutil reports server adapters "down"; discovery dropped them all
+- [x] netinfo: stop filtering adapters on the up flag
+- [x] netinfo: Windows ipconfig fallback for real mask (/22, /16)
+- [x] client: sender + directed broadcast for every adapter with an address
+- [x] client: stale saved adapter falls back to all adapters
+- [x] client: send Who-Is from the receiving socket so replies reach a port we own
+- [x] server: pinned-adapter scan retries across all adapters when empty
+- [x] bacpro.spec: psutil hiddenimports so the frozen build cannot lose it
+- [x] test: down-flagged adapter still yields its directed broadcast (59 discovery / 224 total)
+- [x] version 1.2.2, README, source zip, live UI scan verified
+
+## 11. v1.2.2 validation — laptop and BMS host, full logic pass
+- [x] Reproduce host-machine case: 47808 held, receiver on ephemeral port, discovery still works
+- [x] Frozen binary: falls back to ephemeral port and still discovers (verified)
+- [x] Fix flaky adapter switch: join reader threads before rebinding; retry bind briefly
+- [x] Demo isolation: no auto-start, no loopback target during a real scan
+- [x] Language-independent ipconfig parse (English + German samples)
+- [x] Reject a malformed device-ID filter with 400 instead of silently scanning everything
+- [x] Fix priority-array poll sync for the two-column layout (slots 9-16 were corrupted)
+- [x] Highlight the active priority cell, not the whole row
+- [x] Status bar shows the real local port; port note is informational, not an error
+- [x] Full suite green: 31 + 24 + 13 + 54 + 43 + 73 = 238 checks
+- [x] UI walkthrough: devices, point drawer, write @ P8 and P12, alarms, command log, Modbus, network, MS/TP
+- [x] PyInstaller build of the current tree succeeds (17.5 MB)

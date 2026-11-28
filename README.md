@@ -216,6 +216,55 @@ at both ends: the installer adds an inbound and outbound rule for UDP 47808 on a
 profiles, and at run time `bacnet/firewall.py` checks for the rule and reports it in
 `/api/status` so the condition is visible instead of mysterious.
 
+### Servers and multi-homed hosts
+
+Installing bacpro *on the BAS server itself* is the case that used to fail, and it is
+worth understanding because the failure looks exactly like "no devices on the network".
+
+A Windows Server normally has several adapters: a management NIC, the BACnet/plant NIC,
+maybe a virtual switch and a VPN. Only one of them owns the default route. A limited
+broadcast (`255.255.255.255`) leaves by that one adapter and no other, so if the default
+route is the management port the Who-Is never reaches the plant VLAN.
+
+Two things made this worse in earlier builds:
+
+- **`psutil` reports adapters as "down" on Windows Server** even while they are passing
+  traffic. Discovery used to skip down adapters, which on a server meant it skipped
+  *every* plant adapter and fell back to a single limited broadcast out of the management
+  port. bacpro no longer filters on the up flag: every adapter that has an IPv4 address
+  gets a sender and a directed broadcast.
+- **A missing or wrong netmask.** If `psutil` is unavailable the stdlib fallback has to
+  assume `/24`, which is wrong on the `/22` and `/16` subnets common in plant networks and
+  computes a directed broadcast no device is listening on. On Windows, if `psutil` yields
+  nothing, bacpro now reads the real address and mask from `ipconfig`, and `psutil` is
+  named explicitly in the frozen build so it cannot go missing silently.
+
+The practical result: a scan from a multi-homed server sends a directed Who-Is out of
+*every* adapter, not just the one with the default route, and repeats it three times. If
+you pin an adapter in the UI and that adapter finds nothing, bacpro automatically retries
+across all adapters before reporting an empty result, because a stale saved address is
+more likely than an empty building. If the server's own BACnet software already holds
+UDP 47808, the Who-Is is also sent from the receiving socket so replies come back to a
+port bacpro owns.
+
+That gives two supported deployment shapes, and both are tested:
+
+| Where bacpro runs | UDP 47808 | What happens |
+| --- | --- | --- |
+| Technician laptop on the plant VLAN | free | Receiver owns 47808; every adapter sends its own directed Who-Is |
+| The host machine running the BMS/BACnet server | already held | Receiver falls back to an ephemeral port; the Who-Is goes out from that same socket, and devices answer its source address as ASHRAE 135 requires |
+
+The second case is not a degraded mode. A device that answers the request's source
+address is found normally; only a device that broadcasts its I-Am blindly to 47808 would
+be missed, and those are rare. Windows Firewall is stateful, so the reply to an outbound
+datagram is allowed even when inbound 47808 is blocked. The status bar shows the port in
+use, and the Network view explains it in one sentence rather than raising an alarm.
+
+The built-in demo network is never started automatically, and a real scan never targets
+loopback. Earlier builds did both, so three simulated devices appeared in every site scan.
+A commissioning tool must never invent a device: the demo only runs when the operator
+presses Start, and the client only talks to loopback while it does.
+
 ### Why a scan can come back empty
 
 Work down this list — it is ordered by how often each one is the actual cause.
@@ -598,7 +647,8 @@ test_mstp.py            24 assertions: MS/TP frame codec + loopback discover/rea
 test_bbmd.py            13 assertions: foreign-device registration, BDT/FDT, large device
 test_modbus.py          54 assertions: codec, CRC, TCP/RTU master-slave, live pymodbus server
 test_modbus_api.py      43 assertions: Modbus HTTP API end to end
-test_discovery.py       54 assertions: device-instance ranges, socket layout, live scan
+test_discovery.py       73 assertions: device-instance ranges, socket layout, live scan,
+                        host-machine port busy, demo isolation, localised ipconfig
 ```
 
 Every API route is transport-agnostic. The server resolves a device reference to either an
@@ -614,10 +664,10 @@ python test_mstp.py         # 24 passed, 0 failed
 python test_bbmd.py         # 13 passed, 0 failed
 python test_modbus.py       # 54 passed, 0 failed
 python test_modbus_api.py   # 43 passed, 0 failed
-python test_discovery.py    # 54 passed, 0 failed
+python test_discovery.py    # 73 passed, 0 failed
 ```
 
-219 checks in total. The MS/TP test runs against an in-process loopback slave, so it needs
+238 checks in total. The MS/TP test runs against an in-process loopback slave, so it needs
 no serial hardware: real frame encoding, CRC validation, token passing, Who-Is,
 ReadProperty, WriteProperty, priority-array readback, and relinquish.
 

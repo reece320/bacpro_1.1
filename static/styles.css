@@ -382,12 +382,13 @@ table.points tbody tr:last-child td { border-bottom: 0; }
 .kv dt { color: var(--ink-3); }
 .kv dd { margin: 0; font-weight: 600; overflow-wrap: anywhere; }
 
-.prio-table { width: 100%; border-collapse: collapse; font-size: 11px; }
-.prio-table td { padding: 1px 6px; line-height: 1.5; border-bottom: 1px solid var(--line-2); }
-.prio-table td:first-child { color: var(--ink-3); font-family: var(--mono); width: 30px; }
-.prio-table td:last-child { text-align: right; font-family: var(--mono); font-weight: 600; }
-.prio-table tr.active td { background: #eef5fb; color: #14568c; }
-.prio-table tr.active td:first-child { color: #14568c; font-weight: 700; }
+.prio-table { width: 100%; border-collapse: collapse; font-size: 11px; table-layout: fixed; }
+.prio-table td { padding: 1px 6px; line-height: 1.55; border-bottom: 1px solid var(--line-2); }
+.prio-table .prio-num { color: var(--ink-3); font-family: var(--mono); width: 26px; text-align: right; }
+.prio-table .prio-value { font-family: var(--mono); font-weight: 600; text-align: right; }
+.prio-table td:nth-child(3) { border-left: 1px solid var(--line); padding-left: 12px; }
+.prio-table .prio-null { color: var(--ink-3); font-weight: 400; }
+.prio-table .prio-value.active { background: #eef5fb; color: #14568c; font-weight: 700; }
 
 .command { display: flex; flex-direction: column; gap: 8px; background: #f8fafc; border: 1px solid var(--line); border-radius: 7px; padding: 10px; }
 .command .row { display: flex; gap: 8px; }
