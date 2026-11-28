@@ -217,11 +217,57 @@ def test_indexed_fallback_is_fast():
         sim.stop()
 
 
+def test_picky_devices_still_read():
+    """A device that refuses RPM, or refuses the merged request, must still
+    report names, values, units and status.
+
+    1.4.0 folded present-value/status-flags/units into the metadata request to
+    halve first-load time.  A controller that rejects the wider request sent
+    every point into the single-read fallback, where property keys were stored
+    as (id, None) instead of id -- so the whole table came back as AI-101 with
+    no value, no units and status "Unknown".  Both the fallback keys and the
+    merged-request degrade path are covered here.
+    """
+    print("== picky devices ==")
+    server.ip_client.demo_target = False
+    personalities = [
+        ("rejects the merged request", 47856, {"max_props_per_object": 2}),
+        ("refuses RPM entirely", 47857, {"refuse_rpm": True}),
+    ]
+    for label, port, kwargs in personalities:
+        sim = BacnetSimulator(port=port, **kwargs)
+        sim.start()
+        time.sleep(0.3)
+        try:
+            started = time.time()
+            data = _load(port, 1001)
+            elapsed = time.time() - started
+            points = [o for o in data["objects"] if o["type"] != 8]
+            named = [o for o in points if not o["name"].startswith(
+                ("AI-", "AO-", "AV-", "BI-", "BO-", "BV-", "MSI-", "MSO-", "MSV-"))]
+            valued = [o for o in points if o["present_value"] is not None]
+            united = [o for o in points if o["units"]]
+            known = [o for o in points if o["status"] != "Unknown"]
+            check(f"{label}: every point has a name", len(named) == len(points),
+                  f"{len(named)}/{len(points)}")
+            check(f"{label}: every point has a value", len(valued) == len(points),
+                  f"{len(valued)}/{len(points)}")
+            check(f"{label}: analog points have units", len(united) >= 11,
+                  len(united))
+            check(f"{label}: every point has a status", len(known) == len(points),
+                  f"{len(known)}/{len(points)}")
+            check(f"{label}: still loads quickly", elapsed < 10.0, f"{elapsed:.2f}s")
+            print(f"        {label}: {len(points)} points in {elapsed:.2f}s")
+        finally:
+            sim.stop()
+
+
 def main():
     test_all_nine_types()
     test_writes_to_every_commandable_type()
     test_large_device_load_is_fast()
     test_indexed_fallback_is_fast()
+    test_picky_devices_still_read()
     test_route_is_pinned_after_success()
     test_batches_overlap()
     print(f"\n{PASS} passed, {FAIL} failed")

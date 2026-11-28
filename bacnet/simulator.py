@@ -196,13 +196,28 @@ def _build_devices(large_points: int = 0) -> dict[int, dict]:
 
 
 class BacnetSimulator:
+    # Class-level defaults: MstpSlaveSim subclasses this and deliberately does
+    # not call __init__ (it has no UDP socket), so these must resolve even when
+    # the constructor never ran.
+    refuse_whole_array = False
+    refuse_rpm = False
+    max_props_per_object = 0
+
     def __init__(self, port: int = DEMO_PORT, large_points: int = 0,
-                 refuse_whole_array: bool = False):
+                 refuse_whole_array: bool = False,
+                 refuse_rpm: bool = False,
+                 max_props_per_object: int = 0):
         self.port = port
         self.devices = _build_devices(large_points)
         # Some controllers answer object-list index 0 but refuse a whole-array
         # read (no segment support).  Flip this on to exercise the indexed path.
         self.refuse_whole_array = refuse_whole_array
+        # A B-ASC box is allowed to not implement ReadPropertyMultiple at all.
+        self.refuse_rpm = refuse_rpm
+        # ...and plenty of devices implement RPM but reject a request that asks
+        # for "too many" properties per object.  This is the failure mode that
+        # made a merged metadata+live request come back empty on a real site.
+        self.max_props_per_object = max_props_per_object
         self.sock: Optional[socket.socket] = None
         self._running = False
         self._thread: Optional[threading.Thread] = None
@@ -526,6 +541,17 @@ class BacnetSimulator:
         except Exception:
             return
 
+        # A Reject-PDU is what a device that cannot serve this request sends.
+        # bacpro has to degrade to metadata-only and then to single reads
+        # rather than reporting every point as nameless.
+        if self.refuse_rpm:
+            self._send_reject(invoke, 0x0E, addr, reason=9)   # unrecognized-service
+            return
+        if self.max_props_per_object and any(
+                len(props) > self.max_props_per_object for _t, _i, props in specs):
+            self._send_reject(invoke, 0x0E, addr, reason=0)   # other
+            return
+
         # Standard ReadPropertyMultiple-ACK: the service body starts directly
         # at the first object identifier (no outer opening tag), and each
         # ReadResult is an untagged SEQUENCE led by [2] propertyIdentifier.
@@ -716,6 +742,10 @@ class BacnetSimulator:
             self.sock.sendto(frame, addr)
         except OSError:
             pass
+
+    def _send_reject(self, invoke: int, service: int, addr, reason: int = 0):
+        """Reject-PDU (clause 20.1.5): pdu type 6, invoke id, service, reason."""
+        self._send(bytes([0x60, invoke, service, reason]), addr)
 
     def _send_error(self, invoke: int, obj_type: int, obj_instance: int,
                     prop: int, addr, error_class: int = 2, code: int = 32,

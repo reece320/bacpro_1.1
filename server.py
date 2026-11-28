@@ -21,7 +21,7 @@ from bacnet.constants import (
 import inventory as inv
 
 APP_NAME = "bacpro"
-APP_VERSION = "1.4.0"
+APP_VERSION = "1.4.1"
 
 
 def _data_dir() -> str:
@@ -353,6 +353,12 @@ def parse_targets(raw: str) -> list[tuple[str, int]]:
 
 
 RPM_UNSUPPORTED: set = set()      # devices that answered "no such service"
+# Devices that implement RPM but reject a request asking for several properties
+# per object.  Asking for name+description+present-value+status-flags+units in
+# one request is twice as fast, but a controller that refuses the wider request
+# must be walked with metadata only -- otherwise every point comes back
+# nameless, valueless and unitless, which is exactly what 1.4.0 shipped.
+MERGED_UNSUPPORTED: set = set()
 
 
 def _addr_key(address) -> str:
@@ -416,7 +422,12 @@ def read_props(address, obj_type, obj_instance, props, timeout=None) -> dict:
     }
     values = {}
     for future in as_completed(futures):
-        values[futures[future]] = future.result()
+        pid, index = futures[future]
+        # Same key shape as the RPM path above: a plain property id when there
+        # is no array index.  Returning (pid, None) here made every caller's
+        # ``values.get(PROPERTIES["object-name"])`` miss, so a device without
+        # RPM showed every point as nameless with no value and no units.
+        values[pid if index is None else (pid, index)] = future.result()
     return values
 
 
@@ -475,7 +486,8 @@ def read_many(address, specs, timeout=None) -> dict:
                                     pid, index)] = (obj_type, obj_instance, pid, index)
     for future in as_completed(futures):
         obj_type, obj_instance, pid, index = futures[future]
-        out.setdefault((obj_type, obj_instance), {})[(pid, index)] = future.result()
+        out.setdefault((obj_type, obj_instance), {})[
+            pid if index is None else (pid, index)] = future.result()
     return out
 
 
@@ -703,25 +715,51 @@ def read_metadata_batch(address, inst: int, object_ids, with_live: bool = False)
         return []
     kind, addr = resolve_address(address)
     key = f"{kind}:{addr}"
-    batch_size = _apdu_batch_size(address, 6 if with_live else 3, META_BATCH)
+    merged = with_live and key not in MERGED_UNSUPPORTED
 
-    groups = []
-    for batch in _batches(object_ids, batch_size):
-        specs = []
-        for obj_type, obj_instance in batch:
-            props = [PROPERTIES["object-name"], PROPERTIES["description"]]
-            if with_live:
-                props += [PROPERTIES["present-value"], PROPERTIES["status-flags"]]
-                if obj_type in (0, 1, 2):
-                    props.append(PROPERTIES["units"])
-            # Multi-state objects carry their state labels in a second array.
-            # MSI (13) and MSO (14) were missed here, so their present value
-            # was shown as a bare number instead of the state name.
-            if obj_type in (13, 14, 19):
-                props.append(PROPERTIES["number-of-states"])
-            specs.append((obj_type, obj_instance, props))
-        groups.append(specs)
-    data = _parallel_read_many(address, groups, key)
+    def build(live: bool):
+        """RPM spec-groups for the object list, with or without live values."""
+        size = _apdu_batch_size(address, 6 if live else 3, META_BATCH)
+        groups = []
+        for batch in _batches(object_ids, size):
+            specs = []
+            for obj_type, obj_instance in batch:
+                props = [PROPERTIES["object-name"], PROPERTIES["description"]]
+                if live:
+                    props += [PROPERTIES["present-value"],
+                              PROPERTIES["status-flags"]]
+                    if obj_type in (0, 1, 2):
+                        props.append(PROPERTIES["units"])
+                # Multi-state objects carry their state labels in a second
+                # array.  MSI (13) and MSO (14) were missed here, so their
+                # present value was a bare number instead of the state name.
+                if obj_type in (13, 14, 19):
+                    props.append(PROPERTIES["number-of-states"])
+                specs.append((obj_type, obj_instance, props))
+            groups.append(specs)
+        return groups, size
+
+    groups, batch_size = build(merged)
+    if merged:
+        # Probe with the first batch before committing to the whole walk.  A
+        # device that rejects the wide request then costs one request, not a
+        # full pass, and the rest of the walk is metadata-only.
+        try:
+            probe = _parallel_read_many(address, [groups[0]], key)
+        except Exception:  # noqa: BLE001 - a reject is a fallback, not a failure
+            probe = {}
+        if not any(values.get(PROPERTIES["object-name"])
+                   for values in probe.values()):
+            MERGED_UNSUPPORTED.add(key)
+            merged = False
+            groups, batch_size = build(False)
+            data = _parallel_read_many(address, groups, key)
+        else:
+            data = dict(probe)
+            if len(groups) > 1:
+                data.update(_parallel_read_many(address, groups[1:], key))
+    else:
+        data = _parallel_read_many(address, groups, key)
 
     # State text needs a second pass: the count is only known once the first
     # reply lands.  Those requests are independent too, so batch them in
@@ -959,8 +997,12 @@ def load_device(address, inst: int, refresh: bool = False) -> dict:
 
     # A walk now returns metadata *and* live values, so a load that just
     # completed does not need a second full sweep.  Only a later poll does.
-    if (time.time() - meta.get("loaded_at", 0) <= fresh_window
-            and all("present_value" in o for o in meta["objects"])):
+    # The check is on an actual value, not just the key: a device that refuses
+    # the merged request leaves ``present_value`` present-but-None, and treating
+    # that as "already live" is what showed every point as blank.
+    has_live = any(o.get("present_value") is not None
+                   for o in meta["objects"] if o["type"] != 8)
+    if time.time() - meta.get("loaded_at", 0) <= fresh_window and has_live:
         live_objects = [dict(o) for o in meta["objects"]]
     else:
         live_objects = read_live_batch(address, meta["objects"])

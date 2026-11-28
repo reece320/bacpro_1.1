@@ -439,6 +439,32 @@ single-shot tool misses.
 > falls back to an ephemeral port rather than pretending the network is empty — but in
 > that state only directed/unicast targets will answer.
 
+### Blank point names, values and units (1.4.1)
+
+1.4.0 made the load fast and, on some controllers, empty. Points appeared with a
+placeholder name (`AI-101`), no present value, no units and status *Unknown*. Two bugs
+combined, and both are now covered by tests.
+
+**The fallback stored property keys in the wrong shape.** When a device has no
+ReadPropertyMultiple, or rejects a request, bacpro reads each property individually. The
+RPM path keys a result by property id (`77`); the fallback keyed it by `(77, None)`. Every
+caller then asked for `values.get(77)`, got `None`, and the row was built from nothing. The
+keys are normalised in both fallbacks now, which also fixes the value readback after a
+write on a non-RPM device.
+
+**The merged request was wider than some devices accept.** Folding present-value,
+status-flags and units into the metadata request halved the round trips, but a controller
+that caps how many properties it will return per object rejects the wider request outright.
+That device then fell into the broken fallback above, so *every* point came back blank.
+bacpro now probes with the first batch: if the merged request is refused it marks that
+device as metadata-only and walks the rest without live properties, then reads values in
+the normal live pass. One wasted request per device per session, no loss of information.
+
+The simulator gained `refuse_rpm` and `max_props_per_object` options so both personalities
+are exercised in `test_points.py`: a device that refuses RPM entirely and one that refuses
+anything wider than two properties per object must still report a name, a value, units and
+a status for every point.
+
 ### Windows Firewall
 
 On Windows the first bind to UDP 47808 usually raises a prompt. If it was dismissed, or
@@ -903,14 +929,16 @@ python test_modbus_api.py   # 43 passed, 0 failed
 python test_discovery.py    # 97 passed, 0 failed
 python test_inventory.py    # 64 passed, 0 failed
 python test_routing.py      # 32 passed, 0 failed
-python test_points.py       # 60 passed, 0 failed
+python test_points.py       # 70 passed, 0 failed
 ```
 
-424 checks in total. `test_points.py` covers all nine standard point types end to end and
+434 checks in total. `test_points.py` covers all nine standard point types end to end and
 asserts the speed guarantees directly: a 3,000-object device must load in under ten
 seconds, the indexed fallback must do the same, a live sweep must overlap rather than
 serialise, and every commandable type must accept a write in under a second while AI, BI
-and MSI refuse one. The MS/TP test runs against an in-process loopback slave, so it needs
+and MSI refuse one. It also walks two deliberately awkward controllers -- one that refuses
+ReadPropertyMultiple and one that refuses any request wider than two properties per
+object -- and insists every point still has a name, a value, units and a status. The MS/TP test runs against an in-process loopback slave, so it needs
 no serial hardware: real frame encoding, CRC validation, token passing, Who-Is,
 ReadProperty, WriteProperty, priority-array readback, and relinquish.
 

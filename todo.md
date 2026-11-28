@@ -74,3 +74,16 @@ Flask + vanilla-JS desktop tool.
 
 Measured: 3,000-object first load 0.91 s (was >4 min); poll refresh 0.00 s from cache, 0.54 s live;
 live sweep of 1,200 objects 0.13 s; writes 0 ms in the audit log; 424 checks green.
+
+## 8. Round F — v1.4.1 "points actually read"
+- [x] Reproduce: `max_props_per_object=2` and `refuse_rpm` personalities show AI-101 / — / Unknown
+- [x] Fix fallback property keys: `(id, None)` -> `id` in `read_many` and `read_props`
+- [x] Probe the merged request; degrade to metadata-only per device (`MERGED_UNSUPPORTED`)
+- [x] `load_device` freshness check requires a real value, not just the key
+- [x] Simulator `refuse_rpm` / `max_props_per_object` + class-level defaults for `MstpSlaveSim`
+- [x] Regression tests for both personalities (70 point checks, 434 total)
+- [x] Bump 1.4.1, rebuild exe, regenerate zip, README, commit
+
+Verified through the API and the UI: a controller that refuses the merged request now
+lists 21 points with real names, values, units and Normal status, and a write returns
+55.5 / Overridden in 0 ms.
