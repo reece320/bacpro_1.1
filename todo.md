@@ -87,3 +87,21 @@ live sweep of 1,200 objects 0.13 s; writes 0 ms in the audit log; 424 checks gre
 Verified through the API and the UI: a controller that refuses the merged request now
 lists 21 points with real names, values, units and Normal status, and a write returns
 55.5 / Overridden in 0 ms.
+
+## 9. Round G — v1.4.2 "snappy on a real controller"
+- [x] Reproduce the site profile: 297 objects, 135 points, 40 ms/request
+- [x] Prove the root cause: 72.12 s when the controller silently drops inapplicable requests
+- [x] `VALUE_TYPES` / `ANALOG_TYPES` capability map in `bacnet/constants.py`
+- [x] `_has_value()` / `_value_props()` shared rule in `server.py`; metadata + live passes use it
+- [x] Stop asking the Device object for a description (last 6 s of the 7 s that remained)
+- [x] `NO_VALUE_TYPES` per-device negative cache, learned only when other types answered
+- [x] Simulator: `site_device`, `latency`, `silent_unknown_property` flags
+- [x] Refresh button: always re-read every point value, reuse cached object list, write back to cache
+- [x] Settings view: enable/disable object types, poll interval, persisted to `settings.json`
+- [x] Walk filters by enabled types; skipped count surfaced in the table footer
+- [x] Tests: site profile (both personalities), refresh re-read, settings filter (85 point checks, 449 total)
+- [x] Bump 1.4.2, rebuild exe, regenerate zip, README, commit
+
+Measured: site profile 297 objects / 135 points loads in 0.78 s in both personalities (was
+72.12 s); Refresh re-reads 50 -> 60 -> 70 on consecutive immediate presses; default
+settings hide the 162 non-point objects, all-types-on shows 297, analog-only shows 35.

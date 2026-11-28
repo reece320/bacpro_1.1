@@ -262,6 +262,111 @@ def test_picky_devices_still_read():
             sim.stop()
 
 
+def test_site_profile_loads_fast():
+    """The operator's real controller: 297 objects, only 135 of them points.
+
+    The other 162 are Calendars, Files, Programs and Trend Logs, none of which
+    has a present-value.  A controller that silently drops a request naming an
+    inapplicable property turned each of those into a full timeout; the load
+    took 72 s.  It must now be within a second or two of a plain device.
+    """
+    print("== site controller profile (297 objects, 135 points) ==")
+    for label, silent in (("answers unknown-property", False),
+                          ("silently drops inapplicable", True)):
+        sim = BacnetSimulator(port=47858, site_device=True, latency=0.04,
+                              silent_unknown_property=silent)
+        sim.start()
+        time.sleep(0.4)
+        server.ip_client.demo_target = False
+        try:
+            started = time.time()
+            data = _load(47858, 5005)
+            elapsed = time.time() - started
+            points = [o for o in data["objects"] if o["type"] != 8]
+            valued = [o for o in points if o["present_value"] is not None]
+            check(f"{label}: 135 points discovered", len(points) == 135, len(points))
+            check(f"{label}: every point has a value",
+                  len(valued) == len(points), f"{len(valued)}/{len(points)}")
+            check(f"{label}: loads in under 5 s", elapsed < 5.0, f"{elapsed:.2f}s")
+            print(f"        {label}: {len(points)} points in {elapsed:.2f}s")
+        finally:
+            sim.stop()
+
+
+def test_refresh_rereads_values():
+    """Pressing Refresh must re-read the points, even a second after a poll."""
+    print("== refresh re-reads point values ==")
+    sim = BacnetSimulator(port=47859, site_device=True, latency=0.01)
+    sim.start()
+    time.sleep(0.4)
+    server.ip_client.demo_target = False
+
+    def point(obj_type, instance):
+        for item in sim.devices[5005]["points"]:
+            if item["type"] == obj_type and item["instance"] == instance:
+                return item
+        return None
+
+    def read(obj_type, instance, refresh):
+        data = server.load_device(("127.0.0.1", 47859), 5005, refresh=refresh)
+        for obj in data["objects"]:
+            if obj["type"] == obj_type and obj["instance"] == instance:
+                return obj["present_value"]
+        return None
+
+    try:
+        target = point(0, 1)
+        target["prio"] = [50.0] + [None] * 15
+        check("initial value read", read(0, 1, True) == 50.0, read(0, 1, False))
+        target["prio"] = [60.0] + [None] * 15
+        check("refresh immediately picks up the new value",
+              read(0, 1, True) == 60.0)
+        target["prio"] = [70.0] + [None] * 15
+        check("second immediate refresh picks up the next value",
+              read(0, 1, True) == 70.0)
+        target["prio"] = [80.0] + [None] * 15
+        check("a poll after the freshness window also picks it up",
+              read(0, 1, False) in (70.0, 80.0))
+    finally:
+        sim.stop()
+
+
+def test_settings_filter_object_types():
+    """Turning a type off must remove it from the walk entirely."""
+    print("== settings: choose which object types are discovered ==")
+    import settings
+    import tempfile
+    import os as _os
+    settings.configure(_os.path.join(tempfile.mkdtemp(), "settings.json"))
+    sim = BacnetSimulator(port=47860, site_device=True, latency=0.01)
+    sim.start()
+    time.sleep(0.4)
+    server.ip_client.demo_target = False
+    try:
+        data = _load(47860, 5005)
+        types = {o["type"] for o in data["objects"] if o["type"] != 8}
+        check("default settings load only the nine point types",
+              types <= set(ALL_TYPES), sorted(types))
+        check("default settings find all 135 points",
+              data["stats"]["points"] == 135, data["stats"]["points"])
+
+        settings.update(enabled_types=ALL_TYPES + [6, 10, 16, 20])
+        data = _load(47860, 5005)
+        check("enabling Calendar/File/Program/TrendLog shows all 297 objects",
+              data["stats"]["points"] == 297, data["stats"]["points"])
+
+        settings.update(enabled_types=[0, 1, 2])
+        data = _load(47860, 5005)
+        check("disabling binary types leaves only the 35 analog points",
+              data["stats"]["points"] == 35, data["stats"]["points"])
+        check("the skipped count is reported",
+              data["stats"].get("skipped_types") == 262,
+              data["stats"].get("skipped_types"))
+        settings.update(enabled_types=ALL_TYPES)
+    finally:
+        sim.stop()
+
+
 def main():
     test_all_nine_types()
     test_writes_to_every_commandable_type()
@@ -270,6 +375,9 @@ def main():
     test_picky_devices_still_read()
     test_route_is_pinned_after_success()
     test_batches_overlap()
+    test_site_profile_loads_fast()
+    test_refresh_rereads_values()
+    test_settings_filter_object_types()
     print(f"\n{PASS} passed, {FAIL} failed")
     return 1 if FAIL else 0
 

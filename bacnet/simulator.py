@@ -56,6 +56,9 @@ P_RELINQUISH_DEFAULT = 104
 
 COMMANDABLE = (1, 2, 4, 5, 14, 19)   # AO, AV, BO, BV, MO, MSV
 
+from .constants import ANALOG_TYPES, VALUE_TYPES  # noqa: F401  (re-exported)
+
+
 
 def _point(obj_type: int, instance: int, name: str, description: str,
            pv, units: Optional[int] = None, jitter: float = 0.0,
@@ -75,7 +78,53 @@ def _point(obj_type: int, instance: int, name: str, description: str,
     }
 
 
-def _build_devices(large_points: int = 0) -> dict[int, dict]:
+def _build_site_device() -> dict:
+    """A controller shaped like the one on the operator's site.
+
+    AI 3, AO 2, AV 30, BI 9, BV 90, Calendar 5, File 64, MSV 1, Program 14,
+    Trend Log 79.  Only 135 of the 297 objects are points; the other 162 are
+    Files, Trend Logs, Programs and Calendars, which have no present-value at
+    all.  This is the profile that made a load take over a minute: the walk was
+    asking every one of those 162 objects for present-value and status-flags,
+    and on a controller that does not answer an inapplicable property each of
+    those requests sat out a full timeout.
+    """
+    points = []
+    for i in range(1, 4):
+        points.append(_point(0, i, f"Zone Temp {i}", "Zone temperature", 21.0 + i, 62, 0.3))
+    for i in range(1, 3):
+        points.append(_point(1, i, f"Valve {i}", "Valve command", 40.0 + i, 95, 1.0))
+    for i in range(1, 31):
+        points.append(_point(2, i, f"Setpoint {i}", "Configured setpoint", 18.0 + i * 0.5, 62))
+    for i in range(1, 10):
+        points.append(_point(3, i, f"Status Input {i}", "Binary status input", i % 2))
+    for i in range(1, 91):
+        points.append(_point(5, i, f"Software Flag {i}", "Binary software flag", i % 2))
+    points.append(_point(19, 1, "Occupancy Mode", "Scheduler occupancy state", 1,
+                         states=["Unoccupied", "Occupied", "Bypass", "Standby"]))
+    for i in range(1, 6):
+        points.append(_point(6, i, f"Calendar {i}", "Holiday calendar", None))
+    for i in range(1, 65):
+        points.append(_point(10, i, f"File {i}", "Controller data file", None))
+    for i in range(1, 15):
+        points.append(_point(16, i, f"Program {i}", "Control program", None))
+    for i in range(1, 80):
+        points.append(_point(20, i, f"Trend Log {i}", "Trend log buffer", None))
+    return {
+        "instance": 5005,
+        "name": "SITE-5005",
+        "model": "BAC-SITE-5005",
+        "firmware": "3.2.1",
+        "software": "bacpro Sim 1.0",
+        "location": "Site / Plantroom",
+        "description": "Site controller",
+        "vendor_id": 999,
+        "vendor_name": "bacpro",
+        "points": points,
+    }
+
+
+def _build_devices(large_points: int = 0, site_device: bool = False) -> dict[int, dict]:
     ahu_points = [
         _point(0, 1, "Space Temperature", "Zone temperature sensor", 22.4, 62, 0.35),
         _point(0, 2, "Supply Air Temperature", "Discharge air temperature", 13.8, 62, 0.25),
@@ -192,6 +241,8 @@ def _build_devices(large_points: int = 0) -> dict[int, dict]:
             "vendor_name": "bacpro",
             "points": bulk,
         }
+    if site_device:
+        devices[5005] = _build_site_device()
     return devices
 
 
@@ -202,13 +253,26 @@ class BacnetSimulator:
     refuse_whole_array = False
     refuse_rpm = False
     max_props_per_object = 0
+    silent_unknown_property = False
+    latency = 0.0
 
     def __init__(self, port: int = DEMO_PORT, large_points: int = 0,
                  refuse_whole_array: bool = False,
                  refuse_rpm: bool = False,
-                 max_props_per_object: int = 0):
+                 max_props_per_object: int = 0,
+                 site_device: bool = False,
+                 latency: float = 0.0,
+                 silent_unknown_property: bool = False):
         self.port = port
-        self.devices = _build_devices(large_points)
+        self.devices = _build_devices(large_points, site_device)
+        # A real controller is not instantaneous.  A routed MS/TP device or a
+        # busy plant controller answers in tens of milliseconds; modelling that
+        # is the only way to measure a load honestly.
+        self.latency = latency
+        # A controller that does not answer an inapplicable property at all
+        # (rather than returning an error) is the worst case: every such
+        # request costs a full timeout.  Flip this on to reproduce it.
+        self.silent_unknown_property = silent_unknown_property
         # Some controllers answer object-list index 0 but refuse a whole-array
         # read (no segment support).  Flip this on to exercise the indexed path.
         self.refuse_whole_array = refuse_whole_array
@@ -272,6 +336,8 @@ class BacnetSimulator:
                 continue
             except OSError:
                 break
+            if self.latency:
+                time.sleep(self.latency)
             try:
                 self._handle(data, addr)
             except Exception:
@@ -551,6 +617,16 @@ class BacnetSimulator:
                 len(props) > self.max_props_per_object for _t, _i, props in specs):
             self._send_reject(invoke, 0x0E, addr, reason=0)   # other
             return
+        if self.silent_unknown_property:
+            # Some controllers drop a request that names a property they do not
+            # have instead of answering unknown-property.  That turns every
+            # inapplicable property into a full timeout, which is the worst
+            # real-world case and the one worth benchmarking.
+            for otype, oinst, props in specs:
+                for pid, index in props:
+                    value, kind = self._lookup(otype, oinst, pid, index)
+                    if value is None and kind is None:
+                        return
 
         # Standard ReadPropertyMultiple-ACK: the service body starts directly
         # at the first object identifier (no outer opening tag), and each
@@ -623,6 +699,12 @@ class BacnetSimulator:
 
     def _point_property(self, point: dict, prop: int, index):
         obj_type = point["type"]
+        # Types with no present-value must answer "unknown property" for it,
+        # exactly like a real controller.  Answering a made-up value would hide
+        # the very waste this profile exists to measure.
+        if obj_type not in VALUE_TYPES and prop in (
+                P_PRESENT_VALUE, P_STATUS_FLAGS, P_UNITS):
+            return None, None
         if prop == P_OBJECT_IDENTIFIER:
             return (obj_type, point["instance"]), "objid"
         if prop == P_OBJECT_NAME:

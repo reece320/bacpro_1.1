@@ -51,6 +51,22 @@ OBJECT_TYPES = {
     47: "Direction",
 }
 
+# Object types that actually carry a present-value, and therefore status-flags.
+# Calendar, File, Program, Schedule, Trend Log, Trend Log Multiple, Event Log,
+# Notification Class, Event Enrollment, Network Port and the access-control
+# types do not.  Asking one of those for a present-value costs a round trip
+# that comes back as unknown-property -- or, on a controller that silently
+# drops inapplicable requests, a full timeout.  On a real site controller with
+# 64 Files and 79 Trend Logs that was 648 wasted requests and over a minute.
+VALUE_TYPES = {
+    0, 1, 2, 3, 4, 5, 11, 12, 13, 14, 18, 19, 21, 22, 23, 24, 28, 29,
+    30, 31, 33, 34, 35, 36, 37, 38, 39, 40, 41,
+}
+
+# Of those, the ones whose present-value is a REAL and which carry engineering
+# units.  Binary and multi-state objects have no units property.
+ANALOG_TYPES = {0, 1, 2, 12, 18, 23, 24}
+
 # Short labels for table badges
 OBJECT_SHORT = {
     0: "AI", 1: "AO", 2: "AV", 3: "BI", 4: "BO", 5: "BV",

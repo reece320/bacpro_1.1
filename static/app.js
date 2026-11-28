@@ -60,6 +60,7 @@
     cmdDirty: false,         // true while the operator has typed a value
     scan: null,              // last scan payload (phase, counts, log)
     scanTimer: null,         // setInterval handle while a scan is running
+    settings: null,          // /api/settings payload
   };
 
   /* ------------------------------------------------------------------ api */
@@ -722,7 +723,10 @@ async function loadDevice(refresh) {
     // for a different device must not be swallowed, and its reply must win.
     const seq = ++loadSeq;
     state.loading = true;
-    if (refresh) state.loadFailedAt = 0;
+    if (refresh) {
+      state.loadFailedAt = 0;
+      toast("Refreshing point values\u2026", null, 1200);
+    }
     state.loadError = null;
     renderMain();
     startLoadingClock();
@@ -743,6 +747,10 @@ async function loadDevice(refresh) {
       renderMain();
       renderDevices();
       updateAlarmBanner();
+      if (refresh) {
+        const n = (data.stats && data.stats.points) || (data.objects || []).length;
+        toast(`Refreshed ${n} points`, "ok", 1600);
+      }
       if (state.point) {
         const fresh = findObject(state.point.type, state.point.instance);
         if (fresh) {
@@ -833,6 +841,7 @@ async function loadDevice(refresh) {
     if (state.view === "commissioning") return renderAuditView();
     if (state.view === "network") return renderNetworkView();
     if (state.view === "modbus") return renderModbusView();
+    if (state.view === "settings") return renderSettingsView();
 
     if (!state.selected) return renderEmpty();
     if (!state.data) {
@@ -1111,6 +1120,9 @@ async function loadDevice(refresh) {
     const foot = el("div", "table-foot");
     foot.innerHTML =
       `<span>${rows.length} of ${points.length} points</span>` +
+      (state.data && state.data.stats && state.data.stats.skipped_types
+        ? `<span class="muted">${state.data.stats.skipped_types} objects hidden by Settings</span>`
+        : "") +
       "<span>Click a row to inspect & command</span>";
     wrap.appendChild(foot);
 
@@ -2696,6 +2708,114 @@ async function loadDevice(refresh) {
         .join("");
   }
 
+  /* ---------------------------------------------------------------- settings */
+  async function loadSettings() {
+    try {
+      state.settings = await api("/api/settings");
+    } catch (err) {
+      state.settings = null;
+    }
+    if (state.view === "settings") renderMain();
+  }
+
+  function renderSettingsView() {
+    const main = $("#main");
+    const s = state.settings;
+    if (!s) {
+      main.innerHTML =
+        '<div class="empty"><div class="empty-mark">' + icon("gear") +
+        "</div><h3>Settings</h3><p>Reading settings\u2026</p></div>";
+      loadSettings();
+      return;
+    }
+    const on = new Set(s.enabled_types || []);
+    const rows = (s.types || []).map((t) => {
+      const checked = on.has(t.id);
+      const isPoint = (s.point_types || []).includes(t.id);
+      return (
+        '<label class="type-row' + (isPoint ? " is-point" : "") + '">' +
+        '<input type="checkbox" data-type="' + t.id + '"' +
+        (checked ? " checked" : "") + ">" +
+        '<span class="type-name">' + esc(t.name) + "</span>" +
+        '<span class="type-id">' + t.id + "</span>" +
+        "</label>"
+      );
+    }).join("");
+
+    main.innerHTML =
+      '<div class="view-head"><div><h2>Settings</h2>' +
+      '<p class="muted">Choose what bacpro asks controllers for. Fewer object ' +
+      "types means a faster load and a lighter poll.</p></div></div>" +
+      '<div class="card settings-card">' +
+      '<div class="card-head"><h3>Object types to discover</h3>' +
+      '<span class="muted" id="settingsCount"></span></div>' +
+      '<p class="settings-note">A controller often carries dozens of Files, ' +
+      "Trend Logs and Programs that this tool never reads. Leaving them off " +
+      "stops bacpro asking for them at all \u2014 on a site controller with 64 " +
+      "Files and 79 Trend Logs that is 162 objects and, on some controllers, " +
+      "over a minute of timeouts.</p>" +
+      '<div class="type-grid">' + rows + "</div>" +
+      '<div class="settings-actions">' +
+      '<button class="btn ghost" id="settingsReset">Reset to defaults</button>' +
+      '<button class="btn primary" id="settingsSave">' + icon("check") +
+      " Save settings</button></div>" +
+      "</div>" +
+      '<div class="card settings-card">' +
+      '<div class="card-head"><h3>Polling</h3></div>' +
+      '<p class="settings-note">How often the open device re-reads its point ' +
+      "values. Longer is gentler on a busy controller; shorter feels more " +
+      "live.</p>" +
+      '<label class="poll-row">Refresh every ' +
+      '<input type="number" id="pollSeconds" min="' + Math.round((s.min_poll_ms || 1000) / 1000) +
+      '" max="' + Math.round((s.max_poll_ms || 60000) / 1000) +
+      '" value="' + Math.round((s.poll_ms || 4000) / 1000) + '"> seconds</label>' +
+      "</div>";
+
+    const count = $("#settingsCount");
+    const updateCount = () => {
+      const n = main.querySelectorAll('input[data-type]:checked').length;
+      count.textContent = n + " of " + (s.types || []).length + " enabled";
+    };
+    updateCount();
+    main.querySelectorAll("input[data-type]").forEach((box) =>
+      box.addEventListener("change", updateCount)
+    );
+    $("#settingsReset").addEventListener("click", () => {
+      main.querySelectorAll("input[data-type]").forEach((box) => {
+        box.checked = (s.point_types || []).includes(Number(box.dataset.type));
+      });
+      $("#pollSeconds").value = Math.round(4000 / 1000);
+      updateCount();
+    });
+    $("#settingsSave").addEventListener("click", saveSettings);
+  }
+
+  async function saveSettings() {
+    const main = $("#main");
+    const enabled = [];
+    main.querySelectorAll("input[data-type]:checked").forEach((box) =>
+      enabled.push(Number(box.dataset.type))
+    );
+    const seconds = Number(($("#pollSeconds") || {}).value) || 4;
+    const btn = $("#settingsSave");
+    if (btn) btn.disabled = true;
+    try {
+      state.settings = await api("/api/settings", {
+        method: "POST",
+        headers: { "Content-Type": "application/json" },
+        body: JSON.stringify({ enabled_types: enabled, poll_ms: seconds * 1000 }),
+      });
+      // The cached object list was built under the old filter, so the open
+      // device must be re-walked for the change to show.
+      state.data = null;
+      toast("Settings saved", "ok");
+      renderSettingsView();
+    } catch (err) {
+      toast(err.message, "error");
+      if (btn) btn.disabled = false;
+    }
+  }
+
   /* ------------------------------------------------------------------- view */
   function setView(view) {
     state.view = view;
@@ -2709,6 +2829,7 @@ async function loadDevice(refresh) {
       modRefreshStatus();
     }
     if (view === "network") refreshBbmd();
+    if (view === "settings") loadSettings();
     renderMain();
     if (view === "modbus") modSchedule();
   }
@@ -2883,6 +3004,7 @@ async function loadDevice(refresh) {
     loadAudit();
     loadPorts();
     loadInterfaces();
+    loadSettings();
     // Poll with a self-scheduling timer rather than a fixed interval: a
     // 3,000-point controller needs ~94 RPM batches per sweep, and asking for
     // that every four seconds keeps the device too busy to answer the
@@ -2890,7 +3012,8 @@ async function loadDevice(refresh) {
     const pollDelay = () => {
       const count = (state.data && state.data.objects)
         ? state.data.objects.length : 0;
-      return Math.min(20000, POLL_MS + Math.floor(count / 250) * 1000);
+      const base = (state.settings && state.settings.poll_ms) || POLL_MS;
+      return Math.min(30000, base + Math.floor(count / 250) * 1000);
     };
     const poll = () => {
       // Never stack polls.  A device with thousands of objects can take longer

@@ -14,14 +14,15 @@ from bacnet import BacnetClient, BacnetSimulator, MstpClient, MstpTransport
 from bacnet import firewall, netinfo
 from bacnet.client import DEMO_PORT, BacnetTimeout
 from bacnet.constants import (
-    OBJECT_SHORT, OBJECT_TYPES, PROPERTIES, SEGMENTATION, SYSTEM_STATUS, UNITS,
-    VENDORS,
+    ANALOG_TYPES, OBJECT_SHORT, OBJECT_TYPES, PROPERTIES, SEGMENTATION,
+    SYSTEM_STATUS, UNITS, VALUE_TYPES, VENDORS,
 )
 
 import inventory as inv
+import settings
 
 APP_NAME = "bacpro"
-APP_VERSION = "1.4.1"
+APP_VERSION = "1.4.2"
 
 
 def _data_dir() -> str:
@@ -47,6 +48,7 @@ def _data_dir() -> str:
 
 
 inv.configure(os.path.join(_data_dir(), "inventory.json"))
+settings.configure(os.path.join(_data_dir(), "settings.json"))
 
 
 def _static_dir() -> str:
@@ -700,6 +702,33 @@ def read_object_metadata(address, inst: int, obj_type: int, obj_instance: int) -
 
 META_BATCH = 32          # objects per ReadPropertyMultiple request
 
+# Object types that turned out not to answer present-value, per device.  The
+# capability map in constants is the primary rule; this is the self-correction
+# for a controller that disagrees with it, so we pay for the discovery once
+# instead of on every poll.
+NO_VALUE_TYPES: set = set()          # (device_key, obj_type)
+
+
+def _has_value(obj_type: int, key: str) -> bool:
+    """Does this object type carry a present-value on this device?"""
+    return obj_type in VALUE_TYPES and (key, obj_type) not in NO_VALUE_TYPES
+
+
+def _value_props(obj_type: int, key: str) -> list:
+    """The live properties worth asking this object type for.
+
+    Asking a File or a Trend Log for a present-value is not merely wasted: a
+    controller that silently drops an inapplicable request makes each one cost
+    a full timeout.  On a site controller with 64 Files and 79 Trend Logs that
+    was 648 doomed requests and a 72-second load.
+    """
+    if not _has_value(obj_type, key):
+        return []
+    props = [PROPERTIES["present-value"], PROPERTIES["status-flags"]]
+    if obj_type in ANALOG_TYPES:
+        props.append(PROPERTIES["units"])
+    return props
+
 
 def read_metadata_batch(address, inst: int, object_ids, with_live: bool = False) -> list[dict]:
     """Names, descriptions (and optionally live values) for many objects.
@@ -724,12 +753,15 @@ def read_metadata_batch(address, inst: int, object_ids, with_live: bool = False)
         for batch in _batches(object_ids, size):
             specs = []
             for obj_type, obj_instance in batch:
-                props = [PROPERTIES["object-name"], PROPERTIES["description"]]
+                # The Device object itself is already described by the I-Am and
+                # the device read, and not every controller carries a
+                # description on it.  Asking for one there can cost a timeout
+                # on a controller that drops inapplicable properties.
+                props = [PROPERTIES["object-name"]]
+                if obj_type != 8:
+                    props.append(PROPERTIES["description"])
                 if live:
-                    props += [PROPERTIES["present-value"],
-                              PROPERTIES["status-flags"]]
-                    if obj_type in (0, 1, 2):
-                        props.append(PROPERTIES["units"])
+                    props += _value_props(obj_type, key)
                 # Multi-state objects carry their state labels in a second
                 # array.  MSI (13) and MSO (14) were missed here, so their
                 # present value was a bare number instead of the state name.
@@ -838,12 +870,40 @@ def read_live_batch(address, objects) -> list[dict]:
     for batch in _batches(objects, batch_size):
         specs = []
         for obj in batch:
-            props = [PROPERTIES["present-value"], PROPERTIES["status-flags"]]
-            if obj["type"] in (0, 1, 2):
-                props.append(PROPERTIES["units"])
+            # Objects with no present-value (File, Trend Log, Program,
+            # Calendar, ...) are left out of the request entirely.  Asking a
+            # controller for a property the object cannot have costs a round
+            # trip that some controllers answer with unknown-property and
+            # others simply drop, turning it into a timeout.
+            props = _value_props(obj["type"], key)
+            if not props:
+                continue
             specs.append((obj["type"], obj["instance"], props))
-        groups.append(specs)
-    data = _parallel_read_many(address, groups, key)
+        if specs:
+            groups.append(specs)
+    data = _parallel_read_many(address, groups, key) if groups else {}
+
+    # Self-correction: if a type the capability map says has values came back
+    # with nothing at all for every one of its objects -- while other types in
+    # the same pass answered fine, so the device is definitely talking to us --
+    # then this controller does not answer present-value for that type.
+    # Remember it so the next poll skips it instead of paying the timeout again.
+    seen: dict = {}
+    answered_elsewhere = False
+    for obj in objects:
+        t = obj["type"]
+        got = data.get((t, obj["instance"]), {})
+        hit = got.get(PROPERTIES["present-value"]) is not None
+        if got:
+            answered_elsewhere = True
+        if t not in VALUE_TYPES:
+            continue
+        hits, total = seen.get(t, (0, 0))
+        seen[t] = (hits + (1 if hit else 0), total + 1)
+    if answered_elsewhere:
+        for t, (hits, total) in seen.items():
+            if total and hits == 0:
+                NO_VALUE_TYPES.add((key, t))
 
     out = []
     for obj in objects:
@@ -851,7 +911,7 @@ def read_live_batch(address, objects) -> list[dict]:
         present = values.get(PROPERTIES["present-value"])
         flags = values.get(PROPERTIES["status-flags"])
         units_id = (values.get(PROPERTIES["units"])
-                    if obj["type"] in (0, 1, 2) else None)
+                    if obj["type"] in ANALOG_TYPES else None)
         item = dict(obj)
         item["present_value"] = json_safe(present)
         item["present_value_display"] = format_value(
@@ -936,6 +996,19 @@ def _walk_device(address, kind: str, addr: str, inst: int) -> dict:
                 object_ids.append((value["type"], value["instance"]))
     object_ids = [(item["type"], item["instance"])
                   if isinstance(item, dict) else item for item in object_ids]
+    # Drop the object types the operator has switched off.  This is the single
+    # biggest lever on load time: a site controller with 64 Files and 79 Trend
+    # Logs is 162 objects that will never be read in this tool, and every one
+    # of them used to cost a round trip.
+    wanted = settings.enabled_types()
+    skipped = 0
+    kept = []
+    for obj_type, obj_instance in object_ids:
+        if obj_type in wanted:
+            kept.append((obj_type, obj_instance))
+        else:
+            skipped += 1
+    object_ids = kept
     object_ids.sort(key=lambda item: (item[0], item[1]))
 
     # Metadata *and* live values in one pass, a batch of objects per request.
@@ -948,6 +1021,7 @@ def _walk_device(address, kind: str, addr: str, inst: int) -> dict:
         "loaded_at": time.time(),
         "reported_count": reported,
         "truncated": truncated,
+        "skipped_types": skipped,
     }
 
 
@@ -967,13 +1041,13 @@ def load_device(address, inst: int, refresh: bool = False) -> dict:
             return None
         return entry
 
-    meta = cached(refresh)
+    meta = cached(False)
     if meta is None:
         # Serialise the walk per device.  A poll that arrives while the first
         # walk is still running waits here instead of launching a competing
         # walk, then picks up the result the first caller cached.
         with _load_lock(key):
-            meta = cached(refresh)
+            meta = cached(False)
             if meta is None:
                 # Circuit breaker: after three consecutive failures the device
                 # is quarantined instead of being re-walked on every poll.  One
@@ -1000,12 +1074,23 @@ def load_device(address, inst: int, refresh: bool = False) -> dict:
     # The check is on an actual value, not just the key: a device that refuses
     # the merged request leaves ``present_value`` present-but-None, and treating
     # that as "already live" is what showed every point as blank.
+    #
+    # Refresh is different: it is an explicit instruction to re-read every
+    # point value, so it always sweeps.  It reuses the cached object list
+    # rather than walking the controller again -- the point set does not
+    # change between polls, and re-walking made the button feel slow for no
+    # gain.  A device that has never been walked still gets a full walk above.
     has_live = any(o.get("present_value") is not None
                    for o in meta["objects"] if o["type"] != 8)
-    if time.time() - meta.get("loaded_at", 0) <= fresh_window and has_live:
+    if not refresh and time.time() - meta.get("loaded_at", 0) <= fresh_window and has_live:
         live_objects = [dict(o) for o in meta["objects"]]
     else:
         live_objects = read_live_batch(address, meta["objects"])
+        # Keep the cache in step with what the operator is now looking at, so
+        # the next poll shows the refreshed values instead of the pre-refresh
+        # ones it was holding.
+        meta["objects"] = [dict(o) for o in live_objects]
+        meta["loaded_at"] = time.time()
     live_objects.sort(key=lambda item: (item["type"], item["instance"]))
 
     points = [o for o in live_objects if o["type"] != 8]
@@ -1023,6 +1108,7 @@ def load_device(address, inst: int, refresh: bool = False) -> dict:
             "overrides": overrides,
             "reported_count": meta.get("reported_count", len(live_objects)),
             "truncated": meta.get("truncated", False),
+            "skipped_types": meta.get("skipped_types", 0),
         },
     }
 
@@ -1504,6 +1590,7 @@ def api_status():
             "simulator_fdt": simulator.fdt_entries() if simulator.running else [],
         },
         "server_time": time.strftime("%Y-%m-%d %H:%M:%S"),
+        "settings": settings.snapshot(),
     })
 
 
@@ -1675,6 +1762,35 @@ def api_device():
                "mac": address if kind == "mstp" else None}
         payload["device"] = read_device_summary(address, iam)
     payload["loaded_at"] = time.strftime("%H:%M:%S")
+    return jsonify(payload)
+
+
+@app.route("/api/settings", methods=["GET", "POST"])
+def api_settings():
+    """Read or change which object types are discovered, and the poll rate.
+
+    Turning a type off is not cosmetic: the walk never asks for it, so a
+    controller carrying sixty Files and eighty Trend Logs stops paying for
+    them on every load.
+    """
+    if request.method == "POST":
+        body = request.get_json(silent=True) or {}
+        enabled = body.get("enabled_types")
+        poll = body.get("poll_ms")
+        settings.update(enabled_types=enabled, poll_ms=poll)
+        # The cached object lists were built under the old filter, so drop
+        # them; the next load re-walks with the new set.
+        CACHE.clear()
+        NO_VALUE_TYPES.clear()
+    payload = settings.snapshot()
+    payload["point_types"] = settings.POINT_TYPES
+    payload["extra_types"] = settings.EXTRA_TYPES
+    payload["types"] = [
+        {"id": tid, "name": OBJECT_TYPES.get(tid, f"Type {tid}")}
+        for tid in sorted(set(settings.POINT_TYPES) | set(settings.EXTRA_TYPES))
+    ]
+    payload["min_poll_ms"] = settings.MIN_POLL_MS
+    payload["max_poll_ms"] = settings.MAX_POLL_MS
     return jsonify(payload)
 
 

@@ -651,3 +651,28 @@ table.points tbody tr.vspacer td { padding: 0 !important; border: 0 !important; 
 .diag-dot { display: inline-block; width: 6px; height: 6px; border-radius: 50%; margin-right: 7px; vertical-align: middle; }
 .diag-dot.ok { background: var(--green, #1f9d55); }
 .diag-dot.bad { background: var(--red, #d64545); }
+
+/* --- Settings ------------------------------------------------------------ */
+.view-head { display: flex; align-items: flex-start; justify-content: space-between; gap: 16px; margin-bottom: 14px; }
+.view-head h2 { margin: 0 0 2px; font-size: 17px; }
+.view-head p { margin: 0; font-size: 12px; }
+.settings-card { margin-bottom: 16px; padding: 16px 18px; }
+.settings-card .card-head { display: flex; align-items: baseline; justify-content: space-between; gap: 12px; margin-bottom: 6px; }
+.settings-card .card-head h3 { margin: 0; font-size: 13.5px; }
+.settings-note { margin: 0 0 14px; font-size: 12px; line-height: 1.55; color: var(--muted); max-width: 720px; }
+.type-grid { display: grid; grid-template-columns: repeat(auto-fill, minmax(210px, 1fr)); gap: 6px 14px; }
+.type-row {
+  display: flex; align-items: center; gap: 8px; padding: 6px 8px; border-radius: 5px;
+  font-size: 12.5px; cursor: pointer; border: 1px solid transparent;
+}
+.type-row:hover { background: var(--hover, rgba(127,127,127,.09)); }
+.type-row.is-point { border-color: var(--line); background: rgba(64,132,214,.05); }
+.type-row input { margin: 0; accent-color: #2f6fd0; }
+.type-row .type-name { flex: 1; }
+.type-row .type-id { font-size: 10px; color: var(--ink-3, #8a9aa8); font-variant-numeric: tabular-nums; }
+.settings-actions { display: flex; justify-content: flex-end; gap: 8px; margin-top: 16px; }
+.poll-row { display: flex; align-items: center; gap: 8px; font-size: 12.5px; }
+.poll-row input {
+  width: 68px; padding: 5px 8px; border: 1px solid var(--line); border-radius: 5px;
+  font: inherit; font-size: 12.5px; text-align: right;
+}

@@ -439,6 +439,56 @@ single-shot tool misses.
 > falls back to an ephemeral port rather than pretending the network is empty — but in
 > that state only directed/unicast targets will answer.
 
+### Load speed on a real site controller, Refresh, and Settings (1.4.2)
+
+A site controller with 297 objects — AI 3, AO 2, AV 30, BI 9, BV 90, MSV 1, Calendar 5,
+File 64, Program 14, Trend Log 79 — still took over a minute to load. Only 135 of those
+objects are points. The other 162 are Calendars, Files, Programs and Trend Logs, none of
+which has a present-value at all, and the walk was asking every one of them for
+present-value and status-flags.
+
+On a controller that answers `unknown-property` that is merely wasteful. On a controller
+that *silently drops* a request naming a property the object does not have, each of those
+requests sits out a full timeout. Measured against a simulator shaped like the site
+controller, at 40 ms per request, the load took **72.12 s** in that mode against **1.02 s**
+on a well-behaved one.
+
+Three changes fix it.
+
+**Only ask for a present-value where one exists.** `VALUE_TYPES` in `bacnet/constants.py`
+lists the object types that actually carry a present-value, and `ANALOG_TYPES` the subset
+that also carries engineering units. The metadata pass and the live pass both go through
+one helper, `_value_props()`, so a File or a Trend Log is asked for its name and nothing
+else. The Device object is no longer asked for a description either: not every controller
+has one there, and two such requests were the last 6 s of the 7 s that remained after the
+first fix.
+
+**Self-correcting, per device.** If a type the map says has values comes back with nothing
+for every one of its objects, while other types in the same pass answered fine, bacpro
+records `(device, type)` in `NO_VALUE_TYPES` and stops asking. A controller that disagrees
+with the map pays for the discovery once, not on every poll.
+
+**Settings.** A new Settings view in the rail lets the operator choose which object types
+are discovered at all. The nine point types are on by default; Calendar, File, Program,
+Trend Log, Event Log, Notification Class, Event Enrollment, Schedule and Network Port are
+off. Turning a type off means the walk never asks for it, which is the single biggest lever
+on load time for a controller like this one. The choice is saved to `settings.json` in the
+same per-user directory as the inventory, and changing it clears the cached object lists so
+the next load re-walks under the new filter. The same panel sets the poll interval
+(1–60 s, default 4 s).
+
+The site profile is now a first-class test: `test_points.py` builds it with
+`site_device=True` at 40 ms per request, both well-behaved and silently-dropping, and
+requires all 135 points to load with values in under 5 s. Both pass in about 0.8 s.
+
+**Refresh now refreshes.** The Refresh button reused a cached result when it landed within
+two seconds of the last walk, so pressing it after a poll often repainted the same numbers.
+It also re-walked the whole object list, which is the expensive part and changes nothing.
+Refresh now always re-reads every point value for the open device, reusing the cached
+object list, and writes the result back into the cache so the next poll shows it too. A
+toast reports how many points were refreshed. `test_refresh_rereads_values` drives a
+priority-array write between two immediate refreshes and requires the new value both times.
+
 ### Blank point names, values and units (1.4.1)
 
 1.4.0 made the load fast and, on some controllers, empty. Points appeared with a
@@ -818,7 +868,7 @@ watch the BDT/FDT fill in and a Who-Is travel the whole foreign-device path on o
 
 bacpro uses a fixed three-pane console layout:
 
-* **Left icon rail** — Devices, Alarms, Command (audit log), Modbus, Network.
+* **Left icon rail** — Devices, Alarms, Command (audit log), Modbus, Network, Settings.
 * **Station tree** — every discovered device, grouped by transport, with instance numbers.
 * **Alarm banner** — a red strip across the top when any point is in alarm, with a jump link.
 * **Points table** — object badge, instance, name, description, present value, units,
@@ -830,9 +880,11 @@ bacpro uses a fixed three-pane console layout:
 * **Status bar** — transport, port, device count, poll state, last update time.
 * **Modbus view** — connection bar, unit scan, register viewer/writer, slave simulator.
 * **Network view** — transport and MS/TP statistics, plus the BBMD / foreign-device card.
+* **Settings view** — which object types are discovered, and the poll interval.
 
-Values are polled every 4 seconds and patched into the table in place, so the screen stays
-live without flicker. **CSV** exports the currently filtered table.
+Values are polled every 4 seconds (configurable in Settings) and patched into the table in
+place, so the screen stays live without flicker. **Refresh** re-reads every point value for
+the open device immediately. **CSV** exports the currently filtered table.
 
 **Polling never rebuilds the page.** That is a deliberate rule, applied everywhere: the
 point table updates cell by cell, the drawer updates only its read-only parts, the device
@@ -879,6 +931,7 @@ fastest way to learn the tool, and it is what the automated tests run against.
 ```
 run.py                  Desktop launcher: local server + app window, single instance
 server.py               Flask API + static hosting
+settings.py             User settings: discovered object types, poll interval
 bacpro.spec             PyInstaller build definition
 build_windows.bat       One-click Windows build
 build_linux.sh          One-click Linux build
@@ -929,16 +982,20 @@ python test_modbus_api.py   # 43 passed, 0 failed
 python test_discovery.py    # 97 passed, 0 failed
 python test_inventory.py    # 64 passed, 0 failed
 python test_routing.py      # 32 passed, 0 failed
-python test_points.py       # 70 passed, 0 failed
+python test_points.py       # 85 passed, 0 failed
 ```
 
-434 checks in total. `test_points.py` covers all nine standard point types end to end and
+449 checks in total. `test_points.py` covers all nine standard point types end to end and
 asserts the speed guarantees directly: a 3,000-object device must load in under ten
 seconds, the indexed fallback must do the same, a live sweep must overlap rather than
 serialise, and every commandable type must accept a write in under a second while AI, BI
 and MSI refuse one. It also walks two deliberately awkward controllers -- one that refuses
 ReadPropertyMultiple and one that refuses any request wider than two properties per
-object -- and insists every point still has a name, a value, units and a status. The MS/TP test runs against an in-process loopback slave, so it needs
+object -- and insists every point still has a name, a value, units and a status. It also
+builds the site controller profile (297 objects, 135 points) with a 40 ms per-request
+latency, both well-behaved and silently dropping inapplicable requests, and requires all
+135 points in under five seconds; and it drives a write between two immediate refreshes to
+prove the Refresh button re-reads rather than repaints. The MS/TP test runs against an in-process loopback slave, so it needs
 no serial hardware: real frame encoding, CRC validation, token passing, Who-Is,
 ReadProperty, WriteProperty, priority-array readback, and relinquish.
 
