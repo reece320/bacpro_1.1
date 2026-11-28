@@ -18,7 +18,7 @@ from bacnet.constants import (
 )
 
 APP_NAME = "bacpro"
-APP_VERSION = "1.2.2"
+APP_VERSION = "1.2.3"
 
 
 def _static_dir() -> str:

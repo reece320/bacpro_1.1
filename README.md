@@ -174,6 +174,34 @@ of a name (`vav`), a vendor, or an address (`192.168.1.10`). The counter switche
 > socket. If another BACnet tool is already running on your laptop, close it first, or
 > expect discovery to be one-sided.
 
+### The I-Am decoder (1.2.3)
+
+Versions up to 1.2.2 could not see a single real controller, on any site, in any mode.
+The network adapters were never at fault. The bug was one line in the I-Am decoder.
+
+An I-Am carries its device identifier as a *tagged* four-octet value. bacpypes3 and most
+gateways send it as application tag 12, so the bytes are `10 00 C4 02 00 03 …`; the
+literal clause 16.9.2 form uses context tag 0, `10 00 0C 02 00 03 …`. Either way one tag
+octet precedes the four value octets. The old decoder read four raw octets starting at
+`apdu[2]`, which folded the `C4` into the identifier: `0xC4020003` decodes as object type
+784, not device type 8, so the frame was discarded and the station list stayed empty.
+Directed scans, full-network scans and administrator rights all failed for the same
+reason — the reply arrived, and was then thrown away.
+
+The decoder is now tag-aware and accepts application tag 12, context tag 0, and the
+untagged form some hand-rolled stacks emit. The trailing fields (max APDU, segmentation,
+vendor) are decoded by tag rather than by fixed offset because they too appear both
+context- and application-tagged in the wild. The same fix was applied to the MS/TP path,
+which shared the decoder.
+
+Two related interop bugs surfaced while testing against a real stack and are fixed in the
+same release: our ReadPropertyMultiple request wrapped its body in an outer opening tag
+that the standard does not use, and our RPM-ACK parser demanded the same wrapper plus an
+opening tag around each ReadResult. Real devices rejected the request with error 31 and
+the console showed blank names, vendors and firmware. Both now match bacpypes3 byte for
+byte, and the test suite stands up a live bacpypes3 device to prove discovery and RPM
+work against a stack that is not ours.
+
 ### How the Who-Is actually leaves the laptop
 
 Discovery is a two-socket job, and getting this wrong is the single most common reason
@@ -664,10 +692,10 @@ python test_mstp.py         # 24 passed, 0 failed
 python test_bbmd.py         # 13 passed, 0 failed
 python test_modbus.py       # 54 passed, 0 failed
 python test_modbus_api.py   # 43 passed, 0 failed
-python test_discovery.py    # 73 passed, 0 failed
+python test_discovery.py    # 90 passed, 0 failed
 ```
 
-238 checks in total. The MS/TP test runs against an in-process loopback slave, so it needs
+255 checks in total. The MS/TP test runs against an in-process loopback slave, so it needs
 no serial hardware: real frame encoding, CRC validation, token passing, Who-Is,
 ReadProperty, WriteProperty, priority-array readback, and relinquish.
 

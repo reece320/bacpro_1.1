@@ -64,6 +64,84 @@ DEFAULT_PORT = 47808
 DEMO_PORT = 47809
 
 
+def parse_iam(apdu: bytes):
+    """Decode an I-Am APDU into ``(instance, max_apdu, segmentation, vendor)``.
+
+    ASHRAE 135 clause 16.9.2 defines I-Am as
+
+        I-Am-Request ::= SEQUENCE {
+            deviceIdentifier        [0] BACnetObjectIdentifier,
+            maxAPDULengthAccepted   [1] Unsigned,
+            segmentationSupported   [2] Segmentation,
+            vendorID                [3] Unsigned }
+
+    so the object identifier arrives as a tagged 4-octet value.  In practice it
+    is seen as application tag 12 (octet 0xC4, what bacpypes3 and most gateways
+    send) or as context tag 0 (octet 0x0C, the literal clause 16.9.2 form).
+    Reading four raw octets from apdu[2] folds the tag octet into the object
+    identifier: 0xC4020003 decodes as object type 784 instead of device type 8,
+    the frame is thrown away, and *no real device is ever discovered*.  That was
+    the bug behind "bacpro finds nothing on any site".
+
+    The three trailing fields are seen in the wild both context-tagged (as the
+    standard specifies) and application-tagged (bacpypes and several gateways
+    do this), so they are decoded by tag rather than by fixed offset.
+    """
+    if len(apdu) < 6:
+        return None
+    pos = 2
+    first = apdu[pos]
+    # The device identifier carries one tag octet before its four value octets.
+    # Two encodings exist in the wild: application tag 12 (0xC4, used by
+    # bacpypes3 and many gateways) and context tag 0 (0x0C, as clause 16.9.2
+    # specifies).  Both must be skipped; reading from apdu[2] instead of
+    # apdu[3] folds the tag octet into the object identifier and every real
+    # device is discarded -- the bug that made bacpro find nothing on site.
+    if (first & 0xF8) == 0xC0 or (first & 0xF8) == 0x08:
+        length = first & 0x07
+        if length != 4 or pos + 5 > len(apdu):
+            return None
+        raw = struct.unpack(">I", apdu[pos + 1:pos + 5])[0]
+        pos += 5
+    else:
+        # Untagged form: four raw octets.  Not standard, but some hand-rolled
+        # stacks (including bacpro's own simulator before 1.2.3) emit it, and
+        # accepting it costs nothing.
+        if pos + 4 > len(apdu):
+            return None
+        raw = struct.unpack(">I", apdu[pos:pos + 4])[0]
+        pos += 4
+    if (raw >> 22) != 8:                  # device object
+        return None
+    instance = raw & 0x3FFFFF
+
+    values = []
+    if len(apdu) - pos == 4 and apdu[pos] <= 0x05:
+        # Legacy hand-rolled layout: three bare values, no tag headers, always
+        # exactly four octets.  Only seen from very old builds of our own
+        # simulator; accept it so a stale peer does not vanish from the list.
+        return (instance, apdu[pos], apdu[pos + 1],
+                struct.unpack(">H", apdu[pos + 2:pos + 4])[0])
+
+    while pos < len(apdu) and len(values) < 3:
+        try:
+            tag, _context, length, value_at = enc.read_tag(apdu, pos)
+        except ValueError:
+            break
+        chunk = apdu[value_at:value_at + length]
+        if _context and length in (6, 7):  # opening / closing tag: skip it
+            pos = value_at
+            continue
+        if tag in (1, 2, 3, 9) and length:  # unsigned / enumerated
+            values.append(int.from_bytes(chunk, "big"))
+        pos = value_at + length
+
+    while len(values) < 3:
+        values.append(None)
+    max_apdu, segmentation, vendor = values
+    return instance, max_apdu, segmentation, vendor
+
+
 def parse_complex_ack(apdu: bytes) -> dict:
     """Decode a ReadProperty ComplexACK into {object_type, object_instance,
     property, value}."""
@@ -99,7 +177,11 @@ def encode_rpm(invoke: int, specs) -> bytes:
     per point instead of one.
     """
     apdu = bytes([0x00, 0x05, invoke, RPM_SERVICE])
-    apdu += enc.ctx_opening(0)
+    # No opening tag around the body.  ReadPropertyMultiple-Request is a
+    # SEQUENCE whose only element is an untagged SEQUENCE OF, so the service
+    # data starts straight at the first ReadAccessSpecification.  Wrapping it
+    # in context tag 0 (which our own simulator tolerated) makes a real device
+    # reject the whole request -- bacpypes3 answers error 31.
     for obj_type, instance, props in specs:
         apdu += enc.ctx_objid(0, obj_type, instance)
         apdu += enc.ctx_opening(1)
@@ -112,7 +194,6 @@ def encode_rpm(invoke: int, specs) -> bytes:
             if index is not None:
                 apdu += enc.ctx_uint(1, index)
         apdu += enc.ctx_closing(1)
-    apdu += enc.ctx_closing(0)
     return apdu
 
 
@@ -155,13 +236,20 @@ def parse_rpm_ack(payload: bytes) -> list[dict]:
     """
     results: list[dict] = []
     pos = 0
+    # ReadPropertyMultiple-ACK is a SEQUENCE OF ReadAccessResult with no outer
+    # tag, so real devices (bacpypes3, ALC, JCI) start straight at the first
+    # object identifier.  Some stacks do wrap the list in context tag 0, so
+    # accept the wrapper when it is there but never require it.
     tag, context, length, voff, pos = _tag_at(payload, pos)
-    if not (context and length == 6):
-        raise ValueError("RPM-ACK does not start with an opening tag")
+    wrapped = bool(context and length == 6)
+    if not wrapped:
+        pos = 0
 
     while True:
         if pos >= len(payload):
-            raise ValueError("truncated RPM-ACK")
+            if wrapped:
+                raise ValueError("truncated RPM-ACK")
+            break
         tag, context, length, voff, nxt = _tag_at(payload, pos)
         if context and length == 7:            # closing tag 0 -> done
             pos = nxt
@@ -183,17 +271,20 @@ def parse_rpm_ack(payload: bytes) -> list[dict]:
             if context and length == 7:        # closing 1
                 pos = nxt
                 break
-            if not (context and tag == 2 and length == 6):
+            # ReadResult is an untagged SEQUENCE, so the standard (and every
+            # real device) puts [2] propertyIdentifier first.  A few stacks wrap
+            # each result in opening tag 2; accept that too.
+            result_wrapped = bool(context and tag == 2 and length == 6)
+            if result_wrapped:
+                pos = nxt
+                tag, context, length, voff, nxt = _tag_at(payload, pos)
+            if not (context and tag == 2):
                 raise ValueError(f"unexpected tag {tag} in result list")
-            pos = nxt
-            tag, context, length, voff, nxt = _tag_at(payload, pos)  # property id
-            if not (context and tag == 0):
-                raise ValueError("result is missing a property identifier")
             prop_id = int.from_bytes(payload[voff:voff + length], "big")
             pos = nxt
             index = None
             tag, context, length, voff, nxt = _tag_at(payload, pos)
-            if context and tag == 1 and length != 7:
+            if context and tag == 3 and length != 7:
                 index = int.from_bytes(payload[voff:voff + length], "big")
                 pos = nxt
                 tag, context, length, voff, nxt = _tag_at(payload, pos)
@@ -205,24 +296,31 @@ def parse_rpm_ack(payload: bytes) -> list[dict]:
             elif context and tag == 5:                     # property error
                 pos = nxt
                 error_class = error_code = None
+                seen = []
                 while True:
                     tag, context, length, voff, nxt = _tag_at(payload, pos)
                     if context and length == 7:
                         pos = nxt
                         break
-                    if context and tag == 0:
-                        error_class = int.from_bytes(payload[voff:voff + length], "big")
-                    elif context and tag == 1:
-                        error_code = int.from_bytes(payload[voff:voff + length], "big")
+                    # Error ::= SEQUENCE { errorClass [0], errorCode [1] }, but
+                    # many stacks (bacpypes3 included) send both as plain
+                    # application-tagged Enumerated, so take them in order.
+                    if length and tag in (0, 1, 9):
+                        seen.append(int.from_bytes(payload[voff:voff + length], "big"))
                     pos = nxt
+                if len(seen) >= 2:
+                    error_class, error_code = seen[0], seen[1]
+                elif seen:
+                    error_class = seen[0]
                 entry["errors"][key] = (error_class, error_code)
             else:
                 raise ValueError(f"unexpected tag {tag} in property result")
 
-            tag, context, length, voff, nxt = _tag_at(payload, pos)  # closing 2
-            if not (context and length == 7):
-                raise ValueError("unterminated property result")
-            pos = nxt
+            if result_wrapped:
+                tag, context, length, voff, nxt = _tag_at(payload, pos)  # closing 2
+                if not (context and length == 7):
+                    raise ValueError("unterminated property result")
+                pos = nxt
         results.append(entry)
     return results
 
@@ -666,18 +764,15 @@ class BacnetClient:
             return list(self._iams)
 
     def _handle_iam(self, apdu: bytes, addr):
-        if len(apdu) < 10:
+        parsed = parse_iam(apdu)
+        if not parsed:
             return
-        raw = struct.unpack(">I", apdu[2:6])[0]
-        obj_type = raw >> 22
-        instance = raw & 0x3FFFFF
-        if obj_type != 8:
-            return
+        instance, max_apdu, segmentation, vendor = parsed
         record = {
             "device_instance": instance,
-            "max_apdu": apdu[6],
-            "segmentation": apdu[7],
-            "vendor_id": struct.unpack(">H", apdu[8:10])[0],
+            "max_apdu": max_apdu,
+            "segmentation": segmentation,
+            "vendor_id": vendor,
             "address": addr[0],
             "port": addr[1],
         }

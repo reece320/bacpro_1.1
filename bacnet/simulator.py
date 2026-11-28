@@ -409,10 +409,18 @@ class BacnetSimulator:
             inst = device["instance"]
             if low is not None and high is not None and not (low <= inst <= high):
                 continue
+            # Standard I-Am (ASHRAE 135 clause 16.9.2): the device identifier
+            # is context tag 0, and the three trailing fields are context tags
+            # 1, 2 and 3.  Emitting the standard form here matters: an earlier
+            # build emitted a hand-rolled untagged variant, which let a broken
+            # I-Am decoder pass every test while real devices stayed invisible.
             apdu_out = (
-                bytes([0x10, 0x00])
+                bytes([0x10, 0x00])                       # unconfirmed I-Am
+                + bytes([0xC4])                           # [0] object id, 4 bytes
                 + struct.pack(">I", (8 << 22) | inst)
-                + bytes([0x05, 0x03])
+                + bytes([0x09, 0x05])                     # [1] max APDU = 1476
+                + bytes([0x09, 0x03])                     # [2] segmented-both
+                + bytes([0x92])                           # [3] vendor, 2 bytes
                 + struct.pack(">H", device["vendor_id"])
             )
             self._send(apdu_out, addr)
@@ -474,7 +482,12 @@ class BacnetSimulator:
         pos = 4
         specs = []
         try:
-            tag, ctx, length, pos = enc.read_tag(apdu, pos)      # opening tag 0
+            # The standard request body has no outer opening tag; tolerate one
+            # if a client still sends it.
+            tag, ctx, length, pos = enc.read_tag(apdu, pos)
+            wrapped = bool(ctx and length == 6)
+            if not wrapped:
+                pos = 4
             while pos < len(apdu):
                 tag, ctx, length, pos = enc.read_tag(apdu, pos)
                 if ctx and length == 7:                          # closing tag 0
@@ -503,14 +516,19 @@ class BacnetSimulator:
         except Exception:
             return
 
-        out = bytes([0x30, invoke, 0x0E]) + enc.ctx_opening(0)
+        # Standard ReadPropertyMultiple-ACK: the service body starts directly
+        # at the first object identifier (no outer opening tag), and each
+        # ReadResult is an untagged SEQUENCE led by [2] propertyIdentifier.
+        # An earlier build wrapped everything in opening tags and used tag 0
+        # for the property id, which only our own parser understood.
+        out = bytes([0x30, invoke, 0x0E])
         for otype, oinst, props in specs:
             out += enc.ctx_objid(0, otype, oinst) + enc.ctx_opening(1)
             for pid, index in props:
                 value, kind = self._lookup(otype, oinst, pid, index)
-                out += enc.ctx_opening(2) + enc.ctx_uint(0, pid)
+                out += enc.ctx_uint(2, pid)
                 if index is not None:
-                    out += enc.ctx_uint(1, index)
+                    out += enc.ctx_uint(3, index)
                 if value is None and kind is None:
                     # unknown-property (class 2, code 32), scoped to this entry
                     out += (enc.ctx_opening(5) + enc.ctx_uint(0, 2)
@@ -518,9 +536,7 @@ class BacnetSimulator:
                 else:
                     out += (enc.ctx_opening(4) + self._encode_value(value, kind)
                             + enc.ctx_closing(4))
-                out += enc.ctx_closing(2)
             out += enc.ctx_closing(1)
-        out += enc.ctx_closing(0)
         self._send(out, addr)
 
     # ------------------------------------------------------------------

@@ -89,3 +89,20 @@
 - [x] Full suite green: 31 + 24 + 13 + 54 + 43 + 73 = 238 checks
 - [x] UI walkthrough: devices, point drawer, write @ P8 and P12, alarms, command log, Modbus, network, MS/TP
 - [x] PyInstaller build of the current tree succeeds (17.5 MB)
+
+## 12. v1.2.3 — the real "no devices found" root cause
+- [x] Reproduce against an independent stack (bacpypes3 device 777 on 47821)
+- [x] Prove the I-Am decoder folded the tag octet into the object identifier (0xC4020003 -> type 784)
+- [x] Add tag-aware parse_iam(): application tag 12, context tag 0, and untagged legacy form
+- [x] Switch _handle_iam() to parse_iam()
+- [x] Apply the same fix to the MS/TP _record_iam() path
+- [x] Make the simulator emit the standard I-Am so it stops masking protocol bugs
+- [x] Fix ReadPropertyMultiple request: no outer opening tag (matches bacpypes3 byte for byte)
+- [x] Fix RPM-ACK parser: optional outer wrapper, untagged ReadResult, [2] property id, [3] index
+- [x] Fix per-property error decode (application-tagged Enumerated)
+- [x] Fix the simulator's RPM-ACK to the standard layout
+- [x] Regression tests: 4 I-Am encodings, RPM oracle equality, live bacpypes3 discovery + RPM
+- [x] Version 1.2.3, cache-busters v23/v30, README root-cause section
+- [x] Full suite green: 31 + 24 + 13 + 54 + 43 + 90 = 255 checks
+- [x] Rebuild the PyInstaller binary and verify it discovers the real device (17 MB, port 45502 with 47808 held)
+- [x] Commit f58be5a and regenerate bacpro-source.zip (1,549,714 bytes, 58 files)

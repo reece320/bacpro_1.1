@@ -312,17 +312,20 @@ class MstpTransport:
                         return
 
     def _record_iam(self, apdu: bytes, src: int):
-        if len(apdu) < 10:
+        # Share the IP decoder: an I-Am is an I-Am whichever link it arrived
+        # on, and the tag octet before the object identifier must be skipped.
+        from .client import parse_iam
+
+        parsed = parse_iam(apdu)
+        if not parsed:
             return
-        raw = int.from_bytes(apdu[2:6], "big")
-        if (raw >> 22) != 8:
-            return
+        instance, max_apdu, segmentation, vendor = parsed
         with self._iam_lock:
             self._iams.append({
-                "device_instance": raw & 0x3FFFFF,
-                "max_apdu": apdu[6],
-                "segmentation": apdu[7],
-                "vendor_id": int.from_bytes(apdu[8:10], "big"),
+                "device_instance": instance,
+                "max_apdu": max_apdu,
+                "segmentation": segmentation,
+                "vendor_id": vendor,
                 "mac": src,
                 "address": f"MS/TP {src}",
                 "port": 0,

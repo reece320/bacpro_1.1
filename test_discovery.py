@@ -469,9 +469,184 @@ def test_demo_isolation():
         sim.stop()
 
 
+def test_iam_decoding():
+    """I-Am must decode whichever tag form the peer used.
+
+    This is the regression test for the bug that made bacpro find nothing on
+    any real site: the decoder read four raw octets from apdu[2], swallowing
+    the tag octet, so 0xC4020003 looked like object type 784 and every real
+    I-Am was discarded.  The frames below are the real ones -- the first is
+    byte-for-byte what bacpypes3 0.1.0 sends for device 777.
+    """
+    print("== I-Am decoding ==")
+    import struct
+    from bacnet.client import parse_iam
+
+    objid = struct.pack(">I", (8 << 22) | 777)
+
+    real = bytes.fromhex("1000c40200030922040091002203e7")
+    check("bacpypes3 I-Am decodes to device 777", parse_iam(real) == (777, 1024, 0, 999),
+          parse_iam(real))
+
+    ctx = (bytes.fromhex("1000") + b"\x0c" + objid
+           + b"\x19\x04" + b"\x29\x00" + b"\x3a" + struct.pack(">H", 999))
+    check("context-tagged I-Am decodes", parse_iam(ctx) == (777, 4, 0, 999), parse_iam(ctx))
+
+    legacy = bytes.fromhex("1000") + objid + bytes([4, 0]) + struct.pack(">H", 999)
+    check("legacy untagged I-Am still decodes", parse_iam(legacy) == (777, 4, 0, 999),
+          parse_iam(legacy))
+
+    not_device = bytes.fromhex("1000c4") + struct.pack(">I", (5 << 22) | 3) + b"\x22\x04\x00"
+    check("non-device object is rejected", parse_iam(not_device) is None)
+    check("truncated I-Am is rejected", parse_iam(b"\x10\x00\xc4\x02") is None)
+
+    # The exact old failure mode, asserted directly so it can never come back.
+    raw = struct.unpack(">I", real[2:6])[0]
+    check("the old fixed-offset read would have failed", (raw >> 22) != 8, raw >> 22)
+
+
+def test_real_stack_interop():
+    """Discover a device built by a *different* BACnet stack.
+
+    Every earlier discovery test talked to bacpro's own simulator, so both
+    sides shared the same (wrong) idea of what an I-Am looks like.  This test
+    stands up a real bacpypes3 device and asks bacpro to find it -- the check
+    that would have caught the I-Am bug before it ever reached a site.
+    """
+    print("== interop with a real bacpypes3 device ==")
+    try:
+        import asyncio
+        import socket
+        import threading
+        from bacpypes3.app import Application, NormalLinkLayer_ipv4
+        from bacpypes3.local.device import DeviceObject
+        from bacpypes3.pdu import IPv4Address
+    except Exception as exc:  # pragma: no cover - optional dependency
+        print(f"  SKIP  bacpypes3 not available ({exc})")
+        return
+
+    port = _free_udp_port()
+    ready = threading.Event()
+    holder = {}
+
+    def run():
+        async def main():
+            dev = DeviceObject(
+                objectIdentifier=("device", 4242),
+                objectName="InteropDev",
+                vendorIdentifier=999,
+                maxApduLengthAccepted=1024,
+                segmentationSupported="segmentedBoth",
+            )
+            app = Application.from_object_list([dev])
+            sock = socket.socket(socket.AF_INET, socket.SOCK_DGRAM)
+            sock.bind(("0.0.0.0", port))
+            addr = IPv4Address(f"0.0.0.0:{port}")
+            ll = NormalLinkLayer_ipv4(addr, bind_socket=sock)
+            app.link_layers[dev.objectIdentifier] = ll
+            app.nsap.bind(ll, address=addr)
+            holder["app"] = app
+            ready.set()
+            await asyncio.sleep(30)
+
+        loop = asyncio.new_event_loop()
+        holder["loop"] = loop
+        try:
+            loop.run_until_complete(main())
+        except Exception:
+            ready.set()
+
+    thread = threading.Thread(target=run, daemon=True)
+    thread.start()
+    if not ready.wait(15):
+        check("real stack came up", False, "timeout")
+        return
+    time.sleep(0.5)
+
+    client = BacnetClient(timeout=2.0)
+    try:
+        devices = client.who_is(targets=[("127.0.0.1", port)])
+    finally:
+        client.close()
+
+    found = [d for d in devices if d["device_instance"] == 4242]
+    check("a real bacpypes3 device is discovered", bool(found), devices)
+    if found:
+        check("its vendor id survives the round trip", found[0]["vendor_id"] == 999, found[0])
+        check("its max APDU survives the round trip", found[0]["max_apdu"] == 1024, found[0])
+
+    # ReadPropertyMultiple is the bulk path the console uses for every device.
+    # It has its own encoding rules (no outer opening tag, untagged ReadResult)
+    # and a real stack rejects the request outright if they are wrong.
+    client = BacnetClient(timeout=2.0)
+    try:
+        rpm = client.read_property_multiple(
+            ("127.0.0.1", port), [(8, 4242, [77, 120, 121, 62])])
+    except Exception as exc:
+        rpm = {"error": str(exc)}
+    finally:
+        client.close()
+    entry = rpm.get((8, 4242)) if isinstance(rpm, dict) else None
+    check("ReadPropertyMultiple is accepted by a real stack", entry is not None, rpm)
+    if entry:
+        props = entry["properties"]
+        check("RPM returns object-name", props.get(77) == "InteropDev", props)
+        check("RPM returns vendor-identifier", props.get(120) == 999, props)
+        check("RPM returns max-apdu", props.get(62) == 1024, props)
+
+    app = holder.get("app")
+    if app is not None:
+        try:
+            app.close()
+        except Exception:
+            pass
+
+
+def _free_udp_port():
+    import socket
+    s = socket.socket(socket.AF_INET, socket.SOCK_DGRAM)
+    try:
+        s.bind(("0.0.0.0", 0))
+        return s.getsockname()[1]
+    finally:
+        s.close()
+
+
+def test_rpm_encoding():
+    """Our ReadPropertyMultiple request must match a real stack byte for byte."""
+    print("== ReadPropertyMultiple encoding ==")
+    from bacnet.client import encode_rpm
+
+    ours = encode_rpm(1, [(8, 777, [77, 70])])
+    # Header 00 05 invoke service, then the service body.
+    check("RPM header is a confirmed request", ours[:3] == bytes([0x00, 0x05, 0x01]), ours[:3].hex())
+    check("RPM service choice is 0x0E", ours[3] == 0x0E, hex(ours[3]))
+    check("RPM body has no outer opening tag", ours[4] != 0x0E, hex(ours[4]))
+
+    try:
+        from bacpypes3.apdu import ReadPropertyMultipleRequest, ReadAccessSpecification
+        from bacpypes3.basetypes import PropertyReference
+        from bacpypes3.primitivedata import ObjectIdentifier
+    except Exception as exc:  # pragma: no cover
+        print(f"  SKIP  bacpypes3 not available ({exc})")
+        return
+
+    spec = ReadAccessSpecification(
+        objectIdentifier=ObjectIdentifier(("device", 777)),
+        listOfPropertyReferences=[PropertyReference(propertyIdentifier=77),
+                                  PropertyReference(propertyIdentifier=70)])
+    oracle = bytes(ReadPropertyMultipleRequest(
+        listOfReadAccessSpecifications=[spec]).encode().pduData)
+    check("RPM matches bacpypes3 byte for byte", ours[4:] == oracle,
+          f"ours={ours[4:].hex()} oracle={oracle.hex()}")
+
+
 def main():
     test_parser()
     test_encoding()
+    test_iam_decoding()
+    test_rpm_encoding()
+    test_real_stack_interop()
     test_live_scan()
     test_netinfo()
     test_down_adapter_is_not_dropped()
