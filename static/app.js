@@ -1611,6 +1611,10 @@ async function loadDevice(refresh) {
         device_name: state.selected.device.name,
       };
       const res = await postJson("/api/write", payload);
+      // A poll that was already in flight when the write landed would paint
+      // the pre-write value over the one we are about to show.  Bump the
+      // sequence so that reply is discarded.
+      loadSeq++;
       toast(
         relinquish
           ? `Relinquished ${o.name} at priority ${priority}`
@@ -2879,18 +2883,32 @@ async function loadDevice(refresh) {
     loadAudit();
     loadPorts();
     loadInterfaces();
-    setInterval(() => {
+    // Poll with a self-scheduling timer rather than a fixed interval: a
+    // 3,000-point controller needs ~94 RPM batches per sweep, and asking for
+    // that every four seconds keeps the device too busy to answer the
+    // operator's writes.  The delay grows with the object count.
+    const pollDelay = () => {
+      const count = (state.data && state.data.objects)
+        ? state.data.objects.length : 0;
+      return Math.min(20000, POLL_MS + Math.floor(count / 250) * 1000);
+    };
+    const poll = () => {
       // Never stack polls.  A device with thousands of objects can take longer
       // than the interval to answer, and queueing a second sweep on top of the
       // first is what makes older controllers stop responding altogether.
-      if (state.loading) return;
-      // After a failed load, leave the failure page up for a while instead of
-      // retrying every four seconds: a device that cannot answer would make the
-      // console flicker between "Loading" and an error forever.
-      if (!state.data && state.loadFailedAt &&
-          Date.now() - state.loadFailedAt < 20000) return;
-      if (state.live && state.selected && state.view === "devices") loadDevice(false);
-    }, POLL_MS);
+      if (!state.loading) {
+        // After a failed load, leave the failure page up for a while instead
+        // of retrying every four seconds: a device that cannot answer would
+        // make the console flicker between "Loading" and an error forever.
+        const backingOff = !state.data && state.loadFailedAt &&
+          Date.now() - state.loadFailedAt < 20000;
+        if (!backingOff && state.live && state.selected && state.view === "devices") {
+          loadDevice(false);
+        }
+      }
+      setTimeout(poll, pollDelay());
+    };
+    setTimeout(poll, pollDelay());
     setInterval(refreshStatus, 6000);
     // Heartbeat: the desktop launcher uses this to notice the page has gone
     // away when it could not track its own app-window process.

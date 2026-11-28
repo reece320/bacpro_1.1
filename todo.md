@@ -52,3 +52,25 @@ Flask + vanilla-JS desktop tool.
 - [x] test_routing.py (32 checks): routed device, BBMD-relayed device, plain device
 - [x] full suite 364 green; version 1.3.1; README section
 - [x] rebuild exe + source zip
+
+## 7. Round E — v1.4.0 "fast load, fast write, all nine point types"
+- [x] Diagnose: 4 s poll re-reads every object sequentially; first load is 3 sequential passes; write = ladder + 2 reads + priority read
+- [x] Add a dedicated batch pool + per-device concurrency cap
+- [x] Parallelise `read_metadata_batch` (including the state-text second pass)
+- [x] Parallelise `read_live_batch`
+- [x] Read the object list as a whole array first, fall back to indexed batches
+- [x] Merge metadata + live into one first-load pass (no immediate re-sweep)
+- [x] Scale the client poll interval with device size
+- [x] Pin the winning route after first success; full timeout for the pinned rung
+- [x] Adaptive RTT timeout for writes and priority reads
+- [x] Collapse post-write present-value + status-flags into one RPM request
+- [x] Fetch number-of-states/state-text for MI (13) and MO (14) too
+- [x] Add BV (5), MI (13), MO (14) to the simulator with state text
+- [x] Verify decode/units/flags/commandability/write encoding for all nine
+- [x] Verify UI badges + Analog/Binary/Multistate filters cover all nine
+- [x] Extend tests; full suite green
+- [x] Bump 1.4.0, rebuild exe, regenerate zip, README, commit
+- [x] Prove the indexed fallback: simulator `refuse_whole_array` flag + 1,500-object test (1.18 s)
+
+Measured: 3,000-object first load 0.91 s (was >4 min); poll refresh 0.00 s from cache, 0.54 s live;
+live sweep of 1,200 objects 0.13 s; writes 0 ms in the audit log; 424 checks green.

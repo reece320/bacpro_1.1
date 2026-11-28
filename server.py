@@ -21,7 +21,7 @@ from bacnet.constants import (
 import inventory as inv
 
 APP_NAME = "bacpro"
-APP_VERSION = "1.3.1"
+APP_VERSION = "1.4.0"
 
 
 def _data_dir() -> str:
@@ -101,6 +101,115 @@ simulator = BacnetSimulator(DEMO_PORT)
 ip_client = BacnetClient(demo_target=False, timeout=3.0)
 CACHE: dict[str, dict] = {}
 EXECUTOR = ThreadPoolExecutor(max_workers=12)
+
+# ReadPropertyMultiple batches are independent requests.  Issuing them one at a
+# time spends one full device round trip per batch, so a 3,000-point controller
+# (~94 batches) costs 94 x RTT before the first row appears -- which is exactly
+# the "loading device takes four minutes" report.  A dedicated pool overlaps
+# those round trips, and a per-device semaphore stops one controller from being
+# flooded by its own walk (or by a poll racing the walk).
+BATCH_POOL = ThreadPoolExecutor(max_workers=24, thread_name_prefix="batch")
+DEVICE_CONCURRENCY = 6
+_DEVICE_SEMS: dict[str, threading.Semaphore] = {}
+_DEVICE_SEMS_GUARD = threading.Lock()
+
+
+def _device_sem(key: str) -> threading.Semaphore:
+    with _DEVICE_SEMS_GUARD:
+        sem = _DEVICE_SEMS.get(key)
+        if sem is None:
+            sem = threading.Semaphore(DEVICE_CONCURRENCY)
+            _DEVICE_SEMS[key] = sem
+        return sem
+
+
+def _parallel_read_many(address, groups, key: str) -> dict:
+    """Run independent RPM spec-groups concurrently and merge the results.
+
+    ``groups`` is a list of ``read_many`` spec lists.  Each group becomes one
+    request; up to ``DEVICE_CONCURRENCY`` of them are in flight per device.
+    Partial results are kept: a single lost datagram must not throw away the
+    rest of a controller's object list.
+    """
+    groups = [g for g in groups if g]
+    if not groups:
+        return {}
+    if len(groups) == 1:
+        return read_many(address, groups[0])
+
+    sem = _device_sem(key)
+    errors: list[Exception] = []
+
+    def work(group):
+        with sem:
+            return read_many(address, group)
+
+    merged: dict = {}
+    futures = [BATCH_POOL.submit(work, group) for group in groups]
+    for future in as_completed(futures):
+        try:
+            merged.update(future.result())
+        except Exception as exc:  # noqa: BLE001 - keep the batches that worked
+            errors.append(exc)
+    if not merged and errors:
+        raise errors[0]
+    return merged
+
+
+def _read_indexed_parallel(address, inst: int, prop: int, indices, batch_size: int,
+                           key: str) -> dict:
+    """Read many array indices of one property concurrently.
+
+    Used for the object list.  The result is keyed by array index, not by
+    object, because every batch addresses the same Device object.
+    """
+    indices = list(indices)
+    if not indices:
+        return {}
+    sem = _device_sem(key)
+
+    def work(chunk):
+        with sem:
+            return read_props(address, 8, inst,
+                              [(prop, index) for index in chunk], timeout=None)
+
+    out: dict = {}
+    futures = [BATCH_POOL.submit(work, chunk)
+               for chunk in _batches(indices, batch_size)]
+    for future in as_completed(futures):
+        try:
+            values = future.result()
+        except Exception:  # noqa: BLE001 - a lost batch is a gap, not a failure
+            continue
+        for (pid, index), value in values.items():
+            if pid == prop:
+                out[index] = value
+    return out
+
+
+def _apdu_batch_size(address, props_per_object: int = 4, cap: int = 64) -> int:
+    """Objects per RPM request, sized to the device's advertised max APDU.
+
+    A 480-byte B-ASC box rejects a 32-object request, and the generic halving
+    fallback then pays for that reject on *every* batch of the walk.  Sizing the
+    batch once, from the Max APDU Length Accepted in the I-Am, avoids it.
+    """
+    max_apdu = 480
+    try:
+        kind, addr = resolve_address(address)
+        if kind == "ip":
+            for iam in ip_client.iams():
+                if iam.get("address") == addr[0] and iam.get("port") == addr[1]:
+                    max_apdu = int(iam.get("max_apdu") or 480)
+                    break
+    except Exception:  # noqa: BLE001 - fall back to the conservative default
+        pass
+    # ~6 bytes of object header + ~4 bytes per property reference, plus the
+    # request envelope.  Deliberately conservative: a smaller batch is one extra
+    # round trip, an oversized one is a reject and a retry.
+    per_object = 6 + max(1, props_per_object) * 4
+    size = (max(480, max_apdu) - 32) // per_object
+    return max(4, min(cap, size))
 
 # One object-list walk per device at a time.  The console polls /api/device
 # every few seconds; on a large controller the first walk can still be running
@@ -382,8 +491,14 @@ def link_read(address, obj_type, instance, prop, index=None, timeout=2.0):
 
 
 def link_write(address, obj_type, instance, prop, value, priority=None,
-               index=None, timeout=4.0):
+               index=None, timeout=None):
     kind, addr = resolve_address(address)
+    # A flat four seconds is what made every write feel like a five-second
+    # operation: the ladder spent its budget before the device ever answered.
+    # Use the same RTT-derived timeout the reads use, with a floor that leaves
+    # room for a slow MS/TP hop.
+    if timeout is None:
+        timeout = max(1.0, inv.timeout_for(f"{kind}:{addr}", 1.5))
     if kind == "mstp":
         if not mstp_connected():
             raise RuntimeError("MS/TP is not connected")
@@ -574,53 +689,93 @@ def read_object_metadata(address, inst: int, obj_type: int, obj_instance: int) -
 META_BATCH = 32          # objects per ReadPropertyMultiple request
 
 
-def read_metadata_batch(address, inst: int, object_ids) -> list[dict]:
-    """Names and descriptions for many objects, batched into few requests."""
+def read_metadata_batch(address, inst: int, object_ids, with_live: bool = False) -> list[dict]:
+    """Names, descriptions (and optionally live values) for many objects.
+
+    The batches are independent, so they run concurrently -- see
+    ``_parallel_read_many``.  ``with_live`` folds present-value, status-flags
+    and units into the same request as the metadata, which halves the number of
+    round trips on a first load: the walk no longer has to be followed
+    immediately by a full live sweep.
+    """
     object_ids = list(object_ids)
-    out = []
-    for batch in _batches(object_ids, META_BATCH):
+    if not object_ids:
+        return []
+    kind, addr = resolve_address(address)
+    key = f"{kind}:{addr}"
+    batch_size = _apdu_batch_size(address, 6 if with_live else 3, META_BATCH)
+
+    groups = []
+    for batch in _batches(object_ids, batch_size):
         specs = []
         for obj_type, obj_instance in batch:
             props = [PROPERTIES["object-name"], PROPERTIES["description"]]
-            if obj_type == 19:
+            if with_live:
+                props += [PROPERTIES["present-value"], PROPERTIES["status-flags"]]
+                if obj_type in (0, 1, 2):
+                    props.append(PROPERTIES["units"])
+            # Multi-state objects carry their state labels in a second array.
+            # MSI (13) and MSO (14) were missed here, so their present value
+            # was shown as a bare number instead of the state name.
+            if obj_type in (13, 14, 19):
                 props.append(PROPERTIES["number-of-states"])
             specs.append((obj_type, obj_instance, props))
-        data = read_many(address, specs)
+        groups.append(specs)
+    data = _parallel_read_many(address, groups, key)
 
-        # Multistate state text needs a second pass: the count is only known
-        # once the first reply lands.
-        state_specs = []
-        counts = {}
-        for obj_type, obj_instance in batch:
-            values = data.get((obj_type, obj_instance), {})
-            count = values.get(PROPERTIES["number-of-states"])
-            if obj_type == 19 and isinstance(count, int) and 0 < count <= 64:
-                counts[(obj_type, obj_instance)] = count
-                state_specs.append((
-                    obj_type, obj_instance,
-                    [(PROPERTIES["state-text"], i) for i in range(1, count + 1)],
-                ))
-        state_data = read_many(address, state_specs) if state_specs else {}
+    # State text needs a second pass: the count is only known once the first
+    # reply lands.  Those requests are independent too, so batch them in
+    # parallel rather than one object at a time.
+    counts = {}
+    for obj_type, obj_instance in object_ids:
+        values = data.get((obj_type, obj_instance), {})
+        count = values.get(PROPERTIES["number-of-states"])
+        if obj_type in (13, 14, 19) and isinstance(count, int) and 0 < count <= 64:
+            counts[(obj_type, obj_instance)] = count
 
-        for obj_type, obj_instance in batch:
-            values = data.get((obj_type, obj_instance), {})
-            name = values.get(PROPERTIES["object-name"])
-            description = values.get(PROPERTIES["description"])
-            state_text = None
-            if (obj_type, obj_instance) in counts:
-                texts = state_data.get((obj_type, obj_instance), {})
-                state_text = [texts.get((PROPERTIES["state-text"], i))
-                              for i in range(1, counts[(obj_type, obj_instance)] + 1)]
-            out.append({
-                "type": obj_type,
-                "type_name": OBJECT_TYPES.get(obj_type, f"Object {obj_type}"),
-                "short": OBJECT_SHORT.get(obj_type, str(obj_type)),
-                "instance": obj_instance,
-                "name": name or f"{OBJECT_SHORT.get(obj_type, obj_type)}-{obj_instance}",
-                "description": description or "",
-                "state_text": state_text,
-                "commandable": obj_type in (1, 2, 4, 5, 14, 19),
-            })
+    state_groups = []
+    for batch in _batches(list(counts), batch_size):
+        state_groups.append([
+            (obj_type, obj_instance,
+             [(PROPERTIES["state-text"], i)
+              for i in range(1, counts[(obj_type, obj_instance)] + 1)])
+            for obj_type, obj_instance in batch
+        ])
+    state_data = _parallel_read_many(address, state_groups, key) if state_groups else {}
+
+    out = []
+    for obj_type, obj_instance in object_ids:
+        values = data.get((obj_type, obj_instance), {})
+        name = values.get(PROPERTIES["object-name"])
+        description = values.get(PROPERTIES["description"])
+        state_text = None
+        if (obj_type, obj_instance) in counts:
+            texts = state_data.get((obj_type, obj_instance), {})
+            state_text = [texts.get((PROPERTIES["state-text"], i))
+                          for i in range(1, counts[(obj_type, obj_instance)] + 1)]
+        item = {
+            "type": obj_type,
+            "type_name": OBJECT_TYPES.get(obj_type, f"Object {obj_type}"),
+            "short": OBJECT_SHORT.get(obj_type, str(obj_type)),
+            "instance": obj_instance,
+            "name": name or f"{OBJECT_SHORT.get(obj_type, obj_type)}-{obj_instance}",
+            "description": description or "",
+            "state_text": state_text,
+            "commandable": obj_type in (1, 2, 4, 5, 14, 19),
+        }
+        if with_live:
+            present = values.get(PROPERTIES["present-value"])
+            flags = values.get(PROPERTIES["status-flags"])
+            units_id = (values.get(PROPERTIES["units"])
+                        if obj_type in (0, 1, 2) else None)
+            item["present_value"] = json_safe(present)
+            item["present_value_display"] = format_value(present, obj_type, state_text)
+            item["units_id"] = units_id
+            item["units"] = (UNITS.get(units_id, f"unit {units_id}")
+                             if units_id is not None else "")
+            item["status_flags"] = json_safe(flags)
+            item["status"] = status_from_flags(flags)
+        out.append(item)
     return out
 
 
@@ -628,32 +783,46 @@ LIVE_BATCH = 32          # objects per ReadPropertyMultiple request
 
 
 def read_live_batch(address, objects) -> list[dict]:
-    """Present value, status flags and units for many objects, batched."""
+    """Present value, status flags and units for many objects, batched.
+
+    Batches run concurrently: the 4 s poll used to read a 3,000-point device
+    one batch at a time, so each poll took longer than the poll interval and
+    the UI never caught up.
+    """
     objects = list(objects)
-    out = []
-    for batch in _batches(objects, LIVE_BATCH):
+    if not objects:
+        return []
+    kind, addr = resolve_address(address)
+    key = f"{kind}:{addr}"
+    batch_size = _apdu_batch_size(address, 3, LIVE_BATCH)
+
+    groups = []
+    for batch in _batches(objects, batch_size):
         specs = []
         for obj in batch:
             props = [PROPERTIES["present-value"], PROPERTIES["status-flags"]]
             if obj["type"] in (0, 1, 2):
                 props.append(PROPERTIES["units"])
             specs.append((obj["type"], obj["instance"], props))
-        data = read_many(address, specs)
-        for obj in batch:
-            values = data.get((obj["type"], obj["instance"]), {})
-            present = values.get(PROPERTIES["present-value"])
-            flags = values.get(PROPERTIES["status-flags"])
-            units_id = (values.get(PROPERTIES["units"])
-                        if obj["type"] in (0, 1, 2) else None)
-            item = dict(obj)
-            item["present_value"] = json_safe(present)
-            item["present_value_display"] = format_value(
-                present, obj["type"], obj.get("state_text"))
-            item["units_id"] = units_id
-            item["units"] = UNITS.get(units_id, f"unit {units_id}") if units_id is not None else ""
-            item["status_flags"] = json_safe(flags)
-            item["status"] = status_from_flags(flags)
-            out.append(item)
+        groups.append(specs)
+    data = _parallel_read_many(address, groups, key)
+
+    out = []
+    for obj in objects:
+        values = data.get((obj["type"], obj["instance"]), {})
+        present = values.get(PROPERTIES["present-value"])
+        flags = values.get(PROPERTIES["status-flags"])
+        units_id = (values.get(PROPERTIES["units"])
+                    if obj["type"] in (0, 1, 2) else None)
+        item = dict(obj)
+        item["present_value"] = json_safe(present)
+        item["present_value_display"] = format_value(
+            present, obj["type"], obj.get("state_text"))
+        item["units_id"] = units_id
+        item["units"] = UNITS.get(units_id, f"unit {units_id}") if units_id is not None else ""
+        item["status_flags"] = json_safe(flags)
+        item["status"] = status_from_flags(flags)
+        out.append(item)
     return out
 
 
@@ -672,15 +841,29 @@ def _batches(items, size: int):
 
 
 def _walk_device(address, kind: str, addr: str, inst: int) -> dict:
-    """Read a device's whole object list and the metadata for every object."""
+    """Read a device's whole object list and every object's metadata + value."""
+    # Read the count first: it is one cheap request and it tells us whether a
+    # whole-array read is even worth attempting.  On a small device the indexed
+    # path is a single batch anyway; on a large one the whole array turns ~94
+    # round trips into one.
     count = safe_read(address, 8, inst, PROPERTIES["object-list"], 0,
                       timeout=None, retries=0)
     whole_list = None
-    if not isinstance(count, int):
+    if isinstance(count, int) and count > 64:
+        whole = safe_read(address, 8, inst, PROPERTIES["object-list"], None,
+                          timeout=None, retries=0)
+        if isinstance(whole, list):
+            items = [item for item in whole
+                     if isinstance(item, dict) and "type" in item]
+            # Only trust a whole-array reply that actually covers the count;
+            # a truncated one would silently lose points.
+            if len(items) >= min(count, MAX_OBJECTS):
+                whole_list = items
+                count = len(items)
+
+    if whole_list is None and not isinstance(count, int):
         # Some devices refuse an indexed read of the object list but return the
-        # whole array happily.  Try that before giving up: "did not return an
-        # object list" is the message the console used to show while it sat on
-        # "Loading device..." forever.
+        # whole array happily.
         whole = safe_read(address, 8, inst, PROPERTIES["object-list"], None,
                           timeout=None, retries=0)
         if isinstance(whole, list):
@@ -698,40 +881,28 @@ def _walk_device(address, kind: str, addr: str, inst: int) -> dict:
     count = max(0, min(count, MAX_OBJECTS))
     truncated = reported > count
 
-    # The object list is the single biggest cost on a large controller.
-    # RPM carries ~32 array indices per request, so 3,000 objects need ~94
-    # round trips instead of 3,000.  Devices that reject RPM keep the old
-    # parallel single-read path, which is what makes that path tolerable.
     kind_key = f"{kind}:{addr}"
     if whole_list is not None:
         object_ids = whole_list[:count]
     else:
+        # Indexed read, in parallel batches.  RPM carries many indices per
+        # request; devices that reject RPM fall back to parallel single reads
+        # inside read_props.
+        batch_size = 32 if kind_key not in RPM_UNSUPPORTED else 64
+        values = _read_indexed_parallel(address, inst, PROPERTIES["object-list"],
+                                        range(1, count + 1), batch_size, kind_key)
         object_ids = []
-        if kind_key not in RPM_UNSUPPORTED:
-            for batch in _batches(range(1, count + 1), 32):
-                indices = [(PROPERTIES["object-list"], i) for i in batch]
-                values = read_props(address, 8, inst, indices, timeout=None)
-                for item in indices:
-                    value = values.get(item)
-                    if isinstance(value, dict) and "type" in value:
-                        object_ids.append((value["type"], value["instance"]))
-        else:
-            for batch in _batches(range(1, count + 1), 64):
-                futures = {
-                    EXECUTOR.submit(safe_read, address, 8, inst,
-                                    PROPERTIES["object-list"], i): i
-                    for i in batch
-                }
-                for future in as_completed(futures):
-                    value = future.result()
-                    if isinstance(value, dict) and "type" in value:
-                        object_ids.append((value["type"], value["instance"]))
+        for index in range(1, count + 1):
+            value = values.get(index)
+            if isinstance(value, dict) and "type" in value:
+                object_ids.append((value["type"], value["instance"]))
     object_ids = [(item["type"], item["instance"])
                   if isinstance(item, dict) else item for item in object_ids]
     object_ids.sort(key=lambda item: (item[0], item[1]))
 
-    # Metadata for the whole device, a batch of objects per request.
-    objects = read_metadata_batch(address, inst, object_ids)
+    # Metadata *and* live values in one pass, a batch of objects per request.
+    # Splitting these into two passes was half the first-load time.
+    objects = read_metadata_batch(address, inst, object_ids, with_live=True)
     objects.sort(key=lambda item: (item["type"], item["instance"]))
 
     return {
@@ -786,7 +957,13 @@ def load_device(address, inst: int, refresh: bool = False) -> dict:
                 inv.breaker_ok(breaker_key)
                 CACHE[key] = meta
 
-    live_objects = read_live_batch(address, meta["objects"])
+    # A walk now returns metadata *and* live values, so a load that just
+    # completed does not need a second full sweep.  Only a later poll does.
+    if (time.time() - meta.get("loaded_at", 0) <= fresh_window
+            and all("present_value" in o for o in meta["objects"])):
+        live_objects = [dict(o) for o in meta["objects"]]
+    else:
+        live_objects = read_live_batch(address, meta["objects"])
     live_objects.sort(key=lambda item: (item["type"], item["instance"]))
 
     points = [o for o in live_objects if o["type"] != 8]
@@ -1514,8 +1691,10 @@ def api_priority():
     except (ValueError, KeyError, TypeError) as exc:
         return jsonify({"error": f"bad request: {exc}"}), 400
     try:
+        kind, addr = resolve_address(address)
+        timeout = max(0.75, inv.timeout_for(f"{kind}:{addr}", 1.5))
         values = link_read(address, obj_type, instance,
-                           PROPERTIES["priority-array"], timeout=4.0)
+                           PROPERTIES["priority-array"], timeout=timeout)
         if not isinstance(values, list):
             values = []
         values = (values + [None] * 16)[:16]
@@ -1575,11 +1754,16 @@ def api_write():
     audit(entry)
 
     # Return the new value so the UI can update without waiting for a poll.
+    # One ReadPropertyMultiple carries both properties, so this costs a single
+    # round trip instead of two sequential reads.
     try:
-        new_value = link_read(address, obj_type, instance,
-                              PROPERTIES["present-value"], timeout=3.0)
-        flags = link_read(address, obj_type, instance,
-                          PROPERTIES["status-flags"], timeout=3.0)
+        kind, addr = resolve_address(address)
+        timeout = max(0.75, inv.timeout_for(f"{kind}:{addr}", 1.5))
+        values = read_props(address, obj_type, instance,
+                            [PROPERTIES["present-value"],
+                             PROPERTIES["status-flags"]], timeout=timeout)
+        new_value = values.get(PROPERTIES["present-value"])
+        flags = values.get(PROPERTIES["status-flags"])
     except Exception:
         new_value, flags = None, None
 

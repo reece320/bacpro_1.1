@@ -340,7 +340,73 @@ is absent, `0x0A` (gateway path unavailable) is a gateway fault worth showing, a
 (slave busy) means the device exists and should be backed off, not written off. All 247
 unit ids sweep in about two seconds at 32-way concurrency.
 
-### How the Who-Is actually leaves the laptop
+### Load speed, write speed, and all nine point types (1.4.0)
+
+1.2.4 fixed *why* a load hung. 1.4.0 fixes *how long* it takes, because a hang and a
+four-minute wait are different complaints. On a 3,000-point controller the first load was
+over four minutes and every write took five seconds or more. Both numbers were structural,
+not tuning.
+
+**The batches were sequential.** `read_metadata_batch` and `read_live_batch` built
+ReadPropertyMultiple requests of 32 objects and then sent them one after another. A
+3,000-point device is 94 requests; at a 40 ms round trip that is 3.8 seconds per pass, and
+the first load made three passes — object list, metadata, live values — so the bill was
+paid three times, and a slow or routed device multiplied it. Both functions now build the
+same request list and hand it to a shared `ThreadPoolExecutor` of 24 workers, six requests
+in flight per device (a per-device semaphore keeps one controller from starving the rest of
+the site). 94 round trips became 16 overlapping waves. The measured first load of a
+3,000-object device is **0.91 s**, and a live re-sweep of 1,200 objects is **0.13 s**.
+
+**Request size now follows the device.** A fixed 32 objects per request wastes a device
+that advertises `max-apdu` 1024 and overruns one that advertises 480. The batch size is
+derived from the I-Am's `max_apdu`: `per_object = 6 + props × 4` bytes, then
+`(max(480, max_apdu) − 32) // per_object`, clamped to 4–64. A 1024-APDU controller now
+gets 40 objects per request; a 480-APDU one gets 18.
+
+**One pass instead of two.** Metadata and live values were separate sweeps of the same
+object list. `read_metadata_batch(..., with_live=True)` folds present-value, status-flags
+and units into the same RPM request as name and description, halving the round trips of a
+cold load. A poll that arrives within the freshness window reuses the cached walk instead
+of re-reading the object list at all.
+
+**The object list is read whole, not index by index.** Reading 3,000 indices one at a time
+is 3,000 requests. bacpro reads index 0 for the count, then — only when the count exceeds
+64 — asks for the whole array in a single segmented reply, and trusts it only if the reply
+actually contains `min(count, MAX_OBJECTS)` items. If the device refuses that read (some
+controllers do not support whole-array or segmented replies) it falls back to parallel
+batches of 32 indices, 64 where RPM is unsupported. Both paths are tested: 3,000 objects
+load in 0.91 s through the whole-array path, and 1,500 objects load in 1.18 s through the
+indexed fallback.
+
+**Writes were paying for the route ladder every time.** `_transact` splits its timeout
+across every rung — the port the device answered on, 47808, each adapter's sender — and it
+did that on every request, including the tenth write to a device that had answered on the
+same socket all afternoon. A successful confirmed request now *pins* the route: the
+socket, destination and kwargs that worked are stored with a timestamp, and the next
+request tries that rung first with the **whole** timeout instead of a fraction of it. The
+pin is dropped the moment a pinned rung goes silent, so a device that moves is
+re-discovered rather than stuck. Writes also stopped using a flat 4 s timeout: they use the
+device's own adaptive timeout (`p95 × 3`, floored at 1 s), and the post-write readback is a
+single `read_props` for present-value and status-flags instead of two sequential
+`link_read` calls. Writes now land in **under a second**, typically 0 ms in the audit log.
+
+**Polling scales with the device.** A fixed 4 s poll is right for a 200-point VAV and
+wrong for a 4,000-point plant controller. The poll is now self-scheduling:
+`min(20 s, 4 s + floor(points / 250) × 1 s)`, so a large controller is refreshed every
+20 seconds instead of being hammered 15 times a minute. A successful write also bumps the
+load sequence number, so a poll already in flight cannot repaint the pre-write value, and
+the priority-array read no longer blocks the drawer from rendering.
+
+**All nine standard point types.** AI, AO, AV, BI, BO, BV, MSI (type 13), MSO (type 14)
+and MSV (type 19) are all first-class: present-value decoding (real, unsigned, enumerated),
+units for the analog types, `active-text`/`inactive-text` for the binary types,
+`number-of-states` and `state-text` for the multi-state types, and commandability derived
+from the priority array rather than assumed from the type. Earlier releases fetched state
+text only for MSV; MSI and MSO now get it too, so a fan-speed stage reads *Low* rather
+than *2*. The simulator carries at least one of every type, and `test_points.py` writes to
+every commandable type and confirms that AI, BI and MSI refuse a write.
+
+
 
 Discovery is a two-socket job, and getting this wrong is the single most common reason
 a tool finds nothing on a healthy network. A socket bound to a *specific* adapter
@@ -835,9 +901,16 @@ python test_bbmd.py         # 19 passed, 0 failed
 python test_modbus.py       # 54 passed, 0 failed
 python test_modbus_api.py   # 43 passed, 0 failed
 python test_discovery.py    # 97 passed, 0 failed
+python test_inventory.py    # 64 passed, 0 failed
+python test_routing.py      # 32 passed, 0 failed
+python test_points.py       # 60 passed, 0 failed
 ```
 
-268 checks in total. The MS/TP test runs against an in-process loopback slave, so it needs
+424 checks in total. `test_points.py` covers all nine standard point types end to end and
+asserts the speed guarantees directly: a 3,000-object device must load in under ten
+seconds, the indexed fallback must do the same, a live sweep must overlap rather than
+serialise, and every commandable type must accept a write in under a second while AI, BI
+and MSI refuse one. The MS/TP test runs against an in-process loopback slave, so it needs
 no serial hardware: real frame encoding, CRC validation, token passing, Who-Is,
 ReadProperty, WriteProperty, priority-array readback, and relinquish.
 

@@ -93,6 +93,12 @@ def _build_devices(large_points: int = 0) -> dict[int, dict]:
         _point(3, 3, "Freeze Stat", "Low limit freeze protection", 0),
         _point(4, 1, "Supply Fan Command", "Fan start/stop command", 1),
         _point(4, 2, "Alarm Horn", "Alarm output", 0),
+        _point(5, 1, "Fan Enable Flag", "Software enable flag", 1),
+        _point(5, 2, "Night Setback Flag", "Unoccupied setback active", 0),
+        _point(13, 1, "Fan Speed Stage", "Physical fan speed input", 2,
+               states=["Off", "Low", "Medium", "High"]),
+        _point(14, 1, "Damper Mode", "Damper position command", 2,
+               states=["Closed", "Minimum", "Economy", "Open"]),
         _point(19, 1, "Occupancy Mode", "Scheduler occupancy state", 1,
                states=["Unoccupied", "Occupied", "Bypass", "Standby"]),
     ]
@@ -190,9 +196,13 @@ def _build_devices(large_points: int = 0) -> dict[int, dict]:
 
 
 class BacnetSimulator:
-    def __init__(self, port: int = DEMO_PORT, large_points: int = 0):
+    def __init__(self, port: int = DEMO_PORT, large_points: int = 0,
+                 refuse_whole_array: bool = False):
         self.port = port
         self.devices = _build_devices(large_points)
+        # Some controllers answer object-list index 0 but refuse a whole-array
+        # read (no segment support).  Flip this on to exercise the indexed path.
+        self.refuse_whole_array = refuse_whole_array
         self.sock: Optional[socket.socket] = None
         self._running = False
         self._thread: Optional[threading.Thread] = None
@@ -242,7 +252,7 @@ class BacnetSimulator:
     def _loop(self):
         while self._running and self.sock:
             try:
-                data, addr = self.sock.recvfrom(8192)
+                data, addr = self.sock.recvfrom(65535)
             except socket.timeout:
                 continue
             except OSError:
@@ -575,6 +585,8 @@ class BacnetSimulator:
         if prop == P_OBJECT_LIST:
             items = [(8, inst)] + [(p["type"], p["instance"]) for p in device["points"]]
             if index is None:
+                if self.refuse_whole_array:
+                    return None, None
                 return items, "objid_list"
             if index == 0:
                 return len(items), "unsigned"

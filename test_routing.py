@@ -146,7 +146,7 @@ def test_routed_discovery_and_read():
         route = client.route_for(address)
         check("route is learned from the I-Am", route.get("snet") == 77, route)
 
-        plan = client._send_plan(address)
+        plan, _pinned = client._send_plan(address)
         first = plan[0][2]
         check("the first rung is the routed unicast",
               first.get("dnet") == 77, first)
@@ -258,7 +258,7 @@ def test_bbmd_relayed_device():
               iam.get("via") == ("127.0.0.1", bbmd.port), iam)
 
         address = (iam["address"], iam["port"])
-        plan = client._send_plan(address)
+        plan, _pinned = client._send_plan(address)
         check("the first rung sends to the BBMD",
               plan[0][1] == ("127.0.0.1", bbmd.port), plan[0][1])
         check("that rung addresses the device's network and MAC",
@@ -281,7 +281,7 @@ def test_plain_device_unchanged():
     print("\n-- a plain device on the local subnet --")
     client = bc.BacnetClient(port=0, timeout=1.0, demo_target=False)
     try:
-        plan = client._send_plan(("192.0.2.10", 47808))
+        plan, _pinned = client._send_plan(("192.0.2.10", 47808))
         check("first rung is a direct unicast", plan[0][2] == {}, plan[0][2])
         check("it targets the address that answered",
               plan[0][1] == ("192.0.2.10", 47808), plan[0][1])

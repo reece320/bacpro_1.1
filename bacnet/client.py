@@ -680,7 +680,7 @@ class BacnetClient:
         while self._running:
             sock = sock or self.sock
             try:
-                data, addr = sock.recvfrom(8192)
+                data, addr = sock.recvfrom(65535)
             except socket.timeout:
                 continue
             except OSError:
@@ -887,6 +887,11 @@ class BacnetClient:
             previous = self._routes.get(key)
             if previous and previous.get("local_port") and not local_port:
                 entry["local_port"] = previous["local_port"]
+            # A fresh I-Am updates how to reach the device, but the rung that
+            # last carried a confirmed request is still the best guess until it
+            # stops answering.
+            if previous and previous.get("winner"):
+                entry["winner"] = previous["winner"]
             self._routes[key] = entry
 
     def route_for(self, address) -> dict:
@@ -898,7 +903,7 @@ class BacnetClient:
         with self._route_lock:
             return dict(self._routes.get(key) or {})
 
-    def _send_plan(self, address) -> list:
+    def _send_plan(self, address) -> tuple:
         """Ordered list of ``(socket, destination, npdu_kwargs)`` to try.
 
         The order is deliberate.  A routed or relayed device is tried with its
@@ -907,6 +912,10 @@ class BacnetClient:
         tried on the socket that heard it, then on 47808 (some stacks only
         accept requests sourced from the well-known port), then out of every
         adapter in turn for a multi-homed host.
+
+        Returns ``(plan, pinned)``.  ``pinned`` is true when the first rung is
+        the route that last worked for this device, in which case the caller
+        gives it the whole timeout instead of an equal share.
         """
         host = str(address[0])
         try:
@@ -925,6 +934,16 @@ class BacnetClient:
                 return
             seen.add(marker)
             plan.append((sock, dest, kwargs))
+
+        # A route that has already carried a confirmed request is worth
+        # trusting: trying it first means a write costs one round trip instead
+        # of walking the whole ladder.  It stays first only for a few minutes,
+        # so a device that moves is re-learned rather than stuck.
+        pinned = False
+        winner = route.get("winner")
+        if winner and time.time() - winner.get("at", 0) < 300:
+            add(winner.get("sock"), tuple(winner["dest"]), dict(winner["kwargs"]))
+            pinned = bool(plan)
 
         # Prefer the socket that heard the device.
         preferred = None
@@ -957,7 +976,7 @@ class BacnetClient:
         for entry in self.socks:
             if entry.get("role") == "send" and not entry.get("loopback"):
                 add(entry["sock"], (host, port), {})
-        return plan
+        return plan, pinned
 
     def _record_attempt(self, address, strategy: str, ok: bool, ms: float) -> None:
         try:
@@ -992,9 +1011,10 @@ class BacnetClient:
         last error if every strategy and retry fails.
         """
         last_error: Optional[Exception] = None
-        plan = self._send_plan(address)
+        plan, pinned = self._send_plan(address)
         if not plan:
             plan = [(self.sock, tuple(address), {})]
+            pinned = False
 
         for attempt in range(max(0, retries) + 1):
             # The ladder must not multiply the timeout.  A silent device with
@@ -1002,6 +1022,9 @@ class BacnetClient:
             # a single route, or a scan of 500 devices becomes unusable.  Each
             # rung gets an equal share of what is left, with a floor so a rung
             # is never so short that a slow-but-alive device is written off.
+            # The exception is a pinned rung: it has already answered, so it
+            # gets the whole timeout and only falls back to the ladder if it
+            # goes quiet.
             deadline = time.time() + timeout
             for index, (sock, dest, kwargs) in enumerate(plan):
                 invoke = self._next_invoke()
@@ -1028,9 +1051,12 @@ class BacnetClient:
                     continue
 
                 remaining = max(0.0, deadline - time.time())
-                rungs_left = max(1, len(plan) - index)
-                wait = remaining if rungs_left == 1 else max(0.25,
-                                                             remaining / rungs_left)
+                if pinned and index == 0:
+                    wait = remaining
+                else:
+                    rungs_left = max(1, len(plan) - index)
+                    wait = remaining if rungs_left == 1 else max(0.25,
+                                                                 remaining / rungs_left)
                 if slot["event"].wait(wait):
                     with self._pending_lock:
                         self._pending.pop(invoke, None)
@@ -1039,6 +1065,7 @@ class BacnetClient:
                     if slot["error"]:
                         last_error = slot["error"]
                         continue
+                    self._pin_route(address, sock, dest, kwargs)
                     result = slot["value"]
                     if isinstance(result, dict) and result.get("ok"):
                         return result
@@ -1052,8 +1079,35 @@ class BacnetClient:
                     f"No reply from {address[0]}:{address[1]} for {label} "
                     f"({strategy})"
                 )
+                if pinned and index == 0:
+                    # The pinned route has gone quiet.  Drop it and walk the
+                    # full ladder on the next pass rather than trusting it.
+                    self._clear_pin(address)
+                    plan, pinned = self._send_plan(address)
+                    deadline = time.time() + timeout
 
         raise last_error or BacnetTimeout(f"{label} timed out")
+
+    def _pin_route(self, address, sock, dest, kwargs) -> None:
+        """Remember the rung that just carried a confirmed request."""
+        try:
+            key = (str(address[0]), int(address[1]))
+        except (TypeError, IndexError, ValueError):
+            return
+        with self._route_lock:
+            entry = self._routes.setdefault(key, {})
+            entry["winner"] = {"sock": sock, "dest": tuple(dest),
+                               "kwargs": dict(kwargs), "at": time.time()}
+
+    def _clear_pin(self, address) -> None:
+        try:
+            key = (str(address[0]), int(address[1]))
+        except (TypeError, IndexError, ValueError):
+            return
+        with self._route_lock:
+            entry = self._routes.get(key)
+            if entry:
+                entry.pop("winner", None)
 
     def diagnose(self, address, instance: int = 0) -> dict:
         """Try every way of reaching a device and report which one worked.
@@ -1065,7 +1119,7 @@ class BacnetClient:
         """
         route = self.route_for(address)
         results = []
-        plan = self._send_plan(address)
+        plan, _pinned = self._send_plan(address)
         for sock, dest, kwargs in plan:
             invoke = self._next_invoke()
             slot = {"event": threading.Event(), "value": None, "error": None}
@@ -1110,7 +1164,7 @@ class BacnetClient:
         return {
             "address": f"{address[0]}:{address[1]}",
             "route": {k: (v.hex() if isinstance(v, bytes) else v)
-                      for k, v in route.items()},
+                      for k, v in route.items() if k != "winner"},
             "results": results,
             "working": worked["strategy"] if worked else None,
         }
