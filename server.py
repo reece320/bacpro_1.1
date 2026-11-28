@@ -1,6 +1,7 @@
 """bacpro — local API + console for BACnet/IP and MS/TP commissioning."""
 from __future__ import annotations
 
+import json
 import os
 import sys
 import threading
@@ -15,14 +16,14 @@ from bacnet import firewall, netinfo
 from bacnet.client import DEMO_PORT, BacnetTimeout
 from bacnet.constants import (
     ANALOG_TYPES, OBJECT_SHORT, OBJECT_TYPES, PROPERTIES, SEGMENTATION,
-    SYSTEM_STATUS, UNITS, VALUE_TYPES, VENDORS,
+    SYSTEM_STATUS, VALUE_TYPES, VENDORS, unit_label,
 )
 
 import inventory as inv
 import settings
 
 APP_NAME = "bacpro"
-APP_VERSION = "1.4.2"
+APP_VERSION = "1.5.0"
 
 
 def _data_dir() -> str:
@@ -102,7 +103,14 @@ simulator = BacnetSimulator(DEMO_PORT)
 # the operator asks for it, and the client only targets loopback while it runs.
 ip_client = BacnetClient(demo_target=False, timeout=3.0)
 CACHE: dict[str, dict] = {}
-EXECUTOR = ThreadPoolExecutor(max_workers=12)
+
+# Points the operator has written or overridden this session, keyed by
+# "<device key>/<type>:<instance>".  The table shows a badge on these so a
+# manual override is visible at a glance, and it survives polling because it
+# lives here rather than in the page.
+WRITTEN: dict[str, dict] = {}
+
+EXECUTOR = ThreadPoolExecutor(max_workers=32)
 
 # ReadPropertyMultiple batches are independent requests.  Issuing them one at a
 # time spends one full device round trip per batch, so a 3,000-point controller
@@ -110,8 +118,8 @@ EXECUTOR = ThreadPoolExecutor(max_workers=12)
 # the "loading device takes four minutes" report.  A dedicated pool overlaps
 # those round trips, and a per-device semaphore stops one controller from being
 # flooded by its own walk (or by a poll racing the walk).
-BATCH_POOL = ThreadPoolExecutor(max_workers=24, thread_name_prefix="batch")
-DEVICE_CONCURRENCY = 6
+BATCH_POOL = ThreadPoolExecutor(max_workers=32, thread_name_prefix="batch")
+DEVICE_CONCURRENCY = 8
 _DEVICE_SEMS: dict[str, threading.Semaphore] = {}
 _DEVICE_SEMS_GUARD = threading.Lock()
 
@@ -141,13 +149,28 @@ def _parallel_read_many(address, groups, key: str) -> dict:
 
     sem = _device_sem(key)
     errors: list[Exception] = []
+    merged: dict = {}
+
+    # Probe with the first group on its own.  If the device rejects that width,
+    # the halving path learns the real limit here -- once -- instead of every
+    # concurrent group paying the same reject-and-halve.  On a 3,000-point
+    # controller that is the difference between one wasted request and dozens.
+    remaining = groups[1:]
+    try:
+        merged.update(read_many(address, groups[0]))
+    except Exception as exc:  # noqa: BLE001 - the probe is best-effort
+        errors.append(exc)
+    width = max((len(p) for _, _, p in groups[0]), default=1)
+    learned = LEARNED_BATCH.get(f"{key}|{width}")
+    if learned and learned < len(groups[0]):
+        flat = [spec for group in remaining for spec in group]
+        remaining = [flat[i:i + learned] for i in range(0, len(flat), learned)]
 
     def work(group):
         with sem:
             return read_many(address, group)
 
-    merged: dict = {}
-    futures = [BATCH_POOL.submit(work, group) for group in groups]
+    futures = [BATCH_POOL.submit(work, group) for group in remaining]
     for future in as_completed(futures):
         try:
             merged.update(future.result())
@@ -189,28 +212,79 @@ def _read_indexed_parallel(address, inst: int, prop: int, indices, batch_size: i
     return out
 
 
-def _apdu_batch_size(address, props_per_object: int = 4, cap: int = 64) -> int:
-    """Objects per RPM request, sized to the device's advertised max APDU.
+# Largest RPM spec count a device has actually accepted, learned when a
+# request is rejected and the halves succeed.  Without this, a controller with
+# a small APDU pays a reject-and-halve on *every* batch of every walk: on a
+# 2,000-point device that is ~60 batches x 3 doomed requests per poll.
+LEARNED_BATCH: dict = {}             # "<device>|<width>" -> max specs that worked
 
-    A 480-byte B-ASC box rejects a 32-object request, and the generic halving
-    fallback then pays for that reject on *every* batch of the walk.  Sizing the
-    batch once, from the Max APDU Length Accepted in the I-Am, avoids it.
+# Approximate encoded size of one property in a ReadPropertyMultiple *reply*.
+# The reply is what has to fit in the device's APDU, and the cost varies hugely
+# by property: a REAL is five bytes, an object-name or description is up to
+# forty.  Sizing every property at the same eight bytes over-filled the request
+# for metadata (names and descriptions) and under-filled it for values, which
+# cost a reject-and-halve on every batch of every walk.
+_PROP_COST = {
+    77: 26,    # object-name      (character string, typically 10-30 bytes)
+    28: 26,    # description      (character string)
+    85: 8,     # present-value    (REAL / enumerated / unsigned)
+    111: 6,    # status-flags     (3-4 bits)
+    117: 6,    # units            (enumerated)
+    74: 6,     # number-of-states (unsigned)
+    110: 10,   # state-text       (character string, one per request entry)
+}
+_DEFAULT_PROP_COST = 10
+
+
+def _prop_cost(prop) -> int:
+    pid = prop[0] if isinstance(prop, (tuple, list)) else prop
+    return _PROP_COST.get(pid, _DEFAULT_PROP_COST)
+
+
+def _apdu_batch_size(address, props, cap: int = 64) -> int:
+    """Objects per ReadPropertyMultiple request, sized to the device's APDU.
+
+    ``props`` is the property list every object in the request asks for (an int
+    is accepted for backwards compatibility and treated as that many generic
+    properties).  The batch is sized from the *reply*: the request is a handful
+    of bytes per property, but the response carries every value, and it is the
+    response that must fit in the device's Max APDU Length Accepted.
+
+    Getting this wrong is expensive in both directions.  Too small means extra
+    round trips on every poll; too large means a Reject and a halving cascade
+    on every batch of every walk.  A controller that has actually rejected a
+    size is remembered in ``LEARNED_BATCH`` (and persisted with the device
+    cache), so the cost is paid once per device, not once per batch.
     """
-    max_apdu = 480
+    if isinstance(props, int):
+        props = [None] * max(1, props)
+    props = list(props) or [None]
+    width = len(props)
+
+    # BACnet/IP Annex J mandates 1476 bytes, so that is the honest default for
+    # a device we have not discovered (loading by address never sees an I-Am).
+    # MS/TP and the smaller B-ASC boxes advertise less and will say so with a
+    # Reject, which the halving path turns into a learned size.
     try:
         kind, addr = resolve_address(address)
-        if kind == "ip":
+    except Exception:  # noqa: BLE001
+        kind, addr = "ip", ""
+    max_apdu = 480 if kind == "mstp" else 1476
+    if kind == "ip":
+        try:
             for iam in ip_client.iams():
                 if iam.get("address") == addr[0] and iam.get("port") == addr[1]:
-                    max_apdu = int(iam.get("max_apdu") or 480)
+                    max_apdu = int(iam.get("max_apdu") or 1476)
                     break
-    except Exception:  # noqa: BLE001 - fall back to the conservative default
-        pass
-    # ~6 bytes of object header + ~4 bytes per property reference, plus the
-    # request envelope.  Deliberately conservative: a smaller batch is one extra
-    # round trip, an oversized one is a reject and a retry.
-    per_object = 6 + max(1, props_per_object) * 4
+        except Exception:  # noqa: BLE001 - fall back to the default
+            pass
+
+    per_object = 12 + sum(_prop_cost(p) for p in props)   # 12 = object id + framing
     size = (max(480, max_apdu) - 32) // per_object
+
+    learned = LEARNED_BATCH.get(f"{kind}:{addr}|{width}")
+    if learned:
+        size = min(size, learned)
     return max(4, min(cap, size))
 
 # One object-list walk per device at a time.  The console polls /api/device
@@ -355,6 +429,54 @@ def parse_targets(raw: str) -> list[tuple[str, int]]:
 
 
 RPM_UNSUPPORTED: set = set()      # devices that answered "no such service"
+# A device is only demoted to single reads after it has *rejected or aborted*
+# the RPM service twice in a row.  A lost datagram, a malformed reply or a
+# send error used to demote it on the first hiccup, and from then on every
+# point cost one round trip each -- which is what made a load that started
+# fast suddenly take minutes.
+RPM_STRIKES: dict = {}
+RPM_STRIKE_LIMIT = 2
+
+
+def _rpm_rejected(exc: Exception) -> bool:
+    """Did the device itself refuse the ReadPropertyMultiple service?"""
+    msg = str(exc).lower()
+    return any(word in msg for word in
+               ("reject", "abort", "unsupported", "not implemented",
+                "no such service", "service not supported"))
+
+
+def _rpm_failed(key: str, exc: Exception) -> bool:
+    """Record a failure; return True if the device should be demoted."""
+    if not _rpm_rejected(exc):
+        return False
+    strikes = RPM_STRIKES.get(key, 0) + 1
+    RPM_STRIKES[key] = strikes
+    return strikes >= RPM_STRIKE_LIMIT
+
+
+def _rpm_ok(key: str) -> None:
+    RPM_STRIKES.pop(key, None)
+
+
+def _learn_batch(key: str, specs, size: int) -> None:
+    """Remember that *size* specs is the most this device accepted for a
+    request of this width, so the next batch starts there instead of paying
+    another reject-and-halve."""
+    width = max((len(p) for _, _, p in specs), default=1)
+    lkey = f"{key}|{width}"
+    prev = LEARNED_BATCH.get(lkey)
+    if prev is None or size < prev:
+        LEARNED_BATCH[lkey] = size
+
+
+def _halve_and_retry(address, specs, timeout, out, key, size=None) -> dict:
+    """Split an over-large RPM request in half and read both halves."""
+    half = len(specs) // 2
+    _learn_batch(key, specs, size if size is not None else half)
+    out.update(read_many(address, specs[:half], timeout))
+    out.update(read_many(address, specs[half:], timeout))
+    return out
 # Devices that implement RPM but reject a request asking for several properties
 # per object.  Asking for name+description+present-value+status-flags+units in
 # one request is twice as fast, but a controller that refuses the wider request
@@ -399,21 +521,28 @@ def read_props(address, obj_type, obj_instance, props, timeout=None) -> dict:
     wanted = [p if isinstance(p, (tuple, list)) else (p, None) for p in props]
 
     if key not in RPM_UNSUPPORTED:
-        started = time.time()
-        try:
-            result = link_rpm(address, [(obj_type, obj_instance, wanted)], timeout=timeout)
-            entry = result.get((obj_type, obj_instance))
-            if entry is not None:
-                inv.record_rtt(key, time.time() - started)
-                values = {}
-                for prop_id, index in wanted:
-                    prop_key = prop_id if index is None else (prop_id, index)
-                    values[prop_key] = entry["properties"].get(prop_key)
-                return values
-        except BacnetTimeout:
-            pass                      # fall through to single reads, keep RPM on
-        except Exception:             # noqa: BLE001 - Reject/Abort/Error
-            RPM_UNSUPPORTED.add(key)
+        for attempt in range(2):
+            started = time.time()
+            try:
+                result = link_rpm(address, [(obj_type, obj_instance, wanted)],
+                                  timeout=timeout * (1.0 if attempt == 0 else 1.8))
+                entry = result.get((obj_type, obj_instance))
+                if entry is not None:
+                    _rpm_ok(key)
+                    inv.record_rtt(key, time.time() - started)
+                    values = {}
+                    for prop_id, index in wanted:
+                        prop_key = prop_id if index is None else (prop_id, index)
+                        values[prop_key] = entry["properties"].get(prop_key)
+                    return values
+                break
+            except BacnetTimeout:
+                if attempt == 1:
+                    break              # fall through, keep RPM on
+            except Exception as exc:   # noqa: BLE001 - Reject/Abort/Error
+                if _rpm_failed(key, exc):
+                    RPM_UNSUPPORTED.add(key)
+                break
 
     # RPM is unavailable: read the properties in parallel rather than one after
     # another.  Sequential fallback used to cost 2 s per unsupported property,
@@ -454,8 +583,38 @@ def read_many(address, specs, timeout=None) -> dict:
         timeout = inv.timeout_for(key, 1.5)
 
     if key not in RPM_UNSUPPORTED:
-        try:
-            result = link_rpm(address, specs, timeout=timeout)
+        # Retry a timed-out RPM once before degrading to single reads.  UDP
+        # loses datagrams; a single lost reply used to turn one 28-property
+        # request into 28 separate round trips, which is what made a load
+        # that started fast crawl halfway through.
+        result = None
+        for attempt in range(2):
+            try:
+                result = link_rpm(address, specs,
+                                  timeout=timeout * (1.0 if attempt == 0 else 1.8))
+                break
+            except BacnetTimeout:
+                if attempt == 1:
+                    # Two timeouts on a wide request usually means the reply
+                    # did not fit the device's APDU and was dropped rather than
+                    # rejected.  Halving recovers the batch in two requests;
+                    # falling through to single reads would cost one round trip
+                    # per property for the whole group.
+                    if len(specs) > 8:
+                        return _halve_and_retry(address, specs, timeout, out, key)
+                    break
+            except Exception as exc:   # noqa: BLE001 - Reject / Abort / Error
+                # A Reject here is often just "that request was too big" (a
+                # device with a 480-byte APDU, or a spec count limit), not
+                # "RPM is unsupported".  Halve the batch and try again before
+                # condemning the device to single reads for the session.
+                if len(specs) > 4:
+                    return _halve_and_retry(address, specs, timeout, out, key)
+                if _rpm_failed(key, exc):
+                    RPM_UNSUPPORTED.add(key)
+                break
+        if result is not None:
+            _rpm_ok(key)
             for obj_type, obj_instance, props in specs:
                 entry = result.get((obj_type, obj_instance))
                 if entry is None:
@@ -467,18 +626,6 @@ def read_many(address, specs, timeout=None) -> dict:
                     values[prop_key] = entry["properties"].get(prop_key)
                 out[(obj_type, obj_instance)] = values
             return out
-        except BacnetTimeout:
-            pass                       # congestion, not "unsupported"
-        except Exception:              # noqa: BLE001 - Reject / Abort / Error
-            # A Reject here is often just "that request was too big" (a device
-            # with a 480-byte APDU, or a spec count limit), not "RPM is
-            # unsupported".  Halve the batch and try again before condemning
-            # the device to single reads for the rest of the session.
-            if len(specs) > 4:
-                out.update(read_many(address, specs[:len(specs) // 2], timeout))
-                out.update(read_many(address, specs[len(specs) // 2:], timeout))
-                return out
-            RPM_UNSUPPORTED.add(key)
 
     futures = {}
     for obj_type, obj_instance, props in specs:
@@ -563,9 +710,24 @@ def vendor_label(vendor_id: Optional[int]) -> str:
     return VENDORS.get(vendor_id, f"Vendor {vendor_id}")
 
 
-def status_from_flags(flags) -> str:
-    if not isinstance(flags, list) or len(flags) < 4:
-        return "Unknown"
+def status_from_flags(flags) -> Optional[str]:
+    """Status label from a BACnet status-flags array.
+
+    Returns ``None`` when the device did not answer the property at all, so
+    the caller can keep the previous status instead of flashing "Unknown".
+    A controller that returns a short, tuple, or dict-shaped array is still
+    read correctly rather than being treated as an error -- that shape
+    mismatch was what made AI and other points intermittently show "Unknown"
+    until the device was reloaded.
+    """
+    if flags is None:
+        return None
+    if isinstance(flags, dict):
+        flags = [flags.get(k) for k in
+                 ("in-alarm", "fault", "overridden", "out-of-service")]
+    if not isinstance(flags, (list, tuple)) or not flags:
+        return None
+    flags = list(flags) + [False] * (4 - len(flags))
     in_alarm, fault, overridden, out_of_service = flags[:4]
     if fault:
         return "Fault"
@@ -700,7 +862,7 @@ def read_object_metadata(address, inst: int, obj_type: int, obj_instance: int) -
     return read_metadata_batch(address, inst, [(obj_type, obj_instance)])[0]
 
 
-META_BATCH = 32          # objects per ReadPropertyMultiple request
+META_BATCH = 48          # objects per ReadPropertyMultiple request
 
 # Object types that turned out not to answer present-value, per device.  The
 # capability map in constants is the primary rule; this is the self-correction
@@ -730,6 +892,23 @@ def _value_props(obj_type: int, key: str) -> list:
     return props
 
 
+def _live_props(obj: dict, key: str) -> list:
+    """Live properties to re-read for an object that is already in the cache.
+
+    Units are a static engineering-unit enumeration: once the walk has read
+    them they never change, so a poll or a Refresh does not ask for them
+    again.  That drops the per-point request width from three properties to
+    two -- a third fewer bytes and, on a device without RPM, a third fewer
+    round trips on every single poll.
+    """
+    if not _has_value(obj["type"], key):
+        return []
+    props = [PROPERTIES["present-value"], PROPERTIES["status-flags"]]
+    if obj["type"] in ANALOG_TYPES and obj.get("units_id") is None:
+        props.append(PROPERTIES["units"])
+    return props
+
+
 def read_metadata_batch(address, inst: int, object_ids, with_live: bool = False) -> list[dict]:
     """Names, descriptions (and optionally live values) for many objects.
 
@@ -748,7 +927,12 @@ def read_metadata_batch(address, inst: int, object_ids, with_live: bool = False)
 
     def build(live: bool):
         """RPM spec-groups for the object list, with or without live values."""
-        size = _apdu_batch_size(address, 6 if live else 3, META_BATCH)
+        # Size the request from a representative (analog) object: it is the
+        # widest spec we will send, so the batch never over-fills the APDU.
+        sample = [PROPERTIES["object-name"], PROPERTIES["description"]]
+        if live:
+            sample += _value_props(0, key)
+        size = _apdu_batch_size(address, sample, META_BATCH)
         groups = []
         for batch in _batches(object_ids, size):
             specs = []
@@ -792,6 +976,17 @@ def read_metadata_batch(address, inst: int, object_ids, with_live: bool = False)
                 data.update(_parallel_read_many(address, groups[1:], key))
     else:
         data = _parallel_read_many(address, groups, key)
+
+    # Record the width this controller accepted, so the next walk (and the
+    # next session, via the device cache) starts at the right size instead of
+    # re-discovering it.  ``setdefault`` means a halve that already happened
+    # keeps its smaller, correct value.
+    try:
+        width = len(groups[0][0][2]) if groups and groups[0] else 0
+        if width:
+            LEARNED_BATCH.setdefault(f"{key}|{width}", batch_size)
+    except (IndexError, TypeError):
+        pass
 
     # State text needs a second pass: the count is only known once the first
     # reply lands.  Those requests are independent too, so batch them in
@@ -841,15 +1036,14 @@ def read_metadata_batch(address, inst: int, object_ids, with_live: bool = False)
             item["present_value"] = json_safe(present)
             item["present_value_display"] = format_value(present, obj_type, state_text)
             item["units_id"] = units_id
-            item["units"] = (UNITS.get(units_id, f"unit {units_id}")
-                             if units_id is not None else "")
+            item["units"] = unit_label(units_id)
             item["status_flags"] = json_safe(flags)
             item["status"] = status_from_flags(flags)
         out.append(item)
     return out
 
 
-LIVE_BATCH = 32          # objects per ReadPropertyMultiple request
+LIVE_BATCH = 48          # objects per ReadPropertyMultiple request
 
 
 def read_live_batch(address, objects) -> list[dict]:
@@ -864,7 +1058,18 @@ def read_live_batch(address, objects) -> list[dict]:
         return []
     kind, addr = resolve_address(address)
     key = f"{kind}:{addr}"
-    batch_size = _apdu_batch_size(address, 3, LIVE_BATCH)
+    # Size from the widest spec we will actually send (an analog object asks
+    # for units as well as value and status).  Derive it from the objects
+    # themselves: a synthetic sample that claims units for objects that do not
+    # carry them sizes the batch against the wrong learned entry.
+    sample = None
+    for obj in objects:
+        props = _live_props(obj, key)
+        if props:
+            sample = props
+            break
+    sample = sample or [PROPERTIES["present-value"], PROPERTIES["status-flags"]]
+    batch_size = _apdu_batch_size(address, sample, LIVE_BATCH)
 
     groups = []
     for batch in _batches(objects, batch_size):
@@ -875,13 +1080,22 @@ def read_live_batch(address, objects) -> list[dict]:
             # controller for a property the object cannot have costs a round
             # trip that some controllers answer with unknown-property and
             # others simply drop, turning it into a timeout.
-            props = _value_props(obj["type"], key)
+            props = _live_props(obj, key)
             if not props:
                 continue
             specs.append((obj["type"], obj["instance"], props))
         if specs:
             groups.append(specs)
     data = _parallel_read_many(address, groups, key) if groups else {}
+    if groups:
+        # Record the width the specs actually used, not the sizing sample: an
+        # analog object asks for units and a binary one does not, and mixing
+        # the two keys made a later narrow sweep start at a size the device had
+        # already rejected.
+        try:
+            LEARNED_BATCH.setdefault(f"{key}|{len(groups[0][0][2])}", batch_size)
+        except (IndexError, TypeError):
+            pass
 
     # Self-correction: if a type the capability map says has values came back
     # with nothing at all for every one of its objects -- while other types in
@@ -913,13 +1127,23 @@ def read_live_batch(address, objects) -> list[dict]:
         units_id = (values.get(PROPERTIES["units"])
                     if obj["type"] in ANALOG_TYPES else None)
         item = dict(obj)
+        # A property that did not come back is not a change: keep the last
+        # good value and status rather than blanking the row or flashing
+        # "Unknown".  One lost datagram used to make a healthy AI look like an
+        # unknown point until the device was reloaded.
+        if present is None and obj.get("present_value") is not None:
+            present = obj["present_value"]
+        if flags is None and obj.get("status_flags") is not None:
+            flags = obj["status_flags"]
         item["present_value"] = json_safe(present)
         item["present_value_display"] = format_value(
             present, obj["type"], obj.get("state_text"))
+        if units_id is None and obj.get("units_id") is not None:
+            units_id = obj["units_id"]
         item["units_id"] = units_id
-        item["units"] = UNITS.get(units_id, f"unit {units_id}") if units_id is not None else ""
+        item["units"] = unit_label(units_id)
         item["status_flags"] = json_safe(flags)
-        item["status"] = status_from_flags(flags)
+        item["status"] = status_from_flags(flags) or obj.get("status") or "Unknown"
         out.append(item)
     return out
 
@@ -1025,7 +1249,119 @@ def _walk_device(address, kind: str, addr: str, inst: int) -> dict:
     }
 
 
-def load_device(address, inst: int, refresh: bool = False) -> dict:
+# ---------------------------------------------------------------------------
+# Device cache on disk
+#
+# The object list, names, descriptions and units of a controller do not change
+# between sessions, but they were only ever held in memory.  Every app restart
+# re-walked every controller from scratch -- the slowest part of the load.  The
+# walk is now written to the user's data directory and reused when the device
+# still reports the same object count, so reopening a commissioned controller
+# costs one count read plus the value sweep, not a full metadata walk.
+# ---------------------------------------------------------------------------
+DEVICE_CACHE_TTL = 7 * 24 * 3600.0
+
+
+def _learned_for(key: str) -> dict:
+    """The learned RPM batch widths for one device, keyed by request width."""
+    dev = key.rsplit("/", 1)[0]
+    prefix = dev + "|"
+    return {k[len(prefix):]: v for k, v in LEARNED_BATCH.items()
+            if k.startswith(prefix)}
+
+
+def _restore_learned(key: str, learned) -> None:
+    if not isinstance(learned, dict):
+        return
+    dev = key.rsplit("/", 1)[0]
+    for width, size in learned.items():
+        try:
+            width = int(width)
+            size = int(size)
+        except (TypeError, ValueError):
+            continue
+        if 1 <= width <= 64 and 1 <= size <= 1024:
+            LEARNED_BATCH[f"{dev}|{width}"] = size
+
+
+def _device_cache_path(key: str) -> str:
+    import hashlib
+    digest = hashlib.sha1(key.encode("utf-8")).hexdigest()[:16]
+    return os.path.join(_data_dir(), "devices", digest + ".json")
+
+
+def _load_device_cache(key: str, address, inst: int):
+    path = _device_cache_path(key)
+    try:
+        with open(path, "r", encoding="utf-8") as fh:
+            blob = json.load(fh)
+    except (OSError, ValueError):
+        return None
+    if blob.get("instance") != inst:
+        return None
+    if time.time() - blob.get("saved_at", 0) > DEVICE_CACHE_TTL:
+        return None
+    if blob.get("enabled") != sorted(settings.enabled_types()):
+        return None
+    objects = blob.get("objects")
+    if not isinstance(objects, list) or not objects:
+        return None
+    # One cheap read tells us whether the point set is unchanged.  If the
+    # controller was reprogrammed the count moves and we re-walk instead of
+    # showing a stale object list.
+    try:
+        count = safe_read(address, 8, inst, PROPERTIES["object-list"], 0,
+                          timeout=None, retries=0)
+    except Exception:  # noqa: BLE001
+        return None
+    if count != blob.get("count"):
+        return None
+    _restore_learned(key, blob.get("learned"))
+    for o in objects:
+        o["present_value"] = None
+        o["present_value_display"] = "\u2014"
+        o["status_flags"] = None
+    return {
+        "objects": objects,
+        "loaded_at": 0.0,
+        "reported_count": blob.get("count"),
+        "truncated": False,
+        "skipped_types": blob.get("skipped_types", 0),
+        "from_disk": True,
+    }
+
+
+def _save_device_cache(key: str, meta: dict, inst: int) -> None:
+    path = _device_cache_path(key)
+    try:
+        os.makedirs(os.path.dirname(path), exist_ok=True)
+        objects = []
+        for o in meta.get("objects", []):
+            objects.append({k: v for k, v in o.items()
+                            if k not in ("present_value", "present_value_display",
+                                         "status_flags", "written", "status")})
+        blob = {
+            "saved_at": time.time(),
+            "instance": inst,
+            "count": meta.get("reported_count"),
+            "skipped_types": meta.get("skipped_types", 0),
+            "enabled": sorted(settings.enabled_types()),
+            # Persist the RPM batch width this controller accepted, so the
+            # first sweep after an app restart does not pay the reject-and-
+            # halve that the previous session already discovered.
+            "learned": _learned_for(key),
+            "objects": objects,
+        }
+        tmp = path + ".tmp"
+        with open(tmp, "w", encoding="utf-8") as fh:
+            json.dump(blob, fh)
+        os.replace(tmp, path)
+    except OSError:
+        pass
+
+
+def load_device(address, inst: int, refresh: bool = False,
+                only_types=None) -> dict:
     kind, addr = resolve_address(address)
     key = f"{kind}:{addr}/{inst}"
     # A refresh that lands within a couple of seconds of a completed walk is
@@ -1062,7 +1398,10 @@ def load_device(address, inst: int, refresh: bool = False) -> dict:
                         "ReadProperty. Check the firewall, then press Refresh "
                         "to try again.")
                 try:
-                    meta = _walk_device(address, kind, addr, inst)
+                    meta = _load_device_cache(key, address, inst)
+                    if meta is None:
+                        meta = _walk_device(address, kind, addr, inst)
+                        _save_device_cache(key, meta, inst)
                 except Exception as exc:
                     inv.breaker_fail(breaker_key, str(exc))
                     raise
@@ -1084,6 +1423,20 @@ def load_device(address, inst: int, refresh: bool = False) -> dict:
                    for o in meta["objects"] if o["type"] != 8)
     if not refresh and time.time() - meta.get("loaded_at", 0) <= fresh_window and has_live:
         live_objects = [dict(o) for o in meta["objects"]]
+    elif only_types:
+        # Refresh just the point types the operator is looking at.  The rest of
+        # the table keeps the values it already had, so pressing Refresh on the
+        # Analog tab does not re-read ninety binary values over a slow MS/TP
+        # link.
+        subset = [o for o in meta["objects"] if o["type"] in only_types]
+        fresh = {(o["type"], o["instance"]): o
+                 for o in read_live_batch(address, subset)}
+        live_objects = []
+        for o in meta["objects"]:
+            updated = fresh.get((o["type"], o["instance"]))
+            live_objects.append(dict(updated) if updated else dict(o))
+        meta["objects"] = [dict(o) for o in live_objects]
+        meta["loaded_at"] = time.time()
     else:
         live_objects = read_live_batch(address, meta["objects"])
         # Keep the cache in step with what the operator is now looking at, so
@@ -1091,6 +1444,11 @@ def load_device(address, inst: int, refresh: bool = False) -> dict:
         # ones it was holding.
         meta["objects"] = [dict(o) for o in live_objects]
         meta["loaded_at"] = time.time()
+
+    # Flag the points the operator has written this session.  Done on the way
+    # out so a poll can never clear the badge.
+    for o in live_objects:
+        o["written"] = WRITTEN.get(f"{key}/{o['type']}:{o['instance']}")
     live_objects.sort(key=lambda item: (item["type"], item["instance"]))
 
     points = [o for o in live_objects if o["type"] != 8]
@@ -1751,8 +2109,16 @@ def api_device():
         return jsonify({"error": "instance is required"}), 400
 
     refresh = request.args.get("refresh", "0") in ("1", "true", "yes")
+    only_types = None
+    raw_types = request.args.get("types", "").strip()
+    if raw_types:
+        try:
+            only_types = {int(t) for t in raw_types.split(",") if t.strip()}
+        except ValueError:
+            only_types = None
     try:
-        payload = load_device(address, instance, refresh=refresh)
+        payload = load_device(address, instance, refresh=refresh,
+                              only_types=only_types)
     except Exception as exc:  # noqa: BLE001
         return jsonify({"error": str(exc)}), 502
 
@@ -1872,9 +2238,12 @@ def api_write():
         priority = body.get("priority")
         priority = int(priority) if priority not in (None, "", "auto") else None
         relinquish = bool(body.get("relinquish"))
+        relinquish_all = bool(body.get("relinquish_all")) or (
+            relinquish and body.get("relinquish_all") is None)
         value = None if relinquish else body.get("value")
         point_name = body.get("point_name", "")
         device_name = body.get("device_name", "")
+        device_instance = int(body.get("device_instance") or 0)
     except (ValueError, KeyError, TypeError) as exc:
         return jsonify({"error": f"bad request: {exc}"}), 400
 
@@ -1899,7 +2268,37 @@ def api_write():
         "error": None,
     }
     try:
-        link_write(address, obj_type, instance, prop, value, priority=priority)
+        if relinquish and relinquish_all:
+            # Relinquish every priority that is actually driving the point,
+            # not just the one the operator happened to select.  A point held
+            # by the control program at P16 and by an operator at P8 needs both
+            # cleared before it returns to its own logic.
+            kind, addr = resolve_address(address)
+            timeout = max(0.75, inv.timeout_for(f"{kind}:{addr}", 1.5))
+            try:
+                arr = link_read(address, obj_type, instance,
+                                PROPERTIES["priority-array"], timeout=timeout)
+            except Exception:  # noqa: BLE001
+                arr = None
+            if isinstance(arr, list) and arr:
+                slots = [i + 1 for i, v in enumerate(arr[:16]) if v is not None]
+            else:
+                slots = list(range(1, 17))
+            if not slots:
+                slots = [priority] if priority else list(range(1, 17))
+            cleared = []
+            for slot in slots:
+                try:
+                    link_write(address, obj_type, instance, prop, None,
+                               priority=slot)
+                    cleared.append(slot)
+                except Exception:  # noqa: BLE001 - keep clearing the rest
+                    pass
+            entry["priorities_cleared"] = cleared
+            if not cleared:
+                raise RuntimeError("No priority accepted a relinquish")
+        else:
+            link_write(address, obj_type, instance, prop, value, priority=priority)
         entry["outcome"] = "ok"
     except Exception as exc:  # noqa: BLE001
         entry["outcome"] = "failed"
@@ -1910,6 +2309,18 @@ def api_write():
 
     entry["elapsed_ms"] = round((time.time() - started) * 1000)
     audit(entry)
+
+    # Remember that this point was touched by hand, so the table can badge it.
+    kind, addr = resolve_address(address)
+    wkey = f"{kind}:{addr}/{device_instance}/{obj_type}:{instance}"
+    if relinquish and relinquish_all:
+        WRITTEN.pop(wkey, None)
+    else:
+        WRITTEN[wkey] = {
+            "priority": priority,
+            "value": json_safe(value),
+            "time": entry["time"],
+        }
 
     # Return the new value so the UI can update without waiting for a poll.
     # One ReadPropertyMultiple carries both properties, so this costs a single
@@ -1924,6 +2335,22 @@ def api_write():
         flags = values.get(PROPERTIES["status-flags"])
     except Exception:
         new_value, flags = None, None
+
+    # Keep the cached row in step so a poll that reuses the cache in the next
+    # couple of seconds shows the value we just wrote, not the pre-write one.
+    cached = CACHE.get(f"{kind}:{addr}/{device_instance}")
+    if cached:
+        for o in cached.get("objects", []):
+            if o["type"] == obj_type and o["instance"] == instance:
+                if new_value is not None:
+                    o["present_value"] = json_safe(new_value)
+                    o["present_value_display"] = format_value(
+                        new_value, obj_type, o.get("state_text"))
+                if flags is not None:
+                    o["status_flags"] = json_safe(flags)
+                    o["status"] = status_from_flags(flags) or o.get("status")
+                o["written"] = WRITTEN.get(wkey)
+                break
 
     return jsonify({
         "ok": True,

@@ -5,11 +5,12 @@
 <meta name="viewport" content="width=device-width, initial-scale=1">
 <title>bacpro — BACnet Commissioning</title>
 <link rel="icon" href="favicon.svg">
-<link rel="stylesheet" href="styles.css?v=37">
+<link rel="stylesheet" href="styles.css?v=38">
 </head>
 <body>
 <svg width="0" height="0" style="position:absolute" aria-hidden="true">
   <symbol id="i-building" viewBox="0 0 24 24"><path d="M4 21V5a1 1 0 0 1 1-1h9a1 1 0 0 1 1 1v16M15 21V9h4a1 1 0 0 1 1 1v11M3 21h18M7 8h4M7 12h4M7 16h4" fill="none" stroke="currentColor" stroke-width="1.7" stroke-linecap="round"/></symbol>
+  <symbol id="i-pencil" viewBox="0 0 24 24"><path d="M4 20h4L19.5 8.5a2.1 2.1 0 0 0-3-3L5 17v3z" fill="none" stroke="currentColor" stroke-width="1.7" stroke-linejoin="round"/></symbol>
   <symbol id="i-bell" viewBox="0 0 24 24"><path d="M18 8a6 6 0 1 0-12 0c0 7-3 8-3 8h18s-3-1-3-8M13.7 21a2 2 0 0 1-3.4 0" fill="none" stroke="currentColor" stroke-width="1.7" stroke-linecap="round"/></symbol>
   <symbol id="i-clipboard" viewBox="0 0 24 24"><path d="M9 4h6v3H9zM7 5H5a1 1 0 0 0-1 1v14a1 1 0 0 0 1 1h14a1 1 0 0 0 1-1V6a1 1 0 0 0-1-1h-2M8 12h8M8 16h5" fill="none" stroke="currentColor" stroke-width="1.7" stroke-linecap="round"/></symbol>
   <symbol id="i-network" viewBox="0 0 24 24"><path d="M12 3v6M5 21v-5M19 21v-5M5 16h14M12 9a3 3 0 1 0 0 6 3 3 0 0 0 0-6zM5 16a2 2 0 1 0 0 4 2 2 0 0 0 0-4zM19 16a2 2 0 1 0 0 4 2 2 0 0 0 0-4z" fill="none" stroke="currentColor" stroke-width="1.7" stroke-linecap="round"/></symbol>
@@ -44,14 +45,7 @@
   </div>
 </header>
 
-<div class="alarm-banner" id="alarmBanner" hidden>
-  <svg class="ico"><use href="#i-bell"></use></svg>
-  <strong id="alarmBannerText">1 alarm active</strong>
-  <button class="link-btn" data-action="show-alarms">Review alarms</button>
-  <button class="icon-btn banner-close" data-action="dismiss-banner" title="Dismiss">
-    <svg class="ico"><use href="#i-close"></use></svg>
-  </button>
-</div>
+
 
 <div class="shell">
   <nav class="rail">
@@ -75,7 +69,7 @@
       <svg class="ico"><use href="#i-gear"></use></svg><span>Settings</span>
     </button>
     <div class="rail-spacer"></div>
-    <div class="rail-foot">v1.4.2</div>
+    <div class="rail-foot">v1.5.0</div>
   </nav>
 
   <aside class="sidebar">
@@ -199,6 +193,6 @@
   <span id="statusUpdated">Not scanned yet</span>
 </footer>
 
-<script src="app.js?v=43"></script>
+<script src="app.js?v=45"></script>
 </body>
 </html>

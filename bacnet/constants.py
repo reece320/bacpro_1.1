@@ -105,27 +105,11 @@ PROPERTIES = {
     "database-revision": 155,
 }
 
-# Common engineering units (BACnet enumeration). Values not listed are shown
-# as "unit N" so nothing is invented.
-UNITS = {
-    0: "m²", 1: "ft²", 2: "mA", 3: "A", 4: "V", 5: "kV",
-    6: "VA", 7: "kVA", 8: "W", 9: "kW", 10: "MWh",
-    11: "kWh", 12: "BTU/h", 13: "ton",
-    20: "°C", 21: "°F", 22: "K",
-    25: "Pa", 26: "kPa", 27: "bar", 28: "psi", 29: "in. w.c.",
-    30: "m/s", 31: "ft/min", 32: "m³/s", 33: "ft³/min",
-    34: "m³/h", 35: "ft³/h", 36: "L/s", 37: "gpm",
-    38: "L/min", 39: "kg", 40: "lb", 41: "kg/s",
-    42: "lb/min", 43: "W/m²", 44: "BTU/h·ft²",
-    62: "°C", 63: "°F", 64: "K",
-    70: "ppm", 71: "ppb", 72: "% RH", 73: "%",
-    80: "hours", 81: "minutes", 82: "seconds",
-    83: "days", 84: "weeks", 85: "months", 86: "years",
-    89: "cfm", 90: "m³/min", 91: "L/s",
-    95: "%", 96: "ppm", 97: "ppb", 98: "% RH",
-    104: "°C", 105: "°F", 106: "K",
-    109: "in. w.c.", 110: "psi", 111: "bar",
-}
+# Engineering units: the full BACnet enumeration, generated from the
+# authoritative bacpypes3 table into bacnet/units.py.  Re-exported here so the
+# rest of the code keeps importing from one place.
+from .units import UNITS, unit_label  # noqa: E402,F401
+
 
 # Only IDs that are widely documented; anything else renders as "Vendor N".
 VENDORS = {

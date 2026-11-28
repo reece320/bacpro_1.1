@@ -367,6 +367,335 @@ def test_settings_filter_object_types():
         sim.stop()
 
 
+def test_units_are_the_standard_enumeration():
+    """Engineering units come from the BACnet standard, not a hand-written map.
+
+    The old table was wrong in dozens of places -- unit 53 (pascals) rendered
+    as "unit 53", 109 was labelled in. w.c. when it is currency5, and 95 is
+    no-units.  Every standard id must now resolve, and an id that genuinely is
+    not in the enumeration must say so rather than pretend.
+    """
+    print("== engineering units ===")
+    from bacnet.units import UNITS, unit_label
+    check("unit 53 is pascals", unit_label(53) == "Pa", unit_label(53))
+    check("unit 62 is degrees Celsius", unit_label(62) == "\u00b0C", unit_label(62))
+    check("unit 64 is degrees Fahrenheit", unit_label(64) == "\u00b0F", unit_label(64))
+    check("unit 98 is percent", unit_label(98) == "%", unit_label(98))
+    check("unit 29 is percent relative humidity",
+          unit_label(29) == "% RH", unit_label(29))
+    check("unit 58 is inches of water", unit_label(58) == "in. w.c.", unit_label(58))
+    check("unit 84 is cubic feet per minute", unit_label(84) == "cfm", unit_label(84))
+    check("unit 89 is gallons per minute", unit_label(89) == "gpm", unit_label(89))
+    check("unit 95 is no-units and renders as a dash",
+          unit_label(95) == "\u2014", unit_label(95))
+    check("unit 109 is not in. w.c.", unit_label(109) == "currency5", unit_label(109))
+    check("the table covers the whole standard", len(UNITS) > 400, len(UNITS))
+    check("an unknown id says so", unit_label(9999) == "unit 9999", unit_label(9999))
+    check("None is blank, not 'unit None'", unit_label(None) == "", unit_label(None))
+
+    sim = BacnetSimulator(port=47861, site_device=True, latency=0.01)
+    sim.start()
+    time.sleep(0.4)
+    server.ip_client.demo_target = False
+    try:
+        data = _load(47861, 5005)
+        points = [o for o in data["objects"] if o["type"] != 8]
+        bad = [o for o in points
+               if o.get("units_id") is not None
+               and str(o.get("units", "")).startswith("unit ")]
+        check("no point on the site profile renders 'unit N'", not bad,
+              bad[:3])
+        analog = [o for o in points if o["type"] in (0, 1, 2)]
+        check("every analog point carries a unit",
+              all(o.get("units") for o in analog),
+              [o["name"] for o in analog if not o.get("units")][:3])
+    finally:
+        sim.stop()
+
+
+def test_status_flags_tolerate_shapes():
+    """A missing or oddly-shaped status-flags must not become 'Unknown'."""
+    print("== status flags tolerance ===")
+    check("None means 'no answer', not Unknown",
+          server.status_from_flags(None) is None)
+    check("a normal four-flag array works",
+          server.status_from_flags([False, False, False, False]) == "Normal")
+    check("a tuple works",
+          server.status_from_flags((True, False, False, False)) == "Alarm")
+    check("a dict works",
+          server.status_from_flags({"in-alarm": False, "fault": True}) == "Fault")
+    check("a short array is padded",
+          server.status_from_flags([False]) == "Normal")
+    check("an empty array is 'no answer'",
+          server.status_from_flags([]) is None)
+    check("an overridden point says so",
+          server.status_from_flags([False, False, True, False]) == "Overridden")
+    check("an out-of-service point says so",
+          server.status_from_flags([False, False, False, True]) == "Out of Service")
+    check("a fault outranks an override",
+          server.status_from_flags([False, True, True, False]) == "Fault")
+    check("an alarm outranks an override",
+          server.status_from_flags([True, False, True, False]) == "Alarm")
+
+
+def test_a_lost_reply_keeps_the_last_value():
+    """One dropped datagram must not blank a point or flip it to Unknown."""
+    print("== transient misses keep the last good value ==")
+    sim = BacnetSimulator(port=47862, site_device=True, latency=0.01)
+    sim.start()
+    time.sleep(0.4)
+    server.ip_client.demo_target = False
+    addr = ("127.0.0.1", 47862)
+    real = server.link_rpm
+    try:
+        data = _load(47862, 5005)
+        objects = [o for o in data["objects"] if o["type"] == 0]
+        check("there are analog inputs to test with", bool(objects))
+        before = objects[0]["present_value"]
+        check("the point has a value to begin with", before is not None, before)
+
+        # Simulate a device that simply does not answer this sweep.
+        server.link_rpm = lambda *a, **k: {}
+        try:
+            after = server.read_live_batch(addr, objects)
+        finally:
+            server.link_rpm = real
+        kept = after[0]
+        check("the value survives a missed sweep",
+              kept["present_value"] == before, (before, kept["present_value"]))
+        check("the status survives a missed sweep",
+              kept["status"] == objects[0]["status"],
+              (objects[0]["status"], kept["status"]))
+        check("the status is never 'Unknown' after a miss",
+              kept["status"] != "Unknown", kept["status"])
+        check("the units survive a missed sweep",
+              kept["units"] == objects[0]["units"], kept["units"])
+    finally:
+        server.link_rpm = real
+        sim.stop()
+
+
+def test_refresh_is_scoped_to_the_selected_type():
+    """Refresh on the Analog tab must not re-read the binary points."""
+    print("== refresh is scoped to the selected type ==")
+    sim = BacnetSimulator(port=47863, site_device=True, latency=0.01)
+    sim.start()
+    time.sleep(0.4)
+    server.ip_client.demo_target = False
+    seen = []
+    real = server.read_live_batch
+    try:
+        _load(47863, 5005)
+
+        def spy(address, objects):
+            seen.append({o["type"] for o in objects})
+            return real(address, objects)
+
+        server.read_live_batch = spy
+        try:
+            data = server.load_device(addr := ("127.0.0.1", 47863), 5005,
+                                      refresh=True, only_types=[0])
+        finally:
+            server.read_live_batch = real
+        check("exactly one sweep ran", len(seen) == 1, seen)
+        check("the sweep only asked for analog inputs",
+              seen and seen[0] == {0}, seen)
+        points = [o for o in data["objects"] if o["type"] != 8]
+        check("the other point types are still in the table",
+              len(points) == 135, len(points))
+        check("the binary points kept their values",
+              all(o.get("present_value") is not None
+                  for o in points if o["type"] in (3, 5)),
+              [o["name"] for o in points
+               if o["type"] in (3, 5) and o.get("present_value") is None][:3])
+    finally:
+        server.read_live_batch = real
+        sim.stop()
+
+
+def test_relinquish_clears_every_priority():
+    """Relinquish must release the point at every priority, not just one."""
+    print("== relinquish clears every priority ==")
+    sim = BacnetSimulator(port=47864)
+    sim.start()
+    time.sleep(0.3)
+    server.ip_client.demo_target = False
+    addr = ("127.0.0.1", 47864)
+    try:
+        _load(47864, 1001)
+        # Two operators (and the control program) hold the same point.
+        server.link_write(addr, 2, 101, 85, 11.0, priority=8)
+        server.link_write(addr, 2, 101, 85, 22.0, priority=16)
+        arr = server.link_read(addr, 2, 101, 87)
+        occupied = [i + 1 for i, v in enumerate(arr[:16]) if v is not None]
+        check("two priorities are occupied before relinquish",
+              occupied == [8, 16], occupied)
+        check("present-value follows the highest priority",
+              server.link_read(addr, 2, 101, 85) == 11.0)
+
+        client = server.app.test_client()
+        res = client.post("/api/write", json={
+            "address": "127.0.0.1:47864", "object_type": 2, "instance": 101,
+            "relinquish": True, "relinquish_all": True, "device_instance": 1001,
+        })
+        body = res.get_json()
+        check("the relinquish succeeded", res.status_code == 200,
+              res.status_code)
+        check("it reports both priorities cleared",
+              sorted(body["audit"].get("priorities_cleared") or []) == [8, 16],
+              body["audit"].get("priorities_cleared"))
+        arr = server.link_read(addr, 2, 101, 87)
+        left = [i + 1 for i, v in enumerate(arr[:16]) if v is not None]
+        check("no priority is left holding the point", left == [], left)
+    finally:
+        sim.stop()
+
+
+def test_written_badge_tracks_operator_writes():
+    """A point written by hand is flagged in the table until it is released."""
+    print("== written-by-bacpro badge ==")
+    sim = BacnetSimulator(port=47865)
+    sim.start()
+    time.sleep(0.3)
+    server.ip_client.demo_target = False
+    addr = ("127.0.0.1", 47865)
+    key = "ip:('127.0.0.1', 47865)/1001"
+    try:
+        _load(47865, 1001)
+        client = server.app.test_client()
+        res = client.post("/api/write", json={
+            "address": "127.0.0.1:47865", "object_type": 2, "instance": 101,
+            "value": 33.5, "priority": 8, "device_instance": 1001,
+        })
+        check("the write succeeded", res.status_code == 200, res.status_code)
+        check("the point is remembered as written",
+              f"{key}/2:101" in server.WRITTEN, list(server.WRITTEN))
+        data = server.load_device(addr, 1001, refresh=True)
+        row = next(o for o in data["objects"]
+                   if o["type"] == 2 and o["instance"] == 101)
+        check("the table row carries the written badge", bool(row.get("written")),
+              row.get("written"))
+        check("the badge records the priority",
+              row["written"]["priority"] == 8, row.get("written"))
+
+        client.post("/api/write", json={
+            "address": "127.0.0.1:47865", "object_type": 2, "instance": 101,
+            "relinquish": True, "relinquish_all": True, "device_instance": 1001,
+        })
+        check("relinquishing forgets the write",
+              f"{key}/2:101" not in server.WRITTEN, list(server.WRITTEN))
+        data = server.load_device(addr, 1001, refresh=True)
+        row = next(o for o in data["objects"]
+                   if o["type"] == 2 and o["instance"] == 101)
+        check("the badge is gone after a relinquish",
+              not row.get("written"), row.get("written"))
+    finally:
+        sim.stop()
+
+
+def test_disk_cache_round_trip():
+    """The static half of a device is reused across restarts, values are not."""
+    print("== device cache on disk ==")
+    import json as _json
+    import os as _os
+    import shutil as _shutil
+    cache_root = _os.path.expanduser("~/.local/share/bacpro/devices")
+    _shutil.rmtree(cache_root, ignore_errors=True)
+    sim = BacnetSimulator(port=47866, site_device=True, latency=0.01)
+    sim.start()
+    time.sleep(0.4)
+    server.ip_client.demo_target = False
+    addr = ("127.0.0.1", 47866)
+    try:
+        first = _load(47866, 5005)
+        check("the walk wrote a cache file",
+              len(_os.listdir(cache_root)) == 1,
+              _os.listdir(cache_root) if _os.path.isdir(cache_root) else "none")
+        key = "ip:('127.0.0.1', 47866)/5005"
+        blob_path = server._device_cache_path(key)
+        blob = _json.load(open(blob_path, encoding="utf-8"))
+        check("the cache holds the object list",
+              len(blob["objects"]) == len(first["objects"]),
+              (len(blob["objects"]), len(first["objects"])))
+        check("the cache does not hold stale values",
+              all(o.get("present_value") is None for o in blob["objects"]))
+
+        restored = server._load_device_cache(key, addr, 5005)
+        check("the cache round-trips", restored is not None)
+        names_first = sorted(o["name"] for o in first["objects"])
+        names_restored = sorted(o["name"] for o in restored["objects"])
+        check("the restored object list is identical",
+              names_first == names_restored)
+        check("restored rows start without values",
+              all(o["present_value"] is None for o in restored["objects"]))
+
+        server.CACHE.clear()
+        second = server.load_device(addr, 5005, refresh=True)
+        valued = [o for o in second["objects"]
+                  if o["type"] != 8 and o["present_value"] is not None]
+        check("a load from cache still reads every value",
+              len(valued) == 135, len(valued))
+    finally:
+        _shutil.rmtree(cache_root, ignore_errors=True)
+        sim.stop()
+
+
+def test_batch_sizing_follows_the_apdu():
+    """Requests are sized from the reply, and a reject is learned once."""
+    print("== RPM batch sizing ==")
+    from bacnet.client import BacnetError
+    sim = BacnetSimulator(port=47867, site_device=False, large_points=300,
+                          latency=0.01)
+    sim.start()
+    time.sleep(0.4)
+    server.ip_client.demo_target = False
+    addr = ("127.0.0.1", 47867)
+    key = "ip:('127.0.0.1', 47867)"
+    real = server.link_rpm
+    calls = {"n": 0, "rej": 0}
+
+    def picky(address, specs, timeout=4.0):
+        calls["n"] += 1
+        if len(specs) > 20:
+            calls["rej"] += 1
+            raise BacnetError("Reject: request too big")
+        return real(address, specs, timeout=timeout)
+
+    try:
+        server.LEARNED_BATCH.clear()
+        server.RPM_UNSUPPORTED.discard(key)
+        server.RPM_STRIKES.pop(key, None)
+        narrow = server._apdu_batch_size(addr, [85, 111], 48)
+        wide = server._apdu_batch_size(addr, [77, 28, 85, 111, 117], 48)
+        check("a narrow request packs more objects than a wide one",
+              narrow > wide, (narrow, wide))
+        check("the default is sized for a full BACnet/IP APDU",
+              narrow >= 40, narrow)
+
+        server.link_rpm = picky
+        data = server.load_device(addr, 4004, refresh=True)
+        points = [o for o in data["objects"] if o["type"] != 8]
+        check("every point is still read after the rejects",
+              len(points) == 300 and
+              all(o["present_value"] is not None for o in points),
+              len(points))
+        check("the device is not demoted to single reads",
+              key not in server.RPM_UNSUPPORTED)
+        check("the accepted width was learned",
+              any(k.startswith(key) for k in server.LEARNED_BATCH),
+              list(server.LEARNED_BATCH))
+
+        calls["n"] = calls["rej"] = 0
+        server.load_device(addr, 4004, refresh=True)
+        check("the next sweep pays no rejects at all",
+              calls["rej"] == 0, calls["rej"])
+    finally:
+        server.link_rpm = real
+        server.LEARNED_BATCH.clear()
+        sim.stop()
+
+
+
 def main():
     test_all_nine_types()
     test_writes_to_every_commandable_type()
@@ -378,6 +707,14 @@ def main():
     test_site_profile_loads_fast()
     test_refresh_rereads_values()
     test_settings_filter_object_types()
+    test_units_are_the_standard_enumeration()
+    test_status_flags_tolerate_shapes()
+    test_a_lost_reply_keeps_the_last_value()
+    test_refresh_is_scoped_to_the_selected_type()
+    test_relinquish_clears_every_priority()
+    test_written_badge_tracks_operator_writes()
+    test_disk_cache_round_trip()
+    test_batch_sizing_follows_the_apdu()
     print(f"\n{PASS} passed, {FAIL} failed")
     return 1 if FAIL else 0
 

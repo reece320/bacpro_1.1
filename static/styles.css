@@ -76,24 +76,12 @@ button { cursor: pointer; }
 .conn-pill.warn i { background: #f0b429; }
 .conn-pill.bad i { background: #ff5a4f; }
 
-/* ---------------------------------------------------------- alarm banner */
-.alarm-banner {
-  display: flex; align-items: center; gap: 10px; padding: 7px 16px;
-  background: #fff3f2; border-bottom: 1px solid #f6cfcb; color: #8d1a12;
-  font-size: 12.5px; position: relative; z-index: 15;
-}
-.alarm-banner .ico { color: var(--red); }
-.alarm-banner strong { font-weight: 650; }
-.alarm-banner .link-btn { color: var(--red-dark); font-weight: 600; }
-.banner-close { margin-left: auto; color: #b4675f; }
-
 /* ------------------------------------------------------------- app shell */
 .shell {
   display: grid; grid-template-columns: 74px 320px minmax(0, 1fr) 0;
   height: calc(100vh - 54px - 26px); overflow: hidden;
 }
 .shell.drawer-open { grid-template-columns: 74px 320px minmax(0, 1fr) 392px; }
-.alarm-banner:not([hidden]) ~ .shell { height: calc(100vh - 54px - 26px - 35px); }
 
 /* ------------------------------------------------------------------ rail */
 .rail {
@@ -270,6 +258,13 @@ button { cursor: pointer; }
   padding: 3px 9px; font-size: 11px; color: var(--ink-2); font-weight: 600;
 }
 .filter-chip.active { background: var(--navy-700); border-color: var(--navy-700); color: #fff; }
+.bar-selects { display: flex; gap: 5px; align-items: center; }
+.bar-select {
+  border: 1px solid var(--line); background: #fff; border-radius: 5px;
+  padding: 4px 6px; font-size: 11px; font-weight: 600; color: var(--ink-2);
+  font-family: var(--font); outline: none; max-width: 150px; cursor: pointer;
+}
+.bar-select:focus { border-color: var(--blue); }
 .search-box { position: relative; margin-left: auto; }
 .search-box .ico { position: absolute; left: 7px; top: 7px; color: var(--ink-3); width: 14px; height: 14px; }
 .search-box input {
@@ -309,8 +304,28 @@ table.points tbody tr:last-child td { border-bottom: 0; }
 .obj-13 { background: #4a6572; } .obj-14 { background: #4a6572; } .obj-19 { background: #b0306f; }
 .obj-other { background: #6b7d8f; }
 .inst { font-family: var(--mono); font-size: 11px; color: var(--ink-3); }
-.point-name { font-weight: 600; }
+.point-name { font-weight: 600; display: flex; align-items: center; gap: 6px; min-width: 0; }
+.point-name > span { overflow: hidden; text-overflow: ellipsis; white-space: nowrap; }
 .point-desc { font-size: 10.5px; color: var(--ink-3); margin-top: 1px; }
+
+/* "written by bacpro" marker: a point the operator has overridden this
+   session.  Deliberately quiet -- a small amber pill, not a second alarm. */
+.written-badge {
+  display: inline-flex; align-items: center; gap: 3px; flex: 0 0 auto;
+  font-family: var(--mono); font-size: 8.5px; font-weight: 700; letter-spacing: .6px;
+  padding: 1px 5px 1px 4px; border-radius: 9px;
+  color: #8a5a00; background: #fdf3dc; border: 1px solid #f0d79a;
+  text-transform: uppercase; line-height: 1.5; white-space: nowrap;
+}
+.written-badge .ico { width: 9px; height: 9px; }
+table.points tbody tr.vrow .point-name { max-width: none; }
+
+/* sortable column headers */
+table.points thead th.sortable { cursor: pointer; user-select: none; white-space: nowrap; }
+table.points thead th.sortable:hover { color: var(--ink); background: #eef3f8; }
+table.points thead th.sorted { color: var(--blue); }
+.sort-arrow { display: inline-block; width: 8px; margin-left: 3px; opacity: .35; font-size: 9px; }
+table.points thead th.sorted .sort-arrow { opacity: 1; }
 .pv { font-family: var(--mono); font-size: 12.5px; font-weight: 600; text-align: right; font-variant-numeric: tabular-nums; }
 .units { font-size: 10.5px; color: var(--ink-3); text-align: left; padding-left: 4px !important; }
 .spark { width: 96px; height: 22px; display: block; }

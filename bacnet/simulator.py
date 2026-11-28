@@ -93,7 +93,7 @@ def _build_site_device() -> dict:
     for i in range(1, 4):
         points.append(_point(0, i, f"Zone Temp {i}", "Zone temperature", 21.0 + i, 62, 0.3))
     for i in range(1, 3):
-        points.append(_point(1, i, f"Valve {i}", "Valve command", 40.0 + i, 95, 1.0))
+        points.append(_point(1, i, f"Valve {i}", "Valve command", 40.0 + i, 98, 1.0))
     for i in range(1, 31):
         points.append(_point(2, i, f"Setpoint {i}", "Configured setpoint", 18.0 + i * 0.5, 62))
     for i in range(1, 10):
@@ -132,11 +132,11 @@ def _build_devices(large_points: int = 0, site_device: bool = False) -> dict[int
         _point(0, 4, "CO2 Level", "Zone carbon dioxide", 612.0, 96, 18.0),
         _point(0, 5, "Supply Air Humidity", "Discharge humidity", 47.5, 98, 1.2),
         _point(0, 6, "Mixed Air Temperature", "Mixed air temperature", 18.6, 62, 0.3),
-        _point(1, 1, "Cooling Valve Position", "Chilled water valve", 62.0, 95, 2.0),
-        _point(1, 2, "Heating Valve Position", "Hot water valve", 0.0, 95, 0.5),
-        _point(1, 3, "Supply Fan Speed", "VFD speed command", 78.0, 95, 1.5),
-        _point(1, 4, "Damper Position", "Outside air damper", 35.0, 95, 1.0),
-        _point(2, 1, "Static Pressure Setpoint", "Duct static pressure setpoint", 1.8, 109),
+        _point(1, 1, "Cooling Valve Position", "Chilled water valve", 62.0, 98, 2.0),
+        _point(1, 2, "Heating Valve Position", "Hot water valve", 0.0, 98, 0.5),
+        _point(1, 3, "Supply Fan Speed", "VFD speed command", 78.0, 98, 1.5),
+        _point(1, 4, "Damper Position", "Outside air damper", 35.0, 98, 1.0),
+        _point(2, 1, "Static Pressure Setpoint", "Duct static pressure setpoint", 1.8, 58),
         _point(3, 1, "Supply Fan Status", "Fan proof switch", 1),
         _point(3, 2, "Filter Alarm", "Dirty filter switch", 1, flags=[1, 0, 0, 0]),
         _point(3, 3, "Freeze Stat", "Low limit freeze protection", 0),
@@ -154,11 +154,11 @@ def _build_devices(large_points: int = 0, site_device: bool = False) -> dict[int
 
     vav_points = [
         _point(0, 1, "Zone Temperature", "VAV zone temperature", 21.8, 62, 0.3),
-        _point(0, 2, "Airflow", "Measured primary airflow", 320.0, 89, 12.0),
+        _point(0, 2, "Airflow", "Measured primary airflow", 320.0, 84, 12.0),
         _point(0, 3, "Discharge Air Temperature", "VAV discharge temperature", 14.2, 62, 0.2),
-        _point(1, 1, "Damper Position", "VAV damper command", 45.0, 95, 2.5),
-        _point(1, 2, "Reheat Valve Position", "Hot water reheat valve", 12.0, 95, 1.0),
-        _point(2, 1, "Flow Setpoint", "Airflow setpoint", 350.0, 89),
+        _point(1, 1, "Damper Position", "VAV damper command", 45.0, 98, 2.5),
+        _point(1, 2, "Reheat Valve Position", "Hot water reheat valve", 12.0, 98, 1.0),
+        _point(2, 1, "Flow Setpoint", "Airflow setpoint", 350.0, 84),
         _point(3, 1, "Occupancy Sensor", "Zone occupancy", 1),
         _point(4, 1, "Box Enable", "VAV enable command", 1),
         _point(19, 1, "Occupancy Mode", "Zone occupancy mode", 1,
@@ -170,8 +170,8 @@ def _build_devices(large_points: int = 0, site_device: bool = False) -> dict[int
         _point(0, 2, "Chilled Water Return Temp", "CHWR temperature", 12.3, 62, 0.2),
         _point(0, 3, "Condenser Water Temp", "Condenser water temperature", 29.5, 62, 0.3),
         _point(0, 4, "Evaporator Pressure", "Evaporator refrigerant pressure", 410.0, 28, 4.0),
-        _point(1, 1, "Load Limit", "Chiller load limit", 85.0, 95, 1.0),
-        _point(1, 2, "CHW Valve Position", "Chilled water isolation valve", 100.0, 95),
+        _point(1, 1, "Load Limit", "Chiller load limit", 85.0, 98, 1.0),
+        _point(1, 2, "CHW Valve Position", "Chilled water isolation valve", 100.0, 98),
         _point(2, 1, "CHWS Setpoint", "Chilled water supply setpoint", 6.7, 62),
         _point(3, 1, "Chiller Status", "Chiller running proof", 1),
         _point(3, 2, "Chiller Alarm", "Chiller alarm contact", 0),
@@ -741,7 +741,7 @@ class BacnetSimulator:
                 jitter = float(point["jitter"])
                 value = base + math.sin(time.time() / 7.0 + point["phase"]) * jitter
                 value += random.uniform(-jitter * 0.15, jitter * 0.15)
-                if point.get("units") == 95:  # percent: keep within 0-100
+                if point.get("units") == 98:  # percent: keep within 0-100
                     value = max(0.0, min(100.0, value))
                 return round(value, 2), "real"
             if obj_type == 19:
@@ -907,7 +907,7 @@ class BacnetSimulator:
         else:
             if obj_type in (0, 1, 2):
                 value = float(value)
-                if point.get("units") == 95:
+                if point.get("units") == 98:
                     value = max(0.0, min(100.0, value))
             else:
                 value = int(value)

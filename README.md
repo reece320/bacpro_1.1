@@ -439,6 +439,109 @@ single-shot tool misses.
 > falls back to an ephemeral port rather than pretending the network is empty — but in
 > that state only directed/unicast targets will answer.
 
+### Load speed, units, priorities and the points bar (1.5.0)
+
+This release is mostly about the two things an operator notices first: how long a big
+controller takes to open, and whether the numbers on screen are the numbers the controller
+is actually running on.
+
+#### Load speed: size the request from the reply
+
+Every request bacpro sends is a ReadPropertyMultiple carrying many objects at once, so the
+load time is essentially *the number of requests times the round-trip time*. The batch size
+was derived from the device's Max APDU Length Accepted with a flat eight bytes per property.
+That is wrong in both directions. A `present-value` is five bytes; an `object-name` or
+`description` is up to forty. And a device loaded by address never sends an I-Am, so the
+code fell back to a 480-byte APDU even on a BACnet/IP controller that accepts 1476.
+
+`_apdu_batch_size()` now takes the actual property list and costs each one separately
+(`_PROP_COST`), sizes against the 1476-byte BACnet/IP default when the APDU is unknown, and
+keeps a per-device, per-request-width record of what the controller has actually accepted.
+A rejected or timed-out request is halved and the smaller size is remembered, so the cost is
+paid once per device rather than once per batch. The learned widths are written into the
+device cache on disk and restored on the next launch.
+
+A first group is also probed on its own before the rest are fanned out, so a controller with
+a small APDU pays one reject instead of one per concurrent batch.
+
+Measured against the simulator, at 40 ms per request (and 150 ms for the last row):
+
+| profile | before | after |
+| --- | --- | --- |
+| site controller, 135 points | 1.22 s | **0.17 s** |
+| 1,000 points | 8.21 s | **0.94 s** |
+| 3,000 points | 25.05 s | **2.94 s** |
+| 3,000 points, 150 ms RTT | 90.40 s | **9.98 s** |
+
+That is roughly eight to nine times faster, and the 3,000-point figure is now dominated by
+the simulator answering one datagram at a time rather than by anything bacpro does.
+
+The static half of a device — object list, names, descriptions, units — is also cached on
+disk (`~/.local/share/bacpro/devices/<sha1>.json`) and reused when the controller still
+reports the same object count, so reopening a commissioned device after a restart costs one
+count read plus the value sweep instead of a full metadata walk.
+
+#### Engineering units are the BACnet enumeration
+
+Units were rendered from a hand-written table of about fifty entries, and it was wrong in
+dozens of places. Unit 53 (pascals) was not in it at all, which is why a static-pressure
+point showed `unit 53`; 109 was labelled `in. w.c.` when the standard says `currency5`; 95
+is `no-units`. `bacnet/units.py` now carries the full standard enumeration — 416 entries,
+ids 0–254 and 47808–47981 — generated from the authoritative `bacpypes3` table, and
+`unit_label()` is the only way the rest of the code turns an id into text. An id that is
+genuinely not in the standard still says `unit N` rather than pretending.
+
+#### Intermittent "Unknown" points
+
+A point occasionally flipped to *Unknown* until the device was reloaded. Two causes: a
+status-flags array that arrived as a tuple, a dict or a short list was treated as an error,
+and a property that did not come back at all blanked the row instead of leaving it alone.
+`status_from_flags()` now accepts all of those shapes and returns `None` — not "Unknown" —
+when the device did not answer, and `read_live_batch()` keeps the last good value, status and
+units when a sweep comes back empty. One lost datagram is no longer visible to the operator.
+
+#### Present value is the highest priority
+
+The drawer's large value was the raw `present-value` from the last poll, which could lag the
+priority array. It is now derived by `controlDisplay()` from the lowest occupied priority
+slot, so the sidebar can never disagree with the array beneath it. The main table shows the
+controller's own `present-value`, which is the same thing by definition.
+
+#### Written-by-bacpro badge
+
+Any point the operator has written this session is flagged in the table with a small amber
+`WRITTEN` pill next to its name, with the priority and time in the tooltip. The server keeps
+the record in `WRITTEN` and stamps it onto every load, so a poll can never clear it; a
+relinquish removes it.
+
+#### Relinquish clears every priority
+
+Relinquishing a point used to write NULL to the one priority the operator had selected,
+leaving a value held by the control program at another priority still driving the point.
+bacpro now reads the priority array, collects every occupied slot, and writes NULL to each,
+reporting the cleared slots in the toast and the audit log.
+
+#### Refresh is scoped to the selected type
+
+Pressing Refresh on the Analog tab re-reads only analog points. The rest of the table keeps
+the values it already had, which matters on a slow MS/TP link where re-reading ninety binary
+values for no reason is the difference between a snappy button and a sluggish one. The
+`/api/device` endpoint takes a `types` parameter and `load_device(..., only_types=[...])`
+does the rest.
+
+#### Filter and sort on the points bar
+
+The points bar gained an exact object-type dropdown (AI, AO, AV, BI, BO, BV, MSI, MSO, MSV
+— only the types the device actually has) and a sort dropdown for type, instance, point
+name, present value and status. The column headers are clickable too, and sort direction
+toggles on a second click. Both work with the virtualised table, so a 3,000-point device
+sorts in the same time as a 40-point one.
+
+#### The alarm banner is gone
+
+The red banner across the top of the points view duplicated the alarm count already in the
+stat tiles and the rail badge. It has been removed; the rail badge and the Alarms view remain.
+
 ### Load speed on a real site controller, Refresh, and Settings (1.4.2)
 
 A site controller with 297 objects — AI 3, AO 2, AV 30, BI 9, BV 90, MSV 1, Calendar 5,
@@ -982,10 +1085,10 @@ python test_modbus_api.py   # 43 passed, 0 failed
 python test_discovery.py    # 97 passed, 0 failed
 python test_inventory.py    # 64 passed, 0 failed
 python test_routing.py      # 32 passed, 0 failed
-python test_points.py       # 85 passed, 0 failed
+python test_points.py       # 144 passed, 0 failed
 ```
 
-449 checks in total. `test_points.py` covers all nine standard point types end to end and
+508 checks in total. `test_points.py` covers all nine standard point types end to end and
 asserts the speed guarantees directly: a 3,000-object device must load in under ten
 seconds, the indexed fallback must do the same, a live sweep must overlap rather than
 serialise, and every commandable type must accept a write in under a second while AI, BI
@@ -995,7 +1098,13 @@ object -- and insists every point still has a name, a value, units and a status.
 builds the site controller profile (297 objects, 135 points) with a 40 ms per-request
 latency, both well-behaved and silently dropping inapplicable requests, and requires all
 135 points in under five seconds; and it drives a write between two immediate refreshes to
-prove the Refresh button re-reads rather than repaints. The MS/TP test runs against an in-process loopback slave, so it needs
+prove the Refresh button re-reads rather than repaints. It also checks the engineering-unit
+enumeration (unit 53 is Pa, 95 is no-units, 109 is not in. w.c.), that a status-flags array
+in any shape is read and a missing one is *not* "Unknown", that a missed sweep keeps the
+last good value, that Refresh with `only_types` touches only those types, that relinquish
+clears every occupied priority, that the written badge appears and clears, that the device
+cache round-trips without stale values, and that a controller which rejects wide requests is
+learned once and pays no rejects on the next sweep. The MS/TP test runs against an in-process loopback slave, so it needs
 no serial hardware: real frame encoding, CRC validation, token passing, Who-Is,
 ReadProperty, WriteProperty, priority-array readback, and relinquish.
 

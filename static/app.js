@@ -37,6 +37,8 @@
     view: "devices",
     filter: "all",
     search: "",
+    sort: { key: null, dir: 1 },   // column sort: type | instance | name | value | status
+    typeFilter: "",          // exact object type filter from the points bar
     point: null,             // selected object
     priority: null,          // 16-slot array
     live: true,
@@ -723,9 +725,14 @@ async function loadDevice(refresh) {
     // for a different device must not be swallowed, and its reply must win.
     const seq = ++loadSeq;
     state.loading = true;
+    // Refresh only the point types the operator is looking at.  On the Analog
+    // tab there is no reason to re-read ninety binary values over a slow
+    // MS/TP link; the other rows keep the values they already had.
+    const refreshTypes = refresh ? filterTypes() : null;
     if (refresh) {
       state.loadFailedAt = 0;
-      toast("Refreshing point values\u2026", null, 1200);
+      const label = FILTER_LABELS[state.filter] || "point";
+      toast(`Refreshing ${label.toLowerCase()} values\u2026`, null, 1200);
     }
     state.loadError = null;
     renderMain();
@@ -737,6 +744,7 @@ async function loadDevice(refresh) {
         live: "1",
         refresh: refresh ? "1" : "0",
       });
+      if (refreshTypes) params.set("types", refreshTypes.join(","));
       const data = await api("/api/device?" + params.toString());
       if (seq !== loadSeq) return;   // superseded by a newer request
       state.data = data;
@@ -748,8 +756,11 @@ async function loadDevice(refresh) {
       renderDevices();
       updateAlarmBanner();
       if (refresh) {
-        const n = (data.stats && data.stats.points) || (data.objects || []).length;
-        toast(`Refreshed ${n} points`, "ok", 1600);
+        const all = data.objects || [];
+        const n = refreshTypes
+          ? all.filter((o) => refreshTypes.includes(o.type)).length
+          : all.length;
+        toast(`Refreshed ${n} ${refreshTypes ? (FILTER_LABELS[state.filter] || "point").toLowerCase() : "point"}${n === 1 ? "" : "s"}`, "ok", 1600);
       }
       if (state.point) {
         const fresh = findObject(state.point.type, state.point.instance);
@@ -991,9 +1002,25 @@ async function loadDevice(refresh) {
     return "other";
   }
 
+  const FILTER_TYPES = {
+    analog: [0, 1, 2],
+    binary: [3, 4, 5],
+    multistate: [13, 14, 19],
+  };
+  const FILTER_LABELS = {
+    analog: "Analog", binary: "Binary", multistate: "Multistate",
+    alarm: "Alarm", fault: "Fault", override: "Overridden",
+    commandable: "Commandable", all: "All",
+  };
+
+  function filterTypes() {
+    return FILTER_TYPES[state.filter] || null;
+  }
+
   function filteredPoints(points) {
     const term = state.search.trim().toLowerCase();
     return points.filter((o) => {
+      if (state.typeFilter && String(o.type) !== state.typeFilter) return false;
       if (state.filter === "alarm" && o.status !== "Alarm") return false;
       if (state.filter === "fault" && o.status !== "Fault") return false;
       if (state.filter === "override" && o.status !== "Overridden") return false;
@@ -1022,6 +1049,22 @@ async function loadDevice(refresh) {
       ["override", "Overridden"],
       ["commandable", "Commandable"],
     ];
+    const typeNames = {};
+    points.forEach((o) => { typeNames[o.type] = o.type_name || String(o.type); });
+    const typeOpts = '<option value="">All types</option>' +
+      Object.keys(typeNames).map(Number).sort((a, b) => a - b).map((t) =>
+        `<option value="${t}"${state.typeFilter === String(t) ? " selected" : ""}>` +
+        `${esc(typeNames[t])}</option>`).join("");
+    const sortOpts = [
+      ["", "Sort: default"],
+      ["type", "Sort: Type"],
+      ["instance", "Sort: Inst"],
+      ["name", "Sort: Point name"],
+      ["value", "Sort: Present value"],
+      ["status", "Sort: Status"],
+    ].map(([k, label]) =>
+      `<option value="${k}"${(state.sort.key || "") === k ? " selected" : ""}>${label}</option>`
+    ).join("");
     toolbar.innerHTML =
       '<div class="filters">' +
       chips
@@ -1031,12 +1074,30 @@ async function loadDevice(refresh) {
         )
         .join("") +
       "</div>" +
+      '<div class="bar-selects">' +
+      `<select id="typeFilter" class="bar-select" title="Filter by object type">${typeOpts}</select>` +
+      `<select id="sortBy" class="bar-select" title="Sort the point table">${sortOpts}</select>` +
+      "</div>" +
       `<span class="live-pill${state.live ? "" : " paused"}" id="livePill"><i></i>${
         state.live ? "LIVE" : "PAUSED"
       }</span>` +
       '<div class="search-box">' + icon("search") +
       `<input id="pointSearch" placeholder="Search points" value="${esc(state.search)}"></div>`;
     panel.appendChild(toolbar);
+
+    toolbar.addEventListener("change", (event) => {
+      if (event.target.id === "typeFilter") {
+        state.typeFilter = event.target.value;
+        const wrap = panel.querySelector(".table-wrap");
+        if (wrap) wrap.replaceWith(buildTable(points));
+      } else if (event.target.id === "sortBy") {
+        const key = event.target.value;
+        state.sort = key ? { key, dir: state.sort.key === key ? -state.sort.dir : 1 }
+                         : { key: null, dir: 1 };
+        const wrap = panel.querySelector(".table-wrap");
+        if (wrap) wrap.replaceWith(buildTable(points));
+      }
+    });
 
     toolbar.addEventListener("click", (event) => {
       const chip = event.target.closest(".filter-chip");
@@ -1079,7 +1140,12 @@ async function loadDevice(refresh) {
       `style="height:${ROW_H}px">` +
       `<td><span class="obj-badge ${objClass}">${esc(badge)}</span></td>` +
       `<td class="inst">${esc(o.instance)}</td>` +
-      `<td><div class="point-name">${esc(o.name)}</div>` +
+      `<td><div class="point-name"><span>${esc(o.name)}</span>` +
+      (o.written
+        ? `<span class="written-badge" title="Written by bacpro${o.written.priority ? " at priority " + esc(o.written.priority) : ""}${o.written.time ? " at " + esc(o.written.time) : ""}">` +
+          `<svg class="ico"><use href="#i-pencil"></use></svg>WRITTEN</span>`
+        : "") +
+      `</div>` +
       (o.description ? `<div class="point-desc">${esc(o.description)}</div>` : "") +
       "</td>" +
       `<td class="pv">${esc(o.present_value_display)}</td>` +
@@ -1097,8 +1163,37 @@ async function loadDevice(refresh) {
     );
   }
 
+  const SORT_KEYS = {
+    type: (o) => o.type,
+    instance: (o) => o.instance,
+    name: (o) => String(o.name || "").toLowerCase(),
+    value: (o) => (typeof o.present_value === "number" ? o.present_value : -Infinity),
+    status: (o) => String(o.status || ""),
+  };
+
+  function sortRows(rows) {
+    const { key, dir } = state.sort;
+    const pick = key && SORT_KEYS[key];
+    if (!pick) return rows;
+    return rows.slice().sort((a, b) => {
+      const x = pick(a);
+      const y = pick(b);
+      if (x < y) return -1 * dir;
+      if (x > y) return 1 * dir;
+      // Stable tie-break on instance so equal names do not shuffle on a poll.
+      return (a.type - b.type) || (a.instance - b.instance);
+    });
+  }
+
+  function sortHeader(key, label, extra) {
+    const active = state.sort.key === key;
+    const arrow = active ? (state.sort.dir > 0 ? " \u25b2" : " \u25bc") : "";
+    return `<th class="sortable${active ? " sorted" : ""}" data-sort="${key}"${extra || ""}>` +
+      `${label}<span class="sort-arrow">${arrow}</span></th>`;
+  }
+
   function buildTable(points) {
-    const rows = filteredPoints(points);
+    const rows = sortRows(filteredPoints(points));
     const wrap = el("div", "table-wrap card");
     if (!rows.length) {
       wrap.innerHTML =
@@ -1108,12 +1203,34 @@ async function loadDevice(refresh) {
     const table = el("table", "points");
     table.innerHTML =
       "<thead><tr>" +
-      "<th style='width:52px'>Type</th><th style='width:56px'>Inst</th>" +
-      "<th>Point name</th><th style='width:96px;text-align:right'>Present value</th>" +
+      sortHeader("type", "Type", " style='width:64px'") +
+      sortHeader("instance", "Inst", " style='width:64px'") +
+      sortHeader("name", "Point name") +
+      sortHeader("value", "Present value", " style='width:110px;text-align:right'") +
       "<th style='width:64px'>Units</th><th style='width:110px'>Trend</th>" +
-      "<th style='width:104px'>Status</th></tr></thead>";
+      sortHeader("status", "Status", " style='width:104px'") +
+      "</tr></thead>";
     const body = el("tbody");
     table.appendChild(body);
+    table.querySelector("thead").addEventListener("click", (event) => {
+      const th = event.target.closest("th[data-sort]");
+      if (!th) return;
+      const key = th.dataset.sort;
+      if (state.sort.key === key) {
+        state.sort.dir = -state.sort.dir;
+      } else {
+        state.sort = { key, dir: 1 };
+      }
+      const scroller = wrap.querySelector(".table-scroll");
+      const keepTop = scroller ? scroller.scrollTop : 0;
+      const fresh = buildTable(points);
+      wrap.replaceWith(fresh);
+      requestAnimationFrame(() => {
+        const sc = fresh.querySelector(".table-scroll");
+        if (sc) sc.scrollTop = keepTop;
+        if (fresh._paint) fresh._paint(true);
+      });
+    });
     const scroller = el("div", "table-scroll");
     scroller.appendChild(table);
     wrap.appendChild(scroller);
@@ -1129,18 +1246,24 @@ async function loadDevice(refresh) {
     let first = -1;
     let last = -1;
     const paint = (force) => {
+      // Paint from the *current* row list.  A poll replaces the data every few
+      // seconds; closing over the rows captured at build time meant the table
+      // kept showing the values it was built with, so a point written at a
+      // high priority still displayed its old value until the device was
+      // reopened.
+      const live = wrap._rows || rows;
       const viewH = scroller.clientHeight || 640;
       const top = scroller.scrollTop;
       let start = Math.max(0, Math.floor(top / ROW_H) - OVERSCAN);
-      let end = Math.min(rows.length, Math.ceil((top + viewH) / ROW_H) + OVERSCAN);
-      if (end <= start) end = Math.min(rows.length, start + 1);
+      let end = Math.min(live.length, Math.ceil((top + viewH) / ROW_H) + OVERSCAN);
+      if (end <= start) end = Math.min(live.length, start + 1);
       if (!force && start === first && end === last) return;
       first = start;
       last = end;
       let html = "";
       if (start > 0) html += spacerRow(start * ROW_H);
-      for (let i = start; i < end; i += 1) html += pointRowHtml(rows[i]);
-      if (end < rows.length) html += spacerRow((rows.length - end) * ROW_H);
+      for (let i = start; i < end; i += 1) html += pointRowHtml(live[i]);
+      if (end < live.length) html += spacerRow((live.length - end) * ROW_H);
       body.innerHTML = html;
     };
 
@@ -1382,7 +1505,7 @@ async function loadDevice(refresh) {
       `<button class="icon-btn" id="drawerClose" title="Close">${icon("close")}</button></div>` +
       `<div class="drawer-sub">${esc(o.type_name)} ${esc(o.instance)}` +
       (o.description ? " · " + esc(o.description) : "") + "</div>" +
-      `<div class="drawer-value"><span class="big" id="drawerBig">${esc(o.present_value_display)}</span>` +
+      `<div class="drawer-value"><span class="big" id="drawerBig">${esc(controlDisplay(o).text)}</span>` +
       `<span class="u">${esc(o.units || "")}</span>` +
       `<span class="status-badge ${statusClass(o.status)}" id="drawerStatus" style="margin-left:auto">${esc(o.status)}</span></div>`;
     drawer.appendChild(head);
@@ -1473,7 +1596,7 @@ async function loadDevice(refresh) {
     const o = state.point;
     if (!o) return;
     const big = $("#drawerBig");
-    if (big) big.textContent = o.present_value_display;
+    if (big) big.textContent = controlDisplay(o).text;
     const badge = $("#drawerStatus");
     if (badge) {
       badge.textContent = o.status;
@@ -1503,6 +1626,21 @@ async function loadDevice(refresh) {
         if (slot >= 0) note.textContent = `Currently driven from priority ${slot + 1}.`;
       }
     }
+  }
+
+  /* The control value of a commandable point is the value at the lowest
+   * occupied priority slot -- priority 1 beats priority 16.  The controller
+   * normally computes this into present-value, but showing the driving slot
+   * explicitly means the drawer can never disagree with the priority array
+   * underneath it. */
+  function controlDisplay(o) {
+    if (state.priority && COMMANDABLE.has(o.type)) {
+      const slot = state.priority.findIndex((v) => v !== null && v !== undefined);
+      if (slot >= 0) {
+        return { text: formatPriorityValue(state.priority[slot], o), slot };
+      }
+    }
+    return { text: o.present_value_display, slot: -1 };
   }
 
   function formatPriorityValue(value, o) {
@@ -1619,20 +1757,28 @@ async function loadDevice(refresh) {
         value,
         priority,
         relinquish,
+        // Relinquish clears every priority that is actually driving the point,
+        // not just the one selected in the box.
+        relinquish_all: relinquish,
         point_name: o.name,
         device_name: state.selected.device.name,
+        device_instance: state.selected.instance,
       };
       const res = await postJson("/api/write", payload);
       // A poll that was already in flight when the write landed would paint
       // the pre-write value over the one we are about to show.  Bump the
       // sequence so that reply is discarded.
       loadSeq++;
+      const cleared = res.audit && res.audit.priorities_cleared;
       toast(
         relinquish
-          ? `Relinquished ${o.name} at priority ${priority}`
+          ? `Relinquished ${o.name}${cleared && cleared.length ? ` (P${cleared.join(", P")})` : " on all priorities"}`
           : `Wrote ${value} to ${o.name} @ P${priority}`,
         "info"
       );
+      // A write makes the point "written by the user"; a full relinquish
+      // clears that badge again.
+      o.written = relinquish ? null : { priority, value, time: "just now" };
       if (res.present_value !== undefined && res.present_value !== null) {
         o.present_value = res.present_value;
         o.present_value_display = formatDisplay(o, res.present_value);
@@ -1644,6 +1790,7 @@ async function loadDevice(refresh) {
         fresh.present_value = o.present_value;
         fresh.present_value_display = o.present_value_display;
         fresh.status = o.status;
+        fresh.written = o.written;
       }
       state.cmdDirty = false;
       await loadPriority(o);
@@ -1676,19 +1823,14 @@ async function loadDevice(refresh) {
   }
 
   function updateAlarmBanner() {
-    const alarms = collectAlarms();
-    const count = alarms.length;
+    // The top banner is gone: alarms live in the rail badge and the Alarms
+    // view, where they belong.  This keeps the badge count in step.
+    const count = collectAlarms().length;
     const railBadge = $("#railAlarmCount");
-    railBadge.hidden = count === 0;
-    railBadge.textContent = count;
-    const banner = $("#alarmBanner");
-    if (!count || state.bannerDismissed) {
-      banner.hidden = true;
-      return;
+    if (railBadge) {
+      railBadge.hidden = count === 0;
+      railBadge.textContent = count;
     }
-    banner.hidden = false;
-    $("#alarmBannerText").textContent =
-      `${count} active alarm${count === 1 ? "" : "s"} on ${state.selected ? state.selected.device.name : "station"}`;
   }
 
   function renderAlarmsView() {

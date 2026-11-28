@@ -105,3 +105,28 @@ lists 21 points with real names, values, units and Normal status, and a write re
 Measured: site profile 297 objects / 135 points loads in 0.78 s in both personalities (was
 72.12 s); Refresh re-reads 50 -> 60 -> 70 on consecutive immediate presses; default
 settings hide the 162 non-point objects, all-types-on shows 297, analog-only shows 35.
+
+## 10. Round H — v1.5.0 "fast load, real units, real control value"
+- [x] Profile the load: request *count* is the whole cost (simulator serialises, Max APDU 1476)
+- [x] `_PROP_COST` table + `_apdu_batch_size()` costing each property, 1476 default for BACnet/IP
+- [x] Learn the accepted batch width per device/width, halve-and-retry on Reject *and* double timeout
+- [x] `_parallel_read_many()` probes group 0 alone, then re-chunks the rest to the learned width
+- [x] Persist learned widths in the device cache (`blob["learned"]`) so a cold start is fast too
+- [x] `_live_props()` skips `units` once known; metadata sample uses a real analog object
+- [x] `bacnet/units.py`: all 416 standard engineering units generated from bacpypes3, `unit_label()`
+- [x] Correct the simulator's stale unit ids (95 -> 98 %, 109 -> 58 in. w.c., 89 -> 84 cfm)
+- [x] Tolerant `status_from_flags()` (None when unanswered) + keep last good value/status/units
+- [x] `controlDisplay()`: present value = lowest occupied priority slot, in drawer and table
+- [x] Fix `buildTable().paint()` closing over build-time rows (polled values never repainted)
+- [x] `WRITTEN` registry + `.written-badge` pencil chip beside the point name
+- [x] `relinquish_all` clears every occupied priority slot, returns `priorities_cleared`
+- [x] Refresh scoped to the selected type (`types=` -> `only_types`), toast reports the count
+- [x] Points bar: exact object-type filter + sort dropdown + clickable column headers
+- [x] Remove the alarm banner from the top of the shell
+- [x] Tests: units enumeration, status shapes, lost reply, scoped refresh, relinquish-all, badge,
+      disk cache, APDU sizing (144 point checks, 508 total)
+- [x] Bump 1.5.0, README, installer, rebuild exe, regenerate zip, commit
+
+Measured: site 1.22 s -> 0.17 s, 1000 pt 8.21 s -> 0.94 s, 3000 pt 25.05 s -> 2.94 s,
+3000 pt @150 ms 90.40 s -> 9.98 s. First sweep after a restart is now as fast as the
+steady state (0.79 s cold vs 18.92 s before).
