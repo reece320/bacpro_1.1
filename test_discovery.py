@@ -185,21 +185,58 @@ def test_socket_layout():
               all(e["port"] != 47808 for e in senders),
               [e["port"] for e in senders])
 
-        # A real controller broadcasts its I-Am.  Prove the receiver hears one
-        # even though the request went out of a different socket.
+        check("a loopback sender exists",
+              any(e.get("loopback") for e in client.socks),
+              [e["role"] for e in client.socks])
+
+        # A controller answers with an I-Am.  Prove the receiver hears one that
+        # arrived on a different socket.  Broadcast loopback is not guaranteed
+        # on every platform (Windows does not deliver a locally sent limited
+        # broadcast back to a local socket), so the delivery check uses
+        # loopback unicast and the broadcast is checked for a clean send.
+        def iam_frame(instance):
+            apdu = (bytes([0x10, 0x00]) + struct.pack(">I", (8 << 22) | instance)
+                    + bytes([0x05, 0x00]) + struct.pack(">H", 999))
+            npdu = bytes([0x01, 0x00]) + apdu
+            return bytes([0x81, 0x0B]) + struct.pack(">H", len(npdu) + 4) + npdu
+
         dev = _socket.socket(_socket.AF_INET, _socket.SOCK_DGRAM)
         dev.setsockopt(_socket.SOL_SOCKET, _socket.SO_BROADCAST, 1)
         try:
-            apdu = (bytes([0x10, 0x00]) + struct.pack(">I", (8 << 22) | 4242)
-                    + bytes([0x05, 0x00]) + struct.pack(">H", 999))
-            npdu = bytes([0x01, 0x00]) + apdu
-            frame = bytes([0x81, 0x0B]) + struct.pack(">H", len(npdu) + 4) + npdu
-            dev.sendto(frame, ("255.255.255.255", receiver["port"]))
+            sent = True
+            try:
+                dev.sendto(iam_frame(4242), ("255.255.255.255", receiver["port"]))
+            except OSError as exc:
+                sent = False
+                detail = str(exc)
+            check("broadcast I-Am can be sent", sent,
+                  "" if sent else detail)
+            dev.sendto(iam_frame(4243), ("127.0.0.1", receiver["port"]))
             time.sleep(0.5)
             instances = [r["device_instance"] for r in client.iams()]
-            check("broadcast I-Am reaches the receiver", 4242 in instances, instances)
+            check("I-Am reaches the receiver", 4243 in instances, instances)
         finally:
             dev.close()
+
+        # A Who-Is aimed at loopback must leave from a loopback source.  On
+        # Windows a socket bound to the LAN address cannot reach 127.0.0.1 at
+        # all, which is why the demo network found nothing there.
+        listener = _socket.socket(_socket.AF_INET, _socket.SOCK_DGRAM)
+        listener.bind(("127.0.0.1", 0))
+        listener.settimeout(3.0)
+        try:
+            port = listener.getsockname()[1]
+            client.who_is(targets=[("127.0.0.1", port)], timeout=0.6,
+                          auto_broadcast=False)
+            try:
+                _data, source = listener.recvfrom(2048)
+                check("loopback target leaves from a loopback source",
+                      source[0] == "127.0.0.1", source)
+            except _socket.timeout:
+                check("loopback target leaves from a loopback source", False,
+                      "no datagram arrived")
+        finally:
+            listener.close()
 
         # Switching adapters must not lose the receiver.  Re-binding while the
         # old receiver still held the port used to fall back to an ephemeral
