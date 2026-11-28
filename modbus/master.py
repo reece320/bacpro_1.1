@@ -59,6 +59,55 @@ class TcpTransport(ModbusTransport):
             body = self._recv_exact(max(0, length - 1))
             return header + body
 
+    def exchange_many(self, adus: list[bytes], timeout: float | None = None) -> list[bytes | None]:
+        """Send several ADUs back to back, then collect the replies.
+
+        Modbus/TCP is a pipelined protocol: the transaction id in the MBAP
+        header lets a master have many requests in flight on one socket.  A
+        unit sweep therefore costs one round trip rather than four, and a unit
+        that does not exist costs one timeout rather than four.
+        """
+        if not adus:
+            return []
+        deadline = time.monotonic() + (timeout if timeout is not None else self.timeout)
+        with self._lock:
+            self._connect()
+            try:
+                self._sock.sendall(b"".join(adus))
+            except OSError:
+                self.close()
+                return [None] * len(adus)
+            wanted = {}
+            for adu in adus:
+                if len(adu) >= 2:
+                    wanted[struct.unpack(">H", adu[:2])[0]] = None
+            results: dict[int, bytes] = {}
+            while len(results) < len(wanted):
+                remaining = deadline - time.monotonic()
+                if remaining <= 0:
+                    break
+                try:
+                    self._sock.settimeout(min(remaining, 0.25))
+                    header = self._recv_exact(7)
+                except (socket.timeout, OSError):
+                    if time.monotonic() >= deadline:
+                        break
+                    continue
+                if len(header) < 7:
+                    break
+                txn, _proto, length, _unit = struct.unpack(">HHHB", header)
+                body = self._recv_exact(max(0, length - 1))
+                if len(body) < max(0, length - 1):
+                    break
+                if txn in wanted:
+                    results[txn] = header + body
+            try:
+                self._sock.settimeout(self.timeout)
+            except OSError:
+                pass
+        return [results.get(struct.unpack(">H", a[:2])[0]) if len(a) >= 2 else None
+                for a in adus]
+
     def _recv_exact(self, count: int) -> bytes:
         chunks = bytearray()
         while len(chunks) < count:
@@ -279,13 +328,140 @@ class ModbusMaster:
     # ------------------------------------------------------------------
     # Discovery
     # ------------------------------------------------------------------
+    def read_device_identification(self, unit: int, read_code: int = 1,
+                                   object_id: int = 0,
+                                   timeout: float | None = None) -> dict:
+        """Read Device Identification (FC 43 / MEI 14) for one unit."""
+        pdu = mc.build_device_id_request(read_code, object_id)
+        raw = self._exchange_pdu(pdu, unit)
+        return mc.parse_device_id_response(raw)
+
+    # The four probes are sent as one burst on TCP.  Whichever answers first
+    # tells us the unit is alive; FC 43/14 additionally tells us *what* it is,
+    # which is what makes a scan result useful rather than just a number.
+    def _probe_pdus(self) -> list[tuple[str, bytes]]:
+        return [
+            ("identity", mc.build_device_id_request(1, 0)),
+            ("holding", mc.build_read_request(mc.FC_READ_HOLDING_REGISTERS, 0, 2)),
+            ("input", mc.build_read_request(mc.FC_READ_INPUT_REGISTERS, 0, 2)),
+            ("coils", mc.build_read_request(mc.FC_READ_COILS, 0, 8)),
+        ]
+
+    @staticmethod
+    def _exception_status(code: int) -> tuple[bool, str]:
+        """Map a Modbus exception to (online, status).
+
+        0x0B means a gateway answered for a target that did not: the unit is
+        absent.  0x0A means the gateway itself cannot reach the path: that is a
+        gateway fault worth showing.  0x06 means the slave is busy: it exists,
+        so back off rather than declare it missing.
+        """
+        if code == 0x0B:
+            return False, "absent"
+        if code == 0x0A:
+            return True, "gateway-fault"
+        if code == 0x06:
+            return True, "busy"
+        return True, "exception"
+
+    def probe_unit(self, unit: int, timeout: float = 0.4) -> dict:
+        """Identify one unit id with a single round trip where possible."""
+        started = time.perf_counter()
+        result = {
+            "unit": unit, "online": False, "response": "timeout", "status": "absent",
+            "error": None, "code": None, "ms": 0, "identification": None,
+            "answered": [],
+        }
+
+        if self.transport.kind == "tcp":
+            pdus = self._probe_pdus()
+            adus = [mc.build_mbap(self._next_transaction(), unit, pdu) for _name, pdu in pdus]
+            try:
+                raws = self.transport.exchange_many(adus, timeout=timeout)
+            except Exception as exc:  # noqa: BLE001
+                result["error"] = str(exc)
+                result["ms"] = round((time.perf_counter() - started) * 1000)
+                return result
+            first_error = None
+            for (name, pdu), raw in zip(pdus, raws):
+                if raw is None:
+                    continue
+                try:
+                    _txn, _unit, response = mc.parse_mbap(raw)
+                except Exception as exc:  # noqa: BLE001
+                    first_error = first_error or str(exc)
+                    continue
+                if name == "identity":
+                    try:
+                        ident = mc.parse_device_id_response(response)
+                    except mc.ModbusException as exc:
+                        online, status = self._exception_status(exc.code)
+                        result["answered"].append(name)
+                        if online:
+                            result["online"] = True
+                            result["response"] = "exception"
+                            result["status"] = status
+                            result["code"] = exc.code
+                            result["error"] = str(exc)
+                        continue
+                    except Exception:  # noqa: BLE001
+                        continue
+                    result["answered"].append(name)
+                    result["online"] = True
+                    result["identification"] = ident["named"]
+                    if result["status"] == "absent":
+                        result["status"] = "online"
+                        result["response"] = "data"
+                    continue
+                try:
+                    mc.parse_response(response)
+                except mc.ModbusException as exc:
+                    online, status = self._exception_status(exc.code)
+                    result["answered"].append(name)
+                    if online:
+                        result["online"] = True
+                        result["response"] = "exception"
+                        result["status"] = status
+                        result["code"] = exc.code
+                        result["error"] = str(exc)
+                    elif first_error is None:
+                        first_error = str(exc)
+                    continue
+                except Exception as exc:  # noqa: BLE001
+                    first_error = first_error or str(exc)
+                    continue
+                result["answered"].append(name)
+                result["online"] = True
+                if result["status"] == "absent":
+                    result["status"] = "online"
+                    result["response"] = "data"
+            if not result["online"] and first_error:
+                result["error"] = first_error
+            result["ms"] = round((time.perf_counter() - started) * 1000)
+            return result
+
+        # Serial: one request at a time, because the bus is shared.
+        try:
+            values = self.read(mc.FC_READ_HOLDING_REGISTERS, 0, 2, unit=unit)
+            result.update(online=True, response="data", status="online", values=values)
+        except mc.ModbusException as exc:
+            online, status = self._exception_status(exc.code)
+            result.update(online=online, response="exception", status=status,
+                          code=exc.code, error=str(exc))
+        except Exception as exc:  # noqa: BLE001
+            result["error"] = str(exc)
+        if result["online"]:
+            try:
+                ident = self.read_device_identification(unit, timeout=timeout)
+                result["identification"] = ident["named"]
+            except Exception:  # noqa: BLE001
+                pass
+        result["ms"] = round((time.perf_counter() - started) * 1000)
+        return result
+
     def probe(self, unit: int, function: int = mc.FC_READ_HOLDING_REGISTERS,
               address: int = 0, count: int = 1, timeout: float = 0.4) -> dict:
-        """Ask one unit id whether it exists.
-
-        A slave that answers -- even with an exception -- is online; a slave
-        that stays silent is not.
-        """
+        """Ask one unit id whether it exists (single explicit read)."""
         old_timeout = self.timeout
         self.timeout = timeout
         started = time.time()
@@ -294,8 +470,9 @@ class ModbusMaster:
             return {"unit": unit, "online": True, "response": "data",
                     "values": values, "ms": round((time.time() - started) * 1000)}
         except mc.ModbusException as exc:
-            return {"unit": unit, "online": True, "response": "exception",
-                    "error": str(exc), "code": exc.code,
+            online, status = self._exception_status(exc.code)
+            return {"unit": unit, "online": online, "response": "exception",
+                    "status": status, "error": str(exc), "code": exc.code,
                     "ms": round((time.time() - started) * 1000)}
         except Exception as exc:  # noqa: BLE001
             return {"unit": unit, "online": False, "response": "timeout",
@@ -311,30 +488,34 @@ class ModbusMaster:
         transport = TcpTransport(info["host"], info["port"], timeout=self.timeout)
         return ModbusMaster(transport, unit=self.unit, timeout=self.timeout, retries=0)
 
-    def _probe_isolated(self, unit, function, address, count, timeout):
+    def _probe_isolated(self, unit, timeout, identify):
         master = self._spawn()
         if master is None:
-            return self.probe(unit, function, address, count, timeout)
+            return self.probe_unit(unit, timeout)
         try:
-            return master.probe(unit, function, address, count, timeout)
+            return master.probe_unit(unit, timeout)
         finally:
             master.close()
 
     def scan(self, units=None, function: int = mc.FC_READ_HOLDING_REGISTERS,
              address: int = 0, count: int = 1, timeout: float = 0.4,
-             workers: int = 16) -> list[dict]:
-        """Scan a range of unit ids and return the ones that answered."""
+             workers: int = 32, identify: bool = True) -> list[dict]:
+        """Sweep a range of unit ids.
+
+        On TCP the sweep runs 32 units wide and each unit costs one pipelined
+        round trip, so all 247 ids finish in a couple of seconds on a healthy
+        gateway.  On a serial bus the sweep is sequential by physics.
+        """
         units = list(range(1, 248)) if units is None else list(units)
         results: list[dict] = []
         if self.transport.kind == "rtu":
-            # A serial bus is shared: probing in parallel would collide.
             for unit in units:
-                results.append(self.probe(unit, function, address, count, timeout))
+                results.append(self.probe_unit(unit, timeout))
             return results
 
         with ThreadPoolExecutor(max_workers=max(1, workers)) as pool:
             futures = {
-                pool.submit(self._probe_isolated, unit, function, address, count, timeout): unit
+                pool.submit(self._probe_isolated, unit, timeout, identify): unit
                 for unit in units
             }
             for future in as_completed(futures):
@@ -342,7 +523,8 @@ class ModbusMaster:
                     results.append(future.result())
                 except Exception as exc:  # noqa: BLE001
                     results.append({"unit": futures[future], "online": False,
-                                    "response": "error", "error": str(exc)})
+                                    "response": "error", "status": "error",
+                                    "error": str(exc)})
         results.sort(key=lambda item: item["unit"])
         return results
 

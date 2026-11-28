@@ -106,6 +106,17 @@ def test_live_scan():
                        client.who_is(targets=target, timeout=1.2))
         check("unfiltered scan sees all three", every == [1001, 2002, 3003], every)
 
+        # The simulator must emit a standard I-Am.  When it emitted a malformed
+        # one, a broken decoder still passed every test while real devices were
+        # invisible on site -- so check the fields, not just the instance.
+        first = client.who_is(targets=target, timeout=1.2)[0]
+        check("I-Am carries the right max APDU", first.get("max_apdu") == 5,
+              first.get("max_apdu"))
+        check("I-Am carries the right segmentation", first.get("segmentation") == 3,
+              first.get("segmentation"))
+        check("I-Am carries the right vendor id", first.get("vendor_id") == 999,
+              first.get("vendor_id"))
+
         one = sorted(d["device_instance"] for d in
                      client.who_is(targets=target, ranges=[(1001, 1001)], timeout=1.2))
         check("single id returns only that device", one == [1001], one)
@@ -126,6 +137,30 @@ def test_live_scan():
         legacy = sorted(d["device_instance"] for d in
                         client.who_is(targets=target, low=1001, high=1001, timeout=1.2))
         check("legacy low/high arguments still work", legacy == [1001], legacy)
+    finally:
+        sim.stop()
+        client.close()
+
+
+def test_scan_latency():
+    """A scan must not sit out its whole timeout once the network is quiet."""
+    print("\n== scan latency ==")
+    sim = BacnetSimulator(port=47833)
+    sim.start()
+    client = BacnetClient(port=47823, demo_target=False)
+    time.sleep(0.3)
+    try:
+        start = time.time()
+        found = client.who_is(targets=[("127.0.0.1", 47833)], timeout=5.0)
+        elapsed = time.time() - start
+        check("finds the devices", len(found) == 3, len(found))
+        check("returns well before a 5 s timeout", elapsed < 3.0, round(elapsed, 2))
+
+        start = time.time()
+        empty = client.who_is(targets=[("127.0.0.1", 47839)], timeout=1.5)
+        elapsed = time.time() - start
+        check("empty scan finds nothing", empty == [], empty)
+        check("empty scan still waits out the timeout", elapsed >= 1.4, round(elapsed, 2))
     finally:
         sim.stop()
         client.close()
@@ -648,6 +683,7 @@ def main():
     test_rpm_encoding()
     test_real_stack_interop()
     test_live_scan()
+    test_scan_latency()
     test_netinfo()
     test_down_adapter_is_not_dropped()
     test_ipconfig_parser()

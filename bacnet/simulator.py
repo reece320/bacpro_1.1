@@ -416,11 +416,11 @@ class BacnetSimulator:
             # I-Am decoder pass every test while real devices stayed invisible.
             apdu_out = (
                 bytes([0x10, 0x00])                       # unconfirmed I-Am
-                + bytes([0xC4])                           # [0] object id, 4 bytes
+                + bytes([0xC4])                           # application tag 12, 4 octets
                 + struct.pack(">I", (8 << 22) | inst)
-                + bytes([0x09, 0x05])                     # [1] max APDU = 1476
-                + bytes([0x09, 0x03])                     # [2] segmented-both
-                + bytes([0x92])                           # [3] vendor, 2 bytes
+                + bytes([0x11, 0x05])                     # [1] max APDU = 1476
+                + bytes([0x21, 0x03])                     # [2] segmented-both
+                + bytes([0x32])                           # [3] vendor, 2 octets
                 + struct.pack(">H", device["vendor_id"])
             )
             self._send(apdu_out, addr)

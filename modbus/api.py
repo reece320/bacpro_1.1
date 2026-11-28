@@ -175,8 +175,9 @@ def register(app, audit=None):
 
         started = time.time()
         results = master.scan(units=range(start, end + 1), function=function,
-                              address=address, count=count, timeout=timeout)
-        online = [r for r in results if r["online"]]
+                              address=address, count=count, timeout=timeout,
+                              workers=32)
+        online = [r for r in results if r.get("online")]
         return jsonify({
             "start": start,
             "end": end,

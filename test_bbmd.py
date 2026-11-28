@@ -93,8 +93,66 @@ def test_large_device():
         sim.stop()
 
 
+def test_load_pipeline():
+    """The object load must be batched, and concurrent polls must share a walk."""
+    print("== batched load / concurrent polls ==")
+    import threading
+
+    sim = BacnetSimulator(port=47832, large_points=300)
+    sim.start()
+    time.sleep(0.3)
+    import server
+    server.CACHE.clear()
+
+    calls = {"rpm": 0}
+    original = server.ip_client.read_property_multiple
+
+    def counting(address, specs, timeout=4.0):
+        calls["rpm"] += 1
+        return original(address, specs, timeout=timeout)
+
+    server.ip_client.read_property_multiple = counting
+    try:
+        data = server.load_device("127.0.0.1:47832", 4004, refresh=True)
+        objects = data["stats"]["objects"]
+        single_walk = calls["rpm"]
+        check("300+ objects loaded", objects >= 300, objects)
+        # Object list, metadata and live values are each batched 32 objects per
+        # request, so ~30 requests for 301 objects.  One request per object
+        # would be ~900, and that is what made a real controller crawl.
+        check("load is batched (fewer than 60 RPM requests)", single_walk < 60, single_walk)
+        check("far fewer requests than objects", single_walk < objects, single_walk)
+
+        server.CACHE.clear()
+        calls["rpm"] = 0
+        results = []
+
+        def worker():
+            results.append(server.load_device("127.0.0.1:47832", 4004))
+
+        threads = [threading.Thread(target=worker) for _ in range(4)]
+        for thread in threads:
+            thread.start()
+        for thread in threads:
+            thread.join()
+        check("four concurrent polls all returned", len(results) == 4, len(results))
+        # Each poll still reads its own live values (that is the point of a
+        # poll), so four polls cost one walk plus four live passes.  A repeated
+        # object walk would add another object-list and metadata pass and push
+        # this past 2.5x the single-walk cost.
+        check("concurrent polls do not repeat the object walk",
+              calls["rpm"] < single_walk * 2.5, f"{calls['rpm']} vs walk {single_walk}")
+        check("every concurrent poll saw the whole device",
+              all(r["stats"]["objects"] >= 300 for r in results),
+              [r["stats"]["objects"] for r in results])
+    finally:
+        server.ip_client.read_property_multiple = original
+        sim.stop()
+
+
 if __name__ == "__main__":
     test_bbmd()
     test_large_device()
+    test_load_pipeline()
     print(f"\n{PASS} passed, {FAIL} failed")
     raise SystemExit(1 if FAIL else 0)

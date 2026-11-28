@@ -5,7 +5,7 @@
 <meta name="viewport" content="width=device-width, initial-scale=1">
 <title>bacpro — BACnet Commissioning</title>
 <link rel="icon" href="favicon.svg">
-<link rel="stylesheet" href="styles.css?v=23">
+<link rel="stylesheet" href="styles.css?v=31">
 </head>
 <body>
 <svg width="0" height="0" style="position:absolute" aria-hidden="true">
@@ -70,7 +70,7 @@
       <svg class="ico"><use href="#i-network"></use></svg><span>Network</span>
     </button>
     <div class="rail-spacer"></div>
-    <div class="rail-foot">v1.2.3</div>
+    <div class="rail-foot">v1.3.0</div>
   </nav>
 
   <aside class="sidebar">
@@ -148,6 +148,21 @@
       </div>
     </div>
 
+    <div class="scan-strip" id="scanStrip" hidden>
+      <span class="scan-chip"><b id="scFound">0</b> found</span>
+      <span class="scan-chip ok"><b id="scRead">0</b> read</span>
+      <span class="scan-chip warn"><b id="scTimeouts">0</b> timeouts</span>
+      <span class="scan-chip bad"><b id="scConflicts">0</b> conflicts</span>
+      <span class="scan-chip bad"><b id="scRefused">0</b> refused</span>
+      <span class="scan-chip mute"><b id="scSilent">0</b> silent</span>
+      <button class="link-btn" id="scanCancel" hidden>Cancel</button>
+    </div>
+    <button class="log-toggle" id="logToggle" hidden>
+      <svg class="ico"><use href="#i-clipboard"></use></svg>
+      <span id="logToggleText">Activity log</span>
+    </button>
+    <div class="scan-log" id="scanLog" hidden></div>
+
     <div class="panel-head devices-head">
       <h2>Devices</h2>
       <button class="icon-btn" id="refreshAll" title="Re-scan">
@@ -179,6 +194,6 @@
   <span id="statusUpdated">Not scanned yet</span>
 </footer>
 
-<script src="app.js?v=30"></script>
+<script src="app.js?v=37"></script>
 </body>
 </html>

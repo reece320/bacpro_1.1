@@ -41,6 +41,8 @@
     priority: null,          // 16-slot array
     live: true,
     loading: false,
+    loadError: null,         // message shown when a device could not be read
+    loadFailedAt: 0,         // when the last load failed (poll back-off)
     audit: [],
     status: null,
     history: new Map(),      // "type:instance" -> [numbers]
@@ -56,6 +58,8 @@
     instanceQuery: "",
     tab: "points",           // "points" | "info" -- survives polling
     cmdDirty: false,         // true while the operator has typed a value
+    scan: null,              // last scan payload (phase, counts, log)
+    scanTimer: null,         // setInterval handle while a scan is running
   };
 
   /* ------------------------------------------------------------------ api */
@@ -257,49 +261,219 @@
   }
 
 
-  async function discover() {
+  /* --------------------------------------------------------------- scanning
+   * Discovery is two-phase.  Phase 1 is Who-Is / I-Am and comes back in a
+   * second or two with a row per device; phase 2 reads each Device object in
+   * the background and streams into the rows that are already on screen.  The
+   * console never waits for the whole site before showing anything.
+   */
+  const SCAN_POLL_MS = 800;
+
+  function scanParams() {
+    const instances = $("#instanceInput") ? $("#instanceInput").value.trim() : "";
+    state.instanceQuery = instances;
+    return {
+      transport: state.transport,
+      timeout: Number($("#timeoutSelect").value) || 3,
+      targets: $("#targetsInput").value.trim(),
+      instances,
+      iface: state.iface || "",
+    };
+  }
+
+  function setScanBusy(busy) {
     const btn = $("#scanBtn");
-    btn.disabled = true;
-    btn.innerHTML = '<span class="spinner"></span> Scanning';
-    setConnPill("warn", "Scanning");
+    if (!btn) return;
+    btn.disabled = busy;
+    btn.innerHTML = busy
+      ? '<span class="spinner"></span> Scanning'
+      : icon("radar") + " Scan";
+    const cancel = $("#scanCancel");
+    if (cancel) cancel.hidden = !busy;
+  }
+
+  function renderScanStrip(payload) {
+    const strip = $("#scanStrip");
+    if (!strip) return;
+    if (!payload) {
+      strip.hidden = true;
+      return;
+    }
+    const counts = payload.counts || {};
+    strip.hidden = false;
+    $("#scFound").textContent = counts.discovered || 0;
+    $("#scRead").textContent = counts.identified || 0;
+    $("#scTimeouts").textContent = counts.unreadable || 0;
+    $("#scConflicts").textContent = counts.conflict || 0;
+    $("#scRefused").textContent = counts.refused || 0;
+    const silent = $("#scSilent");
+    if (silent) silent.textContent = counts.silent || 0;
+    const cancel = $("#scanCancel");
+    if (cancel) cancel.hidden = !!payload.done;
+  }
+
+  function renderScanLog(payload) {
+    const toggle = $("#logToggle");
+    const panel = $("#scanLog");
+    if (!toggle || !panel) return;
+    if (!payload || !(payload.log || []).length) {
+      toggle.hidden = true;
+      panel.hidden = true;
+      return;
+    }
+    toggle.hidden = false;
+    $("#logToggleText").textContent =
+      `Activity log \u00b7 ${payload.log.length} event${payload.log.length === 1 ? "" : "s"}` +
+      (payload.phase === "reading"
+        ? ` \u00b7 ${payload.completed}/${payload.total}`
+        : "");
+    if (panel.hidden) return;
+    const atBottom =
+      panel.scrollHeight - panel.scrollTop - panel.clientHeight < 24;
+    panel.innerHTML = payload.log
+      .slice(-120)
+      .map(
+        (e) =>
+          `<div class="row"><span class="t">${Number(e.t).toFixed(1)}s</span>` +
+          `<span class="k ${esc(e.kind)}">${esc(e.kind)}</span>` +
+          `<span class="m">${esc(e.message)}</span></div>`
+      )
+      .join("");
+    if (atBottom) panel.scrollTop = panel.scrollHeight;
+  }
+
+  function mergeScanDevices(rows, replace) {
+    if (replace) {
+      state.devices = rows.slice();
+      return;
+    }
+    const byKey = new Map(state.devices.map((d) => [d.key || String(d.instance), d]));
+    rows.forEach((row) => {
+      const key = row.key || String(row.instance);
+      const existing = byKey.get(key);
+      if (existing) Object.assign(existing, row);
+      else {
+        state.devices.push(row);
+        byKey.set(key, row);
+      }
+    });
+    state.devices.sort((a, b) => a.instance - b.instance);
+  }
+
+  function applyScan(payload, replace) {
+    state.scan = payload;
+    mergeScanDevices(payload.devices || [], replace);
+    // Stable identity: the selection follows the device instance, not the
+    // position in the list and not the address, so a re-scan does not throw
+    // the operator back to the first row.
+    if (state.selected) {
+      const match =
+        state.devices.find(
+          (d) =>
+            d.instance === state.selected.instance &&
+            (d.key || String(d.instance)) ===
+              (state.selected.key || String(state.selected.instance))
+        ) || state.devices.find((d) => d.instance === state.selected.instance);
+      if (match) {
+        state.selected.device = match;
+        state.selected.address = deviceAddress(match);
+        $("#stationName").textContent = match.name || `Device ${match.instance}`;
+        $("#topbarPath").textContent =
+          `Device ${match.instance} \u00b7 ${match.vendor || ""}`;
+      }
+    }
+    renderDevices();
+    renderScanStrip(payload);
+    renderScanLog(payload);
+    $("#statusUpdated").textContent = payload.done
+      ? `Scanned ${payload.elapsed_ms} ms \u00b7 ${new Date().toLocaleTimeString()}`
+      : `Scanning\u2026 ${payload.completed}/${payload.total} read`;
+  }
+
+  async function pollScan(id) {
+    if (!state.scan || state.scan.id !== id) return;
     try {
-      const instances = $("#instanceInput") ? $("#instanceInput").value.trim() : "";
-      state.instanceQuery = instances;
-      const params = new URLSearchParams({
-        transport: state.transport,
-        timeout: $("#timeoutSelect").value,
-        targets: $("#targetsInput").value.trim(),
-        instances,
-        iface: state.iface || "",
+      const payload = await api("/api/scan/status?id=" + encodeURIComponent(id));
+      applyScan(payload, false);
+      if (payload.done) {
+        setScanBusy(false);
+        const counts = payload.counts || {};
+        setConnPill("ok", `${counts.discovered || 0} devices`);
+        if (state.scanTimer) clearInterval(state.scanTimer);
+        state.scanTimer = null;
+        if (payload.phase === "failed") {
+          toast(payload.error || "Scan failed", "error");
+        } else if (payload.cancelled) {
+          toast("Scan cancelled \u2014 completed results kept", "info");
+        } else if (!state.devices.length) {
+          toast("No BACnet devices answered the Who-Is", "error");
+        } else {
+          const unread = (counts.unreadable || 0) + (counts.refused || 0);
+          toast(
+            `${counts.discovered} device${counts.discovered === 1 ? "" : "s"}` +
+              (unread ? ` \u00b7 ${unread} could not be read` : ""),
+            unread ? "warn" : "info"
+          );
+        }
+        refreshStatus();
+      }
+    } catch (err) {
+      if (state.scanTimer) clearInterval(state.scanTimer);
+      state.scanTimer = null;
+      setScanBusy(false);
+      toast(err.message, "error");
+    }
+  }
+
+  async function discover() {
+    setScanBusy(true);
+    setConnPill("warn", "Scanning");
+    if (state.scanTimer) clearInterval(state.scanTimer);
+    state.scanTimer = null;
+    try {
+      const params = scanParams();
+      const payload = await api("/api/scan/start", {
+        method: "POST",
+        headers: { "Content-Type": "application/json" },
+        body: JSON.stringify(params),
       });
-      const data = await api("/api/discover?" + params.toString());
-      state.devices = data.devices || [];
       state.selected = null;
       state.data = null;
       state.point = null;
       state.history.clear();
       closeDrawer();
-      renderDevices();
+      applyScan(payload, true);
       renderMain();
-      state.lastUpdated = new Date();
-      $("#statusUpdated").textContent =
-        `Scanned ${data.elapsed_ms} ms · ${state.lastUpdated.toLocaleTimeString()}`;
-      setConnPill("ok", `${state.devices.length} devices`);
-      if (state.devices.length) {
-        toast(`Found ${state.devices.length} device${state.devices.length === 1 ? "" : "s"}`, "info");
-        selectDevice(state.devices[0]);
-      } else if (instances) {
-        toast(`No devices answered for ID ${instances}`, "error");
+      if (payload.done) {
+        setScanBusy(false);
+        await pollScan(payload.id);
       } else {
-        toast("No BACnet devices answered the Who-Is", "error");
+        state.scanTimer = setInterval(() => pollScan(payload.id), SCAN_POLL_MS);
       }
+      // Prefer a device we can actually read: auto-selecting a silent row
+      // would drop the operator on a failure page for no reason.
+      const firstReadable =
+        state.devices.find((d) => d.status === "identified") ||
+        state.devices.find((d) => d.status === "probing");
+      if (firstReadable) selectDevice(firstReadable);
     } catch (err) {
+      setScanBusy(false);
       setConnPill("bad", "Scan failed");
       toast(err.message, "error");
-    } finally {
-      btn.disabled = false;
-      btn.innerHTML = icon("radar") + " Scan";
-      refreshStatus();
+    }
+  }
+
+  async function cancelScan() {
+    if (!state.scan || state.scan.done) return;
+    try {
+      const payload = await api("/api/scan/cancel", {
+        method: "POST",
+        headers: { "Content-Type": "application/json" },
+        body: JSON.stringify({ id: state.scan.id }),
+      });
+      applyScan(payload, false);
+    } catch (err) {
+      toast(err.message, "error");
     }
   }
 
@@ -364,6 +538,7 @@
     // station list does not flicker or lose hover state on every poll.
     const sig = shown
       .map((d) => [d.instance, d.name, d.vendor, d.address, d.port, d.mac,
+        d.status || "", d.drift || "", d.detail || "",
         state.selected && state.selected.instance === d.instance ? 1 : 0].join("|"))
       .join("~");
     if (list.dataset.sig === sig) return;
@@ -379,11 +554,28 @@
         device.transport === "mstp"
           ? `MS/TP MAC ${device.mac}`
           : `${device.address}:${device.port}`;
+      // The dot is layered status, not a binary found/not-found: green means
+      // identified, amber means still reading, red means the device answered
+      // but could not be read or is in conflict, grey means it has gone silent.
+      const dotClass =
+        { identified: "", probing: "warn", unreadable: "bad", refused: "bad",
+          conflict: "bad", silent: "mute" }[device.status] || "";
+      const drift = device.drift
+        ? `<span class="drift-badge ${esc(device.drift)}">${esc(device.drift)}</span>`
+        : "";
+      card.title = device.detail || `${device.name} \u2014 ${device.status || "identified"}`;
       card.innerHTML =
         `<span class="device-icon">${icon("building")}</span>` +
         `<span><span class="device-name">${esc(device.name)}` +
-        `<span class="online-dot"></span></span>` +
-        `<span class="device-sub">${esc(device.vendor)} · ${esc(sub)}</span></span>` +
+        `<span class="online-dot ${dotClass}"></span>${drift}</span>` +
+        `<span class="device-sub">${esc(device.vendor)} · ${esc(sub)}` +
+        (device.status && device.status !== "identified"
+          ? `<span class="device-flag ${esc(device.status)}">${esc(
+              { probing: "Reading\u2026", unreadable: "Unreadable", refused: "Refused",
+                conflict: "Conflict", silent: "Silent" }[device.status] || device.status
+            )}</span>`
+          : "") +
+        `</span></span>` +
         `<span class="device-inst">#${esc(device.instance)}</span>`;
       card.addEventListener("click", () => selectDevice(device));
       list.appendChild(card);
@@ -395,6 +587,7 @@
     state.selected = {
       address: deviceAddress(device),
       instance: device.instance,
+      key: deviceKey(device),
       device,
     };
     state.point = null;
@@ -410,14 +603,58 @@
   }
 
   let loadSeq = 0;
+  let loadingTimer = null;
+
+  // The console used to show a static "Loading device..." with no sign of life.
+  // On a large controller the first walk genuinely takes a few seconds, so show
+  // elapsed time and say what is happening rather than looking frozen.
+  function startLoadingClock() {
+    stopLoadingClock();
+    const started = Date.now();
+    loadingTimer = setInterval(() => {
+      const node = document.getElementById("loadingElapsed");
+      if (!node) return;
+      const secs = Math.round((Date.now() - started) / 1000);
+      if (secs < 2) {
+        node.textContent = "Reading object list and present values over the wire.";
+      } else if (secs < 10) {
+        node.textContent = `Reading object list and present values\u2026 ${secs}s`;
+      } else {
+        node.textContent =
+          `Still reading \u2014 this controller has a lot of objects. ${secs}s elapsed.`;
+      }
+    }, 500);
+  }
+
+  function stopLoadingClock() {
+    if (loadingTimer) {
+      clearInterval(loadingTimer);
+      loadingTimer = null;
+    }
+  }
 
   async function loadDevice(refresh) {
     if (!state.selected) return;
+    // A row that the scan already proved unreachable does not need another
+    // multi-second timeout: show its explanation immediately instead.
+    const known = state.selected.device && state.selected.device.status;
+    if (!refresh && ["silent", "unreadable", "refused", "conflict"].includes(known)) {
+      state.loading = false;
+      state.loadError =
+        state.selected.device.detail ||
+        "This device did not answer the last scan. Press Refresh to try again.";
+      state.loadFailedAt = Date.now();
+      renderMain();
+      return;
+    }
     // A poll already in flight for the same device is good enough; a request
     // for a different device must not be swallowed, and its reply must win.
     const seq = ++loadSeq;
     state.loading = true;
+    if (refresh) state.loadFailedAt = 0;
+    state.loadError = null;
     renderMain();
+    startLoadingClock();
     try {
       const params = new URLSearchParams({
         address: state.selected.address,
@@ -447,10 +684,24 @@
     } catch (err) {
       if (seq !== loadSeq) return;
       toast(err.message, "error");
-      state.data = null;
-      renderMain();
+      // A failed refresh must not blank a device that is already on screen: a
+      // single lost datagram should not throw away the operator's place.  Keep
+      // the last good data and let the next poll retry.  Only show the failure
+      // page when there is nothing to show.
+      if (!state.data) {
+        // Clear the loading flag before painting, otherwise renderMain still
+        // shows the "Loading device..." panel and the failure never appears.
+        state.loading = false;
+        stopLoadingClock();
+        state.loadError = err.message || "The device did not answer.";
+        state.loadFailedAt = Date.now();
+        renderMain();
+      }
     } finally {
-      if (seq === loadSeq) state.loading = false;
+      if (seq === loadSeq) {
+        state.loading = false;
+        stopLoadingClock();
+      }
     }
   }
 
@@ -473,13 +724,22 @@
   }
 
   /* ------------------------------------------------------------------- main */
+  // A device is identified by its instance, not by where it happens to be
+  // answering today.  The address is a binding: a DHCP lease change or a
+  // controller swap must not create a second row or lose the operator's place.
   function deviceKey(device) {
-    return `${device.transport === "mstp" ? "mstp" : "ip"}|${device.instance}|${device.address || ""}`;
+    return device.key || String(device.instance);
   }
 
   function deviceChips(device) {
     return (
       `<span class="chip mono">Device ${esc(device.instance)}</span>` +
+      (device.status && device.status !== "identified"
+        ? `<span class="chip ${device.status === "probing" ? "" : "red"}">${esc(
+            { probing: "Reading\u2026", unreadable: "Unreadable", refused: "Refused",
+              conflict: "Conflict", silent: "Silent" }[device.status] || device.status
+          )}</span>`
+        : "") +
       `<span class="chip blue">${esc(device.vendor)}</span>` +
       `<span class="chip">${esc(device.model)}</span>` +
       `<span class="chip ${device.system_status === "Operational" ? "ok" : ""}">${esc(device.system_status)}</span>` +
@@ -506,11 +766,24 @@
     if (!state.selected) return renderEmpty();
     if (!state.data) {
       main.dataset.deviceKey = "";
-      if (!state.loading) return renderEmpty();
-      main.innerHTML =
-        '<div class="empty"><div class="empty-mark">' + icon("radar") +
-        '</div><h3>Loading device\u2026</h3><p>Reading object list and present values over the wire.</p></div>';
-      return;
+      if (state.loading) {
+        main.innerHTML =
+          '<div class="empty"><div class="empty-mark">' + icon("radar") +
+          '</div><h3>Loading device\u2026</h3><p id="loadingElapsed">' +
+          "Reading object list and present values over the wire.</p></div>";
+        return;
+      }
+      if (state.loadError) {
+        main.innerHTML =
+          '<div class="empty"><div class="empty-mark">' + icon("bell") +
+          "</div><h3>Could not load device</h3><p>" + esc(state.loadError) +
+          '</p><button class="btn" id="retryLoad">' + icon("refresh") +
+          " Try again</button></div>";
+        const retry = $("#retryLoad");
+        if (retry) retry.addEventListener("click", () => loadDevice(true));
+        return;
+      }
+      return renderEmpty();
     }
 
     const device = state.selected.device;
@@ -704,6 +977,42 @@
     panel.appendChild(buildTable(points));
   }
 
+  // The point table is virtualised: only the rows inside the viewport (plus a
+  // small overscan) exist in the DOM.  A 20,000-point controller therefore
+  // scrolls at the same cost as a 40-point one, because the browser never has
+  // to lay out more than ~40 rows.  Rows are a fixed 42 px so the scrollbar
+  // geometry can be computed without measuring anything.
+  const ROW_H = 42;
+  const OVERSCAN = 8;
+
+  function pointRowHtml(o) {
+    const badge = OBJ_BADGE[o.type] || String(o.type);
+    const objClass = OBJ_BADGE[o.type] ? `obj-${o.type}` : "obj-other";
+    const selected =
+      state.point && state.point.type === o.type && state.point.instance === o.instance;
+    return (
+      `<tr class="vrow${selected ? " selected" : ""}" data-key="${o.type}:${o.instance}" ` +
+      `style="height:${ROW_H}px">` +
+      `<td><span class="obj-badge ${objClass}">${esc(badge)}</span></td>` +
+      `<td class="inst">${esc(o.instance)}</td>` +
+      `<td><div class="point-name">${esc(o.name)}</div>` +
+      (o.description ? `<div class="point-desc">${esc(o.description)}</div>` : "") +
+      "</td>" +
+      `<td class="pv">${esc(o.present_value_display)}</td>` +
+      `<td class="units">${esc(o.units || "")}</td>` +
+      `<td class="spark-cell">${sparkline(o)}</td>` +
+      `<td><span class="status-badge ${statusClass(o.status)}">${esc(o.status)}</span></td>` +
+      "</tr>"
+    );
+  }
+
+  function spacerRow(height) {
+    return (
+      `<tr class="vspacer" aria-hidden="true"><td colspan="7" ` +
+      `style="height:${height}px;padding:0;border:0"></td></tr>`
+    );
+  }
+
   function buildTable(points) {
     const rows = filteredPoints(points);
     const wrap = el("div", "table-wrap card");
@@ -720,43 +1029,63 @@
       "<th style='width:64px'>Units</th><th style='width:110px'>Trend</th>" +
       "<th style='width:104px'>Status</th></tr></thead>";
     const body = el("tbody");
-    rows.forEach((o) => {
-      const tr = el("tr");
-      tr.dataset.key = `${o.type}:${o.instance}`;
-      if (state.point && state.point.type === o.type && state.point.instance === o.instance) {
-        tr.classList.add("selected");
-      }
-      const badge = OBJ_BADGE[o.type] || String(o.type);
-      const objClass = OBJ_BADGE[o.type] ? `obj-${o.type}` : "obj-other";
-      tr.innerHTML =
-        `<td><span class="obj-badge ${objClass}">${esc(badge)}</span></td>` +
-        `<td class="inst">${esc(o.instance)}</td>` +
-        `<td><div class="point-name">${esc(o.name)}</div>` +
-        (o.description ? `<div class="point-desc">${esc(o.description)}</div>` : "") +
-        "</td>" +
-        `<td class="pv">${esc(o.present_value_display)}</td>` +
-        `<td class="units">${esc(o.units || "")}</td>` +
-        `<td class="spark-cell">${sparkline(o)}</td>` +
-        `<td><span class="status-badge ${statusClass(o.status)}">${esc(o.status)}</span></td>`;
-      // Resolve the object again at click time so the drawer always opens on
-      // the freshest values rather than the ones captured at render time.
-      tr.addEventListener("click", () => openDrawer(findObject(o.type, o.instance) || o));
-      body.appendChild(tr);
-    });
     table.appendChild(body);
-    wrap.appendChild(table);
+    const scroller = el("div", "table-scroll");
+    scroller.appendChild(table);
+    wrap.appendChild(scroller);
     const foot = el("div", "table-foot");
     foot.innerHTML =
       `<span>${rows.length} of ${points.length} points</span>` +
-      "<span>Click a row to inspect &amp; command</span>";
+      "<span>Click a row to inspect & command</span>";
     wrap.appendChild(foot);
+
+    let first = -1;
+    let last = -1;
+    const paint = (force) => {
+      const viewH = scroller.clientHeight || 640;
+      const top = scroller.scrollTop;
+      let start = Math.max(0, Math.floor(top / ROW_H) - OVERSCAN);
+      let end = Math.min(rows.length, Math.ceil((top + viewH) / ROW_H) + OVERSCAN);
+      if (end <= start) end = Math.min(rows.length, start + 1);
+      if (!force && start === first && end === last) return;
+      first = start;
+      last = end;
+      let html = "";
+      if (start > 0) html += spacerRow(start * ROW_H);
+      for (let i = start; i < end; i += 1) html += pointRowHtml(rows[i]);
+      if (end < rows.length) html += spacerRow((rows.length - end) * ROW_H);
+      body.innerHTML = html;
+    };
+
+    let ticking = false;
+    scroller.addEventListener(
+      "scroll",
+      () => {
+        if (ticking) return;
+        ticking = true;
+        requestAnimationFrame(() => {
+          ticking = false;
+          paint(false);
+        });
+      },
+      { passive: true }
+    );
+    // One delegated listener for the whole table: rows are created and thrown
+    // away constantly, so per-row handlers would leak on every scroll.
+    body.addEventListener("click", (event) => {
+      const tr = event.target.closest("tr[data-key]");
+      if (!tr) return;
+      const [type, instance] = tr.dataset.key.split(":");
+      const obj = findObject(Number(type), Number(instance));
+      if (obj) openDrawer(obj);
+    });
+    wrap._rows = rows;
+    wrap._paint = paint;
+    wrap._sig = rows.map((o) => `${o.type}:${o.instance}`).join("\u0000");
+    requestAnimationFrame(() => paint(true));
     return wrap;
   }
 
-
-  /* Patch the point table in place. Rows are matched by type:instance; the
-   * table is only rebuilt when the visible row set itself changes (a filter,
-   * a search term, or objects appearing/disappearing on the device). */
   function syncPoints(panel, points) {
     const pill = $("#livePill");
     if (pill) {
@@ -770,36 +1099,28 @@
     if (search && search.value !== state.search) search.value = state.search;
     const rows = filteredPoints(points);
     const wrap = panel.querySelector(".table-wrap");
-    if (!wrap) {
-      panel.appendChild(buildTable(points));
+    if (!wrap || !wrap._paint) {
+      if (wrap) wrap.replaceWith(buildTable(points));
+      else panel.appendChild(buildTable(points));
       return;
     }
-    const body = wrap.querySelector("tbody");
-    const keys = rows.map((o) => `${o.type}:${o.instance}`);
-    const current = body ? $$("tr", body).map((tr) => tr.dataset.key) : [];
-    if (!body || keys.join("\u0000") !== current.join("\u0000")) {
-      wrap.replaceWith(buildTable(points));
+    // Only rebuild when the visible row *set* changes.  A value update just
+    // repaints the window, which is a few dozen rows regardless of device size.
+    const sig = rows.map((o) => `${o.type}:${o.instance}`).join("\u0000");
+    if (sig !== wrap._sig) {
+      const scroller = wrap.querySelector(".table-scroll");
+      const keepTop = scroller ? scroller.scrollTop : 0;
+      const fresh = buildTable(points);
+      wrap.replaceWith(fresh);
+      requestAnimationFrame(() => {
+        const sc = fresh.querySelector(".table-scroll");
+        if (sc) sc.scrollTop = keepTop;
+        if (fresh._paint) fresh._paint(true);
+      });
       return;
     }
-    rows.forEach((o, index) => {
-      const tr = body.children[index];
-      if (!tr) return;
-      tr.classList.toggle(
-        "selected",
-        !!state.point && state.point.type === o.type && state.point.instance === o.instance
-      );
-      const pv = tr.querySelector("td.pv");
-      if (pv) pv.textContent = o.present_value_display === undefined ? "" : o.present_value_display;
-      const units = tr.querySelector("td.units");
-      if (units) units.textContent = o.units || "";
-      const spark = tr.querySelector("td.spark-cell");
-      if (spark) spark.innerHTML = sparkline(o);
-      const badge = tr.querySelector(".status-badge");
-      if (badge) {
-        badge.textContent = o.status;
-        badge.className = "status-badge " + statusClass(o.status);
-      }
-    });
+    wrap._rows = rows;
+    wrap._paint(true);
   }
   function statusClass(status) {
     switch (status) {
@@ -1914,20 +2235,30 @@
         `<div class="mod-empty">Scanned ${esc(scanned)} unit IDs in ${esc(elapsed)} s — nothing answered.</div>`;
       return;
     }
+    const identified = online.filter((i) => i.identification).length;
     list.innerHTML =
-      `<div class="mod-note" style="margin:0 0 6px">${online.length} online · ` +
-      `${offline_count} silent · ${esc(elapsed)} s</div>` +
+      `<div class="mod-note" style="margin:0 0 6px">${online.length} online \u00b7 ` +
+      `${identified} identified \u00b7 ${offline_count} silent \u00b7 ${esc(elapsed)} s</div>` +
       online
         .map((item) => {
-          const meta =
-            item.response === "exception"
-              ? `exception ${item.code !== undefined ? item.code : ""}`
-              : `${item.ms} ms`;
+          const id = item.identification || {};
+          const name =
+            [id.ProductName || id.ModelName, id.VendorName, id.MajorMinorRevision]
+              .filter(Boolean)
+              .join(" \u00b7 ") ||
+            (item.response === "exception" ? "answered with exception" : "answered with data");
+          const flag =
+            item.status && item.status !== "online"
+              ? `<span class="mod-flag ${esc(item.status)}">${esc(
+                  { "gateway-fault": "gateway fault", busy: "busy", exception: "exception",
+                    absent: "absent" }[item.status] || item.status
+                )}</span>`
+              : "";
           return (
             `<div class="scan-item"><i class="dot"></i>` +
             `<span class="unit">#${esc(item.unit)}</span>` +
-            `<span>${item.response === "exception" ? "answered with exception" : "answered with data"}</span>` +
-            `<span class="meta">${esc(meta)}</span></div>`
+            `<span class="scan-name">${esc(name)}${flag}</span>` +
+            `<span class="meta">${esc(item.ms)} ms</span></div>`
           );
         })
         .join("");
@@ -2129,7 +2460,7 @@
         function: m.scanFunction,
         address: m.scanAddress,
         count: 1,
-        timeout: 0.4,
+        timeout: 0.3,
       });
       m.scan = data;
       toast(`${data.online.length} unit(s) online of ${data.scanned} probed`, "info");
@@ -2407,6 +2738,17 @@
       btn.addEventListener("click", () => setTransport(btn.dataset.transport))
     );
     $("#scanBtn").addEventListener("click", discover);
+    const cancelBtn = $("#scanCancel");
+    if (cancelBtn) cancelBtn.addEventListener("click", cancelScan);
+    const logToggle = $("#logToggle");
+    if (logToggle) {
+      logToggle.addEventListener("click", () => {
+        const panel = $("#scanLog");
+        if (!panel) return;
+        panel.hidden = !panel.hidden;
+        if (!panel.hidden && state.scan) renderScanLog(state.scan);
+      });
+    }
     const filter = $("#deviceFilter");
     if (filter) {
       filter.value = state.deviceFilter;
@@ -2467,6 +2809,11 @@
       // than the interval to answer, and queueing a second sweep on top of the
       // first is what makes older controllers stop responding altogether.
       if (state.loading) return;
+      // After a failed load, leave the failure page up for a while instead of
+      // retrying every four seconds: a device that cannot answer would make the
+      // console flicker between "Loading" and an error forever.
+      if (!state.data && state.loadFailedAt &&
+          Date.now() - state.loadFailedAt < 20000) return;
       if (state.live && state.selected && state.view === "devices") loadDevice(false);
     }, POLL_MS);
     setInterval(refreshStatus, 6000);

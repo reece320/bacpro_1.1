@@ -3,6 +3,7 @@ from __future__ import annotations
 
 import os
 import sys
+import threading
 import time
 from concurrent.futures import ThreadPoolExecutor, as_completed
 from typing import Optional
@@ -17,8 +18,35 @@ from bacnet.constants import (
     VENDORS,
 )
 
+import inventory as inv
+
 APP_NAME = "bacpro"
-APP_VERSION = "1.2.3"
+APP_VERSION = "1.3.0"
+
+
+def _data_dir() -> str:
+    """Per-user writable directory, matching run.py's app_data_dir()."""
+    if sys.platform.startswith("win"):
+        base = os.environ.get("LOCALAPPDATA") or os.environ.get("APPDATA")
+        if not base:
+            base = os.path.join(os.path.expanduser("~"), "AppData", "Local")
+        path = os.path.join(base, APP_NAME)
+    elif sys.platform == "darwin":
+        path = os.path.join(os.path.expanduser("~"), "Library",
+                            "Application Support", APP_NAME)
+    else:
+        base = os.environ.get("XDG_DATA_HOME") or os.path.join(
+            os.path.expanduser("~"), ".local", "share")
+        path = os.path.join(base, APP_NAME)
+    try:
+        os.makedirs(path, exist_ok=True)
+    except OSError:
+        import tempfile
+        path = tempfile.gettempdir()
+    return path
+
+
+inv.configure(os.path.join(_data_dir(), "inventory.json"))
 
 
 def _static_dir() -> str:
@@ -73,6 +101,27 @@ simulator = BacnetSimulator(DEMO_PORT)
 ip_client = BacnetClient(demo_target=False, timeout=3.0)
 CACHE: dict[str, dict] = {}
 EXECUTOR = ThreadPoolExecutor(max_workers=12)
+
+# One object-list walk per device at a time.  The console polls /api/device
+# every few seconds; on a large controller the first walk can still be running
+# when the next poll arrives, and without this guard the second poll starts a
+# second full walk.  The two then compete for the same device's request queue,
+# each making the other slower, and the UI sits on "Loading device..." until
+# one of them finally gives up.  A poll that arrives mid-walk now waits for the
+# walk in progress and reuses its result.
+_LOAD_LOCKS: dict[str, threading.Lock] = {}
+_LOAD_LOCKS_GUARD = threading.Lock()
+
+
+def _load_lock(key: str) -> threading.Lock:
+    with _LOAD_LOCKS_GUARD:
+        lock = _LOAD_LOCKS.get(key)
+        if lock is None:
+            lock = threading.Lock()
+            _LOAD_LOCKS[key] = lock
+        return lock
+
+
 AUDIT: list[dict] = []
 
 MSTP = {
@@ -197,6 +246,11 @@ def parse_targets(raw: str) -> list[tuple[str, int]]:
 RPM_UNSUPPORTED: set = set()      # devices that answered "no such service"
 
 
+def _addr_key(address) -> str:
+    kind, addr = resolve_address(address)
+    return f"{kind}:{addr}"
+
+
 def link_rpm(address, specs, timeout=4.0):
     kind, addr = resolve_address(address)
     if kind == "mstp":
@@ -206,7 +260,7 @@ def link_rpm(address, specs, timeout=4.0):
     return ip_client.read_property_multiple(addr, specs, timeout=timeout)
 
 
-def read_props(address, obj_type, obj_instance, props, timeout=3.0) -> dict:
+def read_props(address, obj_type, obj_instance, props, timeout=None) -> dict:
     """Read several properties of one object, RPM first and ReadProperty second.
 
     ReadPropertyMultiple is the difference between a 3,000-point controller
@@ -215,15 +269,25 @@ def read_props(address, obj_type, obj_instance, props, timeout=3.0) -> dict:
     given device permanently demotes that device to single reads.  A timeout is
     not treated as "unsupported" -- it is far more often congestion or a lost
     datagram, and demoting on it would slow every later read.
+
+    ``timeout`` defaults to the device's adaptive RTT-derived value: a healthy
+    IP controller converges to a few hundred milliseconds, an MS/TP bus behind
+    a router keeps a much larger one.  A flat three seconds was both too slow
+    on good networks and too short on bad ones.
     """
-    key = f"{resolve_address(address)[0]}:{resolve_address(address)[1]}"
+    kind, addr = resolve_address(address)
+    key = f"{kind}:{addr}"
+    if timeout is None:
+        timeout = inv.timeout_for(key, 1.5)
     wanted = [p if isinstance(p, (tuple, list)) else (p, None) for p in props]
 
     if key not in RPM_UNSUPPORTED:
+        started = time.time()
         try:
             result = link_rpm(address, [(obj_type, obj_instance, wanted)], timeout=timeout)
             entry = result.get((obj_type, obj_instance))
             if entry is not None:
+                inv.record_rtt(key, time.time() - started)
                 values = {}
                 for prop_id, index in wanted:
                     prop_key = prop_id if index is None else (prop_id, index)
@@ -234,10 +298,76 @@ def read_props(address, obj_type, obj_instance, props, timeout=3.0) -> dict:
         except Exception:             # noqa: BLE001 - Reject/Abort/Error
             RPM_UNSUPPORTED.add(key)
 
-    return {
-        prop_key: safe_read(address, obj_type, obj_instance, prop_key[0], prop_key[1])
-        for prop_key in wanted
+    # RPM is unavailable: read the properties in parallel rather than one after
+    # another.  Sequential fallback used to cost 2 s per unsupported property,
+    # which is what made a device summary take half a minute on a B-ASC box.
+    futures = {
+        EXECUTOR.submit(safe_read, address, obj_type, obj_instance, pid, index): (pid, index)
+        for pid, index in wanted
     }
+    values = {}
+    for future in as_completed(futures):
+        values[futures[future]] = future.result()
+    return values
+
+
+def read_many(address, specs, timeout=None) -> dict:
+    """Read many objects in one ReadPropertyMultiple request.
+
+    ``specs`` is ``[(obj_type, obj_instance, [prop, ...]), ...]``.  RPM is a
+    SEQUENCE OF ReadAccessSpecification, so one datagram can carry dozens of
+    objects.  Reading one object per request is what made a 3,000-point
+    controller crawl: the console polls every few seconds, and a request per
+    point saturates the device so hard that nothing else gets through.
+
+    Returns ``{(obj_type, obj_instance): {prop_key: value}}``.  Objects the
+    device did not answer are simply absent from the result.
+    """
+    out = {}
+    if not specs:
+        return out
+    kind, addr = resolve_address(address)
+    key = f"{kind}:{addr}"
+    if timeout is None:
+        timeout = inv.timeout_for(key, 1.5)
+
+    if key not in RPM_UNSUPPORTED:
+        try:
+            result = link_rpm(address, specs, timeout=timeout)
+            for obj_type, obj_instance, props in specs:
+                entry = result.get((obj_type, obj_instance))
+                if entry is None:
+                    continue
+                values = {}
+                for prop in props:
+                    pid, index = prop if isinstance(prop, (tuple, list)) else (prop, None)
+                    prop_key = pid if index is None else (pid, index)
+                    values[prop_key] = entry["properties"].get(prop_key)
+                out[(obj_type, obj_instance)] = values
+            return out
+        except BacnetTimeout:
+            pass                       # congestion, not "unsupported"
+        except Exception:              # noqa: BLE001 - Reject / Abort / Error
+            # A Reject here is often just "that request was too big" (a device
+            # with a 480-byte APDU, or a spec count limit), not "RPM is
+            # unsupported".  Halve the batch and try again before condemning
+            # the device to single reads for the rest of the session.
+            if len(specs) > 4:
+                out.update(read_many(address, specs[:len(specs) // 2], timeout))
+                out.update(read_many(address, specs[len(specs) // 2:], timeout))
+                return out
+            RPM_UNSUPPORTED.add(key)
+
+    futures = {}
+    for obj_type, obj_instance, props in specs:
+        for prop in props:
+            pid, index = prop if isinstance(prop, (tuple, list)) else (prop, None)
+            futures[EXECUTOR.submit(safe_read, address, obj_type, obj_instance,
+                                    pid, index)] = (obj_type, obj_instance, pid, index)
+    for future in as_completed(futures):
+        obj_type, obj_instance, pid, index = futures[future]
+        out.setdefault((obj_type, obj_instance), {})[(pid, index)] = future.result()
+    return out
 
 
 def link_read(address, obj_type, instance, prop, index=None, timeout=2.0):
@@ -275,9 +405,25 @@ def json_safe(value):
     return value
 
 
-def safe_read(address, obj_type, instance, prop, index=None):
+def safe_read(address, obj_type, instance, prop, index=None, timeout=None, retries=1):
+    kind, addr = resolve_address(address)
+    key = f"{kind}:{addr}"
+    if timeout is None:
+        timeout = inv.timeout_for(key, 1.5)
+    started = time.time()
     try:
-        return link_read(address, obj_type, instance, prop, index=index, timeout=2.0)
+        if kind == "mstp":
+            if not mstp_connected():
+                return None
+            value = MSTP["client"].read_property(addr, obj_type, instance, prop,
+                                                 array_index=index, timeout=timeout,
+                                                 retries=retries)
+        else:
+            value = ip_client.read_property(addr, obj_type, instance, prop,
+                                            array_index=index, timeout=timeout,
+                                            retries=retries)
+        inv.record_rtt(key, time.time() - started)
+        return value
     except Exception:
         return None
 
@@ -339,8 +485,19 @@ def read_device_summary(address, iam: dict) -> dict:
         "database_revision": PROPERTIES["database-revision"],
     }
 
-    read = read_props(address, 8, inst, list(props.values()), timeout=4.0)
+    # The summary must never hold up a scan.  A device that answers Who-Is but
+    # ignores ReadProperty (a mis-addressed router, a device still booting, a
+    # firewall dropping unicast) used to add ~14 s per device here -- the
+    # "discovery takes forever" report.  Bound the whole read and fall back to
+    # what the I-Am already told us.  The inner timeout is adaptive, so a
+    # healthy controller answers in tens of milliseconds.
+    try:
+        read = EXECUTOR.submit(read_props, address, 8, inst,
+                               list(props.values()), None).result(timeout=4.0)
+    except Exception:  # noqa: BLE001 - timeout or protocol failure
+        read = {}
     values = {key: read.get(prop) for key, prop in props.items()}
+    readable = any(value is not None for value in values.values())
 
     vendor_id = values.get("vendor_id")
     if vendor_id is None:
@@ -350,11 +507,21 @@ def read_device_summary(address, iam: dict) -> dict:
     segmentation = values.get("segmentation")
 
     kind, addr = resolve_address(address)
+    address_text = addr[0] if kind == "ip" else f"MS/TP {addr}"
+    port = addr[1] if kind == "ip" else 0
+    name = values.get("name") or f"Device-{inst}"
+
+    # Stable identity: the instance is the key, this address is just where the
+    # device is answering today.
+    inv.observe(inst, address_text, port, kind, iam)
+    inv.update_details(inst, name if readable else None,
+                       values.get("model") if readable else None, vendor_id)
+
     return {
         "instance": inst,
-        "name": values.get("name") or f"Device-{inst}",
-        "address": addr[0] if kind == "ip" else f"MS/TP {addr}",
-        "port": addr[1] if kind == "ip" else 0,
+        "name": name,
+        "address": address_text,
+        "port": port,
         "mac": addr if kind == "mstp" else None,
         "transport": kind,
         "vendor": vendor_name,
@@ -372,55 +539,108 @@ def read_device_summary(address, iam: dict) -> dict:
         if isinstance(segmentation, int) else "Unknown",
         "database_revision": values.get("database_revision"),
         "max_apdu_from_iam": iam.get("max_apdu"),
+        "segmentation_from_iam": iam.get("segmentation"),
+        "status": "identified" if readable else "unreadable",
+        "detail": None if readable else
+        "Answered Who-Is but did not answer ReadProperty. Usually a firewall "
+        "dropping unicast UDP 47808, NAT, or a device still booting.",
+        "rtt_ms": round(inv.rtt(_addr_key(address)).last * 1000)
+        if inv.rtt(_addr_key(address)).last else None,
     }
 
 
 def read_object_metadata(address, inst: int, obj_type: int, obj_instance: int) -> dict:
-    wanted = [PROPERTIES["object-name"], PROPERTIES["description"]]
-    if obj_type == 19:
-        wanted.append(PROPERTIES["number-of-states"])
-    values = read_props(address, obj_type, obj_instance, wanted)
+    return read_metadata_batch(address, inst, [(obj_type, obj_instance)])[0]
 
-    name = values.get(PROPERTIES["object-name"])
-    description = values.get(PROPERTIES["description"])
-    state_text = None
-    if obj_type == 19:
-        count = values.get(PROPERTIES["number-of-states"])
-        if isinstance(count, int) and 0 < count <= 64:
-            indices = [(PROPERTIES["state-text"], i) for i in range(1, count + 1)]
-            texts = read_props(address, obj_type, obj_instance, indices)
-            state_text = [texts.get(item) for item in indices]
-    return {
-        "type": obj_type,
-        "type_name": OBJECT_TYPES.get(obj_type, f"Object {obj_type}"),
-        "short": OBJECT_SHORT.get(obj_type, str(obj_type)),
-        "instance": obj_instance,
-        "name": name or f"{OBJECT_SHORT.get(obj_type, obj_type)}-{obj_instance}",
-        "description": description or "",
-        "state_text": state_text,
-        "commandable": obj_type in (1, 2, 4, 5, 14, 19),
-    }
+
+META_BATCH = 32          # objects per ReadPropertyMultiple request
+
+
+def read_metadata_batch(address, inst: int, object_ids) -> list[dict]:
+    """Names and descriptions for many objects, batched into few requests."""
+    object_ids = list(object_ids)
+    out = []
+    for batch in _batches(object_ids, META_BATCH):
+        specs = []
+        for obj_type, obj_instance in batch:
+            props = [PROPERTIES["object-name"], PROPERTIES["description"]]
+            if obj_type == 19:
+                props.append(PROPERTIES["number-of-states"])
+            specs.append((obj_type, obj_instance, props))
+        data = read_many(address, specs)
+
+        # Multistate state text needs a second pass: the count is only known
+        # once the first reply lands.
+        state_specs = []
+        counts = {}
+        for obj_type, obj_instance in batch:
+            values = data.get((obj_type, obj_instance), {})
+            count = values.get(PROPERTIES["number-of-states"])
+            if obj_type == 19 and isinstance(count, int) and 0 < count <= 64:
+                counts[(obj_type, obj_instance)] = count
+                state_specs.append((
+                    obj_type, obj_instance,
+                    [(PROPERTIES["state-text"], i) for i in range(1, count + 1)],
+                ))
+        state_data = read_many(address, state_specs) if state_specs else {}
+
+        for obj_type, obj_instance in batch:
+            values = data.get((obj_type, obj_instance), {})
+            name = values.get(PROPERTIES["object-name"])
+            description = values.get(PROPERTIES["description"])
+            state_text = None
+            if (obj_type, obj_instance) in counts:
+                texts = state_data.get((obj_type, obj_instance), {})
+                state_text = [texts.get((PROPERTIES["state-text"], i))
+                              for i in range(1, counts[(obj_type, obj_instance)] + 1)]
+            out.append({
+                "type": obj_type,
+                "type_name": OBJECT_TYPES.get(obj_type, f"Object {obj_type}"),
+                "short": OBJECT_SHORT.get(obj_type, str(obj_type)),
+                "instance": obj_instance,
+                "name": name or f"{OBJECT_SHORT.get(obj_type, obj_type)}-{obj_instance}",
+                "description": description or "",
+                "state_text": state_text,
+                "commandable": obj_type in (1, 2, 4, 5, 14, 19),
+            })
+    return out
+
+
+LIVE_BATCH = 32          # objects per ReadPropertyMultiple request
+
+
+def read_live_batch(address, objects) -> list[dict]:
+    """Present value, status flags and units for many objects, batched."""
+    objects = list(objects)
+    out = []
+    for batch in _batches(objects, LIVE_BATCH):
+        specs = []
+        for obj in batch:
+            props = [PROPERTIES["present-value"], PROPERTIES["status-flags"]]
+            if obj["type"] in (0, 1, 2):
+                props.append(PROPERTIES["units"])
+            specs.append((obj["type"], obj["instance"], props))
+        data = read_many(address, specs)
+        for obj in batch:
+            values = data.get((obj["type"], obj["instance"]), {})
+            present = values.get(PROPERTIES["present-value"])
+            flags = values.get(PROPERTIES["status-flags"])
+            units_id = (values.get(PROPERTIES["units"])
+                        if obj["type"] in (0, 1, 2) else None)
+            item = dict(obj)
+            item["present_value"] = json_safe(present)
+            item["present_value_display"] = format_value(
+                present, obj["type"], obj.get("state_text"))
+            item["units_id"] = units_id
+            item["units"] = UNITS.get(units_id, f"unit {units_id}") if units_id is not None else ""
+            item["status_flags"] = json_safe(flags)
+            item["status"] = status_from_flags(flags)
+            out.append(item)
+    return out
 
 
 def read_live(address, obj: dict) -> dict:
-    obj_type = obj["type"]
-    obj_instance = obj["instance"]
-    wanted = [PROPERTIES["present-value"], PROPERTIES["status-flags"]]
-    if obj_type in (0, 1, 2):
-        wanted.append(PROPERTIES["units"])
-    values = read_props(address, obj_type, obj_instance, wanted)
-
-    present = values.get(PROPERTIES["present-value"])
-    flags = values.get(PROPERTIES["status-flags"])
-    units_id = values.get(PROPERTIES["units"]) if obj_type in (0, 1, 2) else None
-    obj = dict(obj)
-    obj["present_value"] = json_safe(present)
-    obj["present_value_display"] = format_value(present, obj_type, obj.get("state_text"))
-    obj["units_id"] = units_id
-    obj["units"] = UNITS.get(units_id, f"unit {units_id}") if units_id is not None else ""
-    obj["status_flags"] = json_safe(flags)
-    obj["status"] = status_from_flags(flags)
-    return obj
+    return read_live_batch(address, [obj])[0]
 
 
 MAX_OBJECTS = 20000          # sanity guard, not a product limit
@@ -433,32 +653,47 @@ def _batches(items, size: int):
         yield items[start:start + size]
 
 
-def load_device(address, inst: int, refresh: bool = False) -> dict:
-    kind, addr = resolve_address(address)
-    key = f"{kind}:{addr}/{inst}"
-    if not refresh and key in CACHE:
-        meta = CACHE[key]
+def _walk_device(address, kind: str, addr: str, inst: int) -> dict:
+    """Read a device's whole object list and the metadata for every object."""
+    count = safe_read(address, 8, inst, PROPERTIES["object-list"], 0,
+                      timeout=None, retries=0)
+    whole_list = None
+    if not isinstance(count, int):
+        # Some devices refuse an indexed read of the object list but return the
+        # whole array happily.  Try that before giving up: "did not return an
+        # object list" is the message the console used to show while it sat on
+        # "Loading device..." forever.
+        whole = safe_read(address, 8, inst, PROPERTIES["object-list"], None,
+                          timeout=None, retries=0)
+        if isinstance(whole, list):
+            whole_list = [item for item in whole
+                          if isinstance(item, dict) and "type" in item]
+            count = len(whole_list)
+    if not isinstance(count, int):
+        raise RuntimeError(
+            f"Device {inst} answered Who-Is but not ReadProperty, so its object "
+            "list could not be read. Check that UDP 47808 is not blocked and "
+            "that the device instance is correct.")
+
+    # Devices routinely expose several thousand objects.  Read the whole
+    # list; the only ceiling is a sanity guard against a corrupt count.
+    reported = count
+    count = max(0, min(count, MAX_OBJECTS))
+    truncated = reported > count
+
+    # The object list is the single biggest cost on a large controller.
+    # RPM carries ~32 array indices per request, so 3,000 objects need ~94
+    # round trips instead of 3,000.  Devices that reject RPM keep the old
+    # parallel single-read path, which is what makes that path tolerable.
+    kind_key = f"{kind}:{addr}"
+    if whole_list is not None:
+        object_ids = whole_list[:count]
     else:
-        count = safe_read(address, 8, inst, PROPERTIES["object-list"], 0)
-        if not isinstance(count, int):
-            raise RuntimeError(f"Device {inst} did not return an object list")
-
-        # Devices routinely expose several thousand objects.  Read the whole
-        # list; the only ceiling is a sanity guard against a corrupt count.
-        reported = count
-        count = max(0, min(count, MAX_OBJECTS))
-        truncated = reported > count
-
-        # The object list is the single biggest cost on a large controller.
-        # RPM carries ~32 array indices per request, so 3,000 objects need ~94
-        # round trips instead of 3,000.  Devices that reject RPM keep the old
-        # parallel single-read path, which is what makes that path tolerable.
-        kind_key = f"{kind}:{addr}"
         object_ids = []
         if kind_key not in RPM_UNSUPPORTED:
             for batch in _batches(range(1, count + 1), 32):
                 indices = [(PROPERTIES["object-list"], i) for i in batch]
-                values = read_props(address, 8, inst, indices, timeout=6.0)
+                values = read_props(address, 8, inst, indices, timeout=None)
                 for item in indices:
                     value = values.get(item)
                     if isinstance(value, dict) and "type" in value:
@@ -474,37 +709,67 @@ def load_device(address, inst: int, refresh: bool = False) -> dict:
                     value = future.result()
                     if isinstance(value, dict) and "type" in value:
                         object_ids.append((value["type"], value["instance"]))
-        object_ids.sort(key=lambda item: (item[0], item[1]))
+    object_ids = [(item["type"], item["instance"])
+                  if isinstance(item, dict) else item for item in object_ids]
+    object_ids.sort(key=lambda item: (item[0], item[1]))
 
-        objects = []
-        for batch in _batches(object_ids, 64):
-            meta_futures = {
-                EXECUTOR.submit(read_object_metadata, address, inst, otype, oinst): (otype, oinst)
-                for otype, oinst in batch
-            }
-            for future in as_completed(meta_futures):
+    # Metadata for the whole device, a batch of objects per request.
+    objects = read_metadata_batch(address, inst, object_ids)
+    objects.sort(key=lambda item: (item["type"], item["instance"]))
+
+    return {
+        "objects": objects,
+        "loaded_at": time.time(),
+        "reported_count": reported,
+        "truncated": truncated,
+    }
+
+
+def load_device(address, inst: int, refresh: bool = False) -> dict:
+    kind, addr = resolve_address(address)
+    key = f"{kind}:{addr}/{inst}"
+    # A refresh that lands within a couple of seconds of a completed walk is
+    # almost always a double-click or a poll racing a button press.  Reuse the
+    # result instead of walking the device again.
+    fresh_window = 2.0
+
+    def cached(force: bool):
+        entry = CACHE.get(key)
+        if entry is None:
+            return None
+        if force and time.time() - entry.get("loaded_at", 0) > fresh_window:
+            return None
+        return entry
+
+    meta = cached(refresh)
+    if meta is None:
+        # Serialise the walk per device.  A poll that arrives while the first
+        # walk is still running waits here instead of launching a competing
+        # walk, then picks up the result the first caller cached.
+        with _load_lock(key):
+            meta = cached(refresh)
+            if meta is None:
+                # Circuit breaker: after three consecutive failures the device
+                # is quarantined instead of being re-walked on every poll.  One
+                # dead controller must not cost the operator four seconds every
+                # four seconds for the rest of the session.
+                breaker_key = f"{kind}:{addr}"
+                if not inv.breaker_allows(breaker_key):
+                    state = inv.breaker_state(breaker_key)
+                    raise RuntimeError(
+                        f"Device {inst} is quarantined after {state['fails']} "
+                        "consecutive failed reads. It answered Who-Is but not "
+                        "ReadProperty. Check the firewall, then press Refresh "
+                        "to try again.")
                 try:
-                    objects.append(future.result())
-                except Exception:
-                    continue
-        objects.sort(key=lambda item: (item["type"], item["instance"]))
+                    meta = _walk_device(address, kind, addr, inst)
+                except Exception as exc:
+                    inv.breaker_fail(breaker_key, str(exc))
+                    raise
+                inv.breaker_ok(breaker_key)
+                CACHE[key] = meta
 
-        meta = {
-            "objects": objects,
-            "loaded_at": time.time(),
-            "reported_count": reported,
-            "truncated": truncated,
-        }
-        CACHE[key] = meta
-
-    live_objects = []
-    for batch in _batches(meta["objects"], 64):
-        futures = {EXECUTOR.submit(read_live, address, obj): obj for obj in batch}
-        for future in as_completed(futures):
-            try:
-                live_objects.append(future.result())
-            except Exception:
-                live_objects.append(dict(futures[future]))
+    live_objects = read_live_batch(address, meta["objects"])
     live_objects.sort(key=lambda item: (item["type"], item["instance"]))
 
     points = [o for o in live_objects if o["type"] != 8]
@@ -529,6 +794,423 @@ def load_device(address, inst: int, refresh: bool = False) -> dict:
 def audit(entry: dict):
     AUDIT.append(entry)
     del AUDIT[:-500]
+
+
+# ---------------------------------------------------------------------------
+# Scan engine
+#
+# Discovery is not one action, it is a small pipeline: presence (Who-Is / I-Am,
+# one broadcast, N replies) then depth (Device object + summary, one unicast
+# read per device).  The console used to wait for both before painting a single
+# row, which made a 200-device site feel broken even when it was working.  Now
+# presence returns in a second or two and the depth phase streams into the rows
+# that are already on screen.
+# ---------------------------------------------------------------------------
+import uuid
+
+SCANS: dict[str, dict] = {}
+_SCAN_GUARD = threading.Lock()
+SCAN_POOL = ThreadPoolExecutor(max_workers=8, thread_name_prefix="scan")
+SCAN_KEEP = 8
+SCAN_TTL = 1800.0
+
+STATUS_LABELS = {
+    "probing": "Reading",
+    "identified": "Identified",
+    "unreadable": "Unreadable",
+    "refused": "Refused",
+    "conflict": "Conflict",
+    "silent": "Silent",
+}
+
+
+def _scan_log(job: dict, kind: str, message: str, **extra):
+    entry = {"t": round(time.time() - job["started"], 3), "kind": kind,
+             "message": message}
+    entry.update(extra)
+    job["log"].append(entry)
+    del job["log"][:-400]
+
+
+def _row_key(instance: int, address: str, port: int, transport: str) -> str:
+    return f"{instance}|{transport}:{address}:{port}"
+
+
+def _row_from_iam(iam: dict, transport: str) -> dict:
+    inst = int(iam.get("device_instance"))
+    if transport == "mstp":
+        mac = iam.get("mac")
+        address, port = f"MS/TP {mac}", 0
+    else:
+        raw = iam.get("address")
+        address = raw[0] if isinstance(raw, (tuple, list)) else raw
+        port = iam.get("port", 47808)
+    return {
+        "key": _row_key(inst, address, port, transport),
+        "instance": inst,
+        "name": f"Device-{inst}",
+        "address": address,
+        "port": port,
+        "mac": iam.get("mac") if transport == "mstp" else None,
+        "transport": transport,
+        "vendor": vendor_label(iam.get("vendor_id")),
+        "vendor_id": iam.get("vendor_id"),
+        "model": "\u2014",
+        "firmware": "\u2014",
+        "software": "\u2014",
+        "location": "\u2014",
+        "protocol_version": None,
+        "protocol_revision": None,
+        "system_status": "Unknown",
+        "max_apdu": None,
+        "segmentation": "Unknown",
+        "database_revision": None,
+        "max_apdu_from_iam": iam.get("max_apdu"),
+        "segmentation_from_iam": iam.get("segmentation"),
+        "status": "probing",
+        "detail": "Answered Who-Is. Reading the Device object\u2026",
+        "rtt_ms": None,
+        "drift": None,
+    }
+
+
+def _recount(job: dict) -> None:
+    counts = {"discovered": 0, "identified": 0, "unreadable": 0, "refused": 0,
+              "conflict": 0, "silent": 0, "probing": 0}
+    for row in job["rows"].values():
+        status = row.get("status") or "probing"
+        counts[status] = counts.get(status, 0) + 1
+        if status != "silent":
+            counts["discovered"] += 1
+    job["counts"] = counts
+
+
+def _presence(job: dict, params: dict) -> None:
+    """Phase 1: Who-Is and I-Am, with no per-device reads at all."""
+    timeout = params["timeout"]
+    transport = params["transport"]
+    ranges = params["ranges"]
+    targets = params["targets"]
+    previous = params["previous"]
+
+    if transport == "mstp" or (transport == "auto" and mstp_connected()):
+        if not mstp_connected():
+            raise RuntimeError("MS/TP is not connected")
+        found = MSTP["transport"].who_is(timeout=timeout)
+        used = "mstp"
+        if ranges:
+            found = [iam for iam in found
+                     if instance_in_ranges(iam.get("device_instance"), ranges)]
+    else:
+        iface = params["iface"]
+        if iface:
+            ip_client.set_local_ip(iface)
+        # Unicast Who-Is to every known address first: it re-verifies the
+        # instance <-> address binding without disturbing the broadcast domain,
+        # and it is the cheap half of an incremental scan.  The broadcast pass
+        # still runs, for devices that are new or have moved.
+        known = [tuple(t) for t in inv.known_targets()] if params["reverify"] else []
+        explicit = list(targets)
+        for item in known:
+            if item not in explicit:
+                explicit.append(item)
+        found = ip_client.who_is(targets=explicit or None, ranges=ranges,
+                                 timeout=timeout, broadcasts=params["broadcasts"] or None)
+        used = "ip"
+        if not found and iface and not targets:
+            ip_client.set_local_ip("")
+            found = ip_client.who_is(targets=None, ranges=ranges, timeout=timeout,
+                                     broadcasts=params["broadcasts"] or None)
+        if ranges:
+            found = [iam for iam in found
+                     if instance_in_ranges(iam.get("device_instance"), ranges)]
+
+    job["transport"] = used
+    job["phase"] = "reading"
+
+    for iam in found:
+        row = _row_from_iam(iam, used)
+        existing = job["rows"].get(row["key"])
+        if existing:
+            continue
+        # Same instance from a second address is a duplicate identity -- a real
+        # commissioning fault, and never something to overwrite silently.
+        clash = next((other for other in job["rows"].values()
+                      if other["instance"] == row["instance"]
+                      and other["key"] != row["key"]), None)
+        if clash:
+            row["status"] = "conflict"
+            row["detail"] = (f"Device instance {row['instance']} is answering from "
+                             f"two addresses: {clash['address']} and {row['address']}. "
+                             "One of them is misconfigured.")
+            clash["status"] = "conflict"
+            clash["detail"] = row["detail"]
+            _scan_log(job, "conflict",
+                      f"Instance {row['instance']} answered from two addresses",
+                      instance=row["instance"])
+        elif row["instance"] not in previous:
+            row["drift"] = "new"
+        else:
+            prior = inv.describe(row["instance"])
+            old = [b["address"] for b in prior.get("bindings", []) if b["transport"] == "ip"]
+            if old and row["transport"] == "ip" and old[-1] != row["address"]:
+                row["drift"] = "moved"
+                row["detail"] = f"Moved from {old[-1]} to {row['address']}."
+        job["rows"][row["key"]] = row
+        _scan_log(job, "iam",
+                  f"I-Am {row['instance']} from {row['address']}"
+                  + (f" ({row['vendor']})" if row["vendor"] != "Unknown" else ""),
+                  instance=row["instance"])
+
+    # Drift, the other direction: devices we knew about that stayed silent.
+    if params["report_missing"] and not ranges and not targets:
+        for instance in sorted(previous):
+            if any(row["instance"] == instance for row in job["rows"].values()):
+                continue
+            record = inv.describe(instance)
+            binding = next((b for b in reversed(record.get("bindings", []))
+                            if b["transport"] == "ip"), None)
+            if not binding:
+                continue
+            job["rows"][f"{instance}|missing"] = {
+                "key": f"{instance}|missing",
+                "instance": instance,
+                "name": record.get("name") or f"Device-{instance}",
+                "address": binding["address"],
+                "port": binding["port"],
+                "mac": None,
+                "transport": "ip",
+                "vendor": vendor_label(record.get("vendor_id")),
+                "vendor_id": record.get("vendor_id"),
+                "model": record.get("model") or "\u2014",
+                "firmware": "\u2014", "software": "\u2014", "location": "\u2014",
+                "protocol_version": None, "protocol_revision": None,
+                "system_status": "Unknown", "max_apdu": None,
+                "segmentation": "Unknown", "database_revision": None,
+                "max_apdu_from_iam": None, "segmentation_from_iam": None,
+                "status": "silent",
+                "detail": ("Seen on a previous scan but did not answer this one. "
+                           "Powered down, off the network, or behind a router."),
+                "rtt_ms": None,
+                "drift": "missing",
+            }
+            _scan_log(job, "silent", f"{instance} did not answer this scan",
+                      instance=instance)
+
+    job["total"] = sum(1 for row in job["rows"].values()
+                       if row["status"] == "probing")
+    _recount(job)
+    job["presence_ms"] = round((time.time() - job["started"]) * 1000)
+    _scan_log(job, "phase",
+              f"Presence complete in {job['presence_ms']} ms: "
+              f"{job['counts']['discovered']} device(s) answered")
+
+
+def _enrich(job: dict, params: dict) -> None:
+    """Phase 2: read the Device object for each row, streaming as we go."""
+    pending = [row for row in list(job["rows"].values())
+               if row["status"] == "probing"]
+    done = 0
+
+    def work(row):
+        if job["cancelled"]:
+            return row, None, "cancelled"
+        if row["transport"] == "mstp":
+            address = row["mac"]
+        else:
+            address = (row["address"], row["port"])
+        iam = {"device_instance": row["instance"],
+               "address": row["address"], "port": row["port"],
+               "vendor_id": row.get("vendor_id"),
+               "max_apdu": row.get("max_apdu_from_iam"),
+               "segmentation": row.get("segmentation_from_iam"),
+               "mac": row.get("mac")}
+        started = time.time()
+        try:
+            summary = read_device_summary(address, iam)
+            return row, summary, None
+        except Exception as exc:  # noqa: BLE001
+            return row, None, str(exc)
+
+    futures = {SCAN_POOL.submit(work, row): row for row in pending}
+    for future in as_completed(futures):
+        row, summary, error = future.result()
+        done += 1
+        if error == "cancelled":
+            continue
+        if summary:
+            for field, value in summary.items():
+                if field in ("status", "detail"):
+                    continue
+                row[field] = value
+            row["status"] = summary.get("status", "identified")
+            row["detail"] = summary.get("detail")
+            _scan_log(job, "read",
+                      f"{row['instance']} {row['name']} \u2014 "
+                      f"{row['status']} in {round((time.time() - job['started']) * 1000)} ms",
+                      instance=row["instance"])
+        else:
+            row["status"] = "refused" if error and (
+                "reject" in error.lower() or "abort" in error.lower()
+                or "error" in error.lower()) else "unreadable"
+            row["detail"] = error or "The device did not answer the summary read."
+            _scan_log(job, "error", f"{row['instance']} \u2014 {row['status']}: {error}",
+                      instance=row["instance"])
+        job["completed"] = done
+        _recount(job)
+
+    job["completed"] = done
+    _recount(job)
+    if job["cancelled"]:
+        job["phase"] = "cancelled"
+        _scan_log(job, "phase", f"Cancelled after {done} of {len(pending)} devices")
+    else:
+        job["phase"] = "done"
+        _scan_log(job, "phase",
+                  f"Complete: {job['counts']['identified']} identified, "
+                  f"{job['counts']['unreadable']} unreadable, "
+                  f"{job['counts']['conflict']} conflicts, "
+                  f"{job['counts']['silent']} silent")
+    job["finished"] = time.time()
+    inv.save()
+
+
+def _prune_scans() -> None:
+    now = time.time()
+    with _SCAN_GUARD:
+        stale = [sid for sid, job in SCANS.items()
+                 if job.get("finished") and now - job["finished"] > SCAN_TTL]
+        for sid in stale:
+            SCANS.pop(sid, None)
+        if len(SCANS) > SCAN_KEEP:
+            ordered = sorted(SCANS.values(), key=lambda job: job["started"])
+            for job in ordered[:-SCAN_KEEP]:
+                if job.get("finished"):
+                    SCANS.pop(job["id"], None)
+
+
+def start_scan(params: dict) -> dict:
+    """Run phase 1 synchronously, then hand phase 2 to a background thread."""
+    _prune_scans()
+    job = {
+        "id": uuid.uuid4().hex[:12],
+        "started": time.time(),
+        "finished": None,
+        "phase": "presence",
+        "cancelled": False,
+        "rows": {},
+        "log": [],
+        "counts": {},
+        "total": 0,
+        "completed": 0,
+        "presence_ms": None,
+        "transport": params["transport"],
+        "error": None,
+    }
+    with _SCAN_GUARD:
+        SCANS[job["id"]] = job
+    try:
+        _presence(job, params)
+    except Exception as exc:  # noqa: BLE001 - a failed scan is a result, not a crash
+        job["phase"] = "failed"
+        job["error"] = str(exc)
+        job["finished"] = time.time()
+        _scan_log(job, "error", str(exc))
+        return job
+    threading.Thread(target=_enrich, args=(job, params), daemon=True,
+                     name=f"scan-{job['id']}").start()
+    return job
+
+
+def scan_payload(job: dict, log_tail: int = 60) -> dict:
+    rows = sorted(job["rows"].values(),
+                  key=lambda row: (row["instance"], row["address"]))
+    return {
+        "id": job["id"],
+        "phase": job["phase"],
+        "done": job["phase"] in ("done", "cancelled", "failed"),
+        "cancelled": job["cancelled"],
+        "error": job["error"],
+        "transport": job["transport"],
+        "elapsed_ms": round((time.time() - job["started"]) * 1000),
+        "presence_ms": job["presence_ms"],
+        "total": job["total"],
+        "completed": job["completed"],
+        "counts": job["counts"],
+        "devices": rows,
+        "log": job["log"][-log_tail:],
+    }
+
+
+def _scan_params(source) -> dict:
+    raw_ranges = (source.get("instances") or "").strip()
+    ranges = parse_instance_ranges(raw_ranges)
+    if raw_ranges and not ranges:
+        raise ValueError(f"'{raw_ranges}' is not a device ID or range. "
+                         "Use 1001 or 1001-1050.")
+    broadcasts = [addr.strip() for addr in (source.get("broadcasts") or "").split(",")
+                  if addr.strip()]
+    return {
+        "timeout": min(max(float(source.get("timeout", 3)), 1.0), 15.0),
+        "transport": source.get("transport", "auto"),
+        "ranges": ranges,
+        "targets": parse_targets(source.get("targets", "")),
+        "iface": (source.get("iface") or "").strip(),
+        "broadcasts": broadcasts,
+        "reverify": source.get("reverify", "1") not in ("0", "false", "no"),
+        "report_missing": source.get("missing", "1") not in ("0", "false", "no"),
+        "previous": set(inv.known_instances()),
+    }
+
+
+@app.route("/api/scan/start", methods=["POST", "GET"])
+def api_scan_start():
+    source = request.get_json(silent=True) or request.args
+    try:
+        params = _scan_params(source)
+    except (ValueError, TypeError) as exc:
+        return jsonify({"error": str(exc)}), 400
+    job = start_scan(params)
+    if job["phase"] == "failed":
+        return jsonify({"error": job["error"], "scan_id": job["id"]}), 502
+    return jsonify(scan_payload(job))
+
+
+@app.route("/api/scan/status")
+def api_scan_status():
+    scan_id = request.args.get("id", "")
+    with _SCAN_GUARD:
+        job = SCANS.get(scan_id)
+    if job is None:
+        return jsonify({"error": "unknown scan"}), 404
+    return jsonify(scan_payload(job))
+
+
+@app.route("/api/scan/cancel", methods=["POST"])
+def api_scan_cancel():
+    body = request.get_json(silent=True) or {}
+    scan_id = body.get("id") or request.args.get("id", "")
+    with _SCAN_GUARD:
+        job = SCANS.get(scan_id)
+    if job is None:
+        return jsonify({"error": "unknown scan"}), 404
+    job["cancelled"] = True
+    _scan_log(job, "phase", "Cancel requested \u2014 keeping completed results")
+    return jsonify(scan_payload(job))
+
+
+@app.route("/api/inventory")
+def api_inventory():
+    """The persisted identity registry, with address history per device."""
+    devices = []
+    for instance in inv.known_instances():
+        record = inv.describe(instance)
+        record["rtt"] = inv.rtt_snapshot(f"ip:{record['bindings'][-1]['address']}:"
+                                         f"{record['bindings'][-1]['port']}"
+                                         if record.get("bindings") else "")
+        devices.append(record)
+    return jsonify({"devices": devices, "count": len(devices),
+                    "path": os.path.join(_data_dir(), "inventory.json")})
 
 
 # ---------------------------------------------------------------------------
@@ -689,7 +1371,11 @@ def api_discover():
             for iam in found
         ]
 
-    CACHE.clear()
+    # Do NOT wipe the object-list cache on every scan.  A rescan only refreshes
+    # the device list; throwing away every cached object list meant that
+    # clicking a device straight after a scan re-walked the whole controller,
+    # which is the slowest thing the tool does.  Live values are always re-read,
+    # and the Refresh button forces a fresh walk when the object list changes.
     devices = []
     futures = {
         EXECUTOR.submit(read_device_summary, addr, iam): iam

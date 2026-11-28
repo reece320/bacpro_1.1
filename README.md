@@ -202,6 +202,123 @@ the console showed blank names, vendors and firmware. Both now match bacpypes3 b
 byte, and the test suite stands up a live bacpypes3 device to prove discovery and RPM
 work against a stack that is not ours.
 
+### Speed and the "Loading device…" hang (1.2.4)
+
+Once discovery worked, two new complaints arrived: a scan felt slow, and a discovered
+device sat on "Loading device…" without ever showing its object list.
+
+**Discovery was slow for two reasons.** The Who-Is loop always ran to the full timeout,
+even when every device had already answered within 300 ms — a 3-second scan took exactly
+3.01 seconds, and an 8-second scan took 8. It now ends once at least one I-Am has arrived
+and nothing new has come in for a short settling window (0.35–0.7 s), while still waiting
+out the full timeout when nothing answers, because "no reply yet" is not "no devices". A
+scan that finds something now returns in about a second.
+
+The other reason was per-device enrichment. After the scan, bacpro reads thirteen
+properties from every device to fill in the vendor, model, firmware and status columns. A
+device that answers Who-Is but ignores ReadProperty — a router with the wrong device
+instance, a controller still booting, a firewall dropping unicast — used to add about
+fourteen seconds to the scan while those reads timed out and then fell back to
+single-property reads. That read is now bounded to four seconds, after which the console
+uses the vendor and APDU size from the I-Am and moves on.
+
+**"Loading device…" was a request storm.** The object list was read one array index per
+request, then each object's name and description one property at a time, then its present
+value one property at a time. A 3,000-point controller meant roughly 9,000 round trips,
+and the console polls every four seconds — so a second full walk started while the first
+was still running, and the two competed for the same device's request queue. Neither
+finished and the page never left "Loading device…".
+
+Three changes fix that. ReadPropertyMultiple is a SEQUENCE OF ReadAccessSpecification, so
+one datagram can carry dozens of objects: the object list, the metadata pass and the live
+poll now each batch 32 objects per request, turning ~9,000 requests into ~280. A
+per-device lock means a poll that arrives mid-walk waits for the walk in progress and
+reuses its result instead of starting a competing one. And the RPM-unsupported fallback
+now reads properties in parallel rather than one after another, which is what made a
+B-ASC device (no RPM support) take half a minute just for its summary.
+
+Measured against a real bacpypes3 controller with 200 analog inputs: a cold load is 0.16 s
+and 21 RPM requests (was 0.3 s and 201), a poll is 0.09 s and 7 requests (was 201), and
+four simultaneous cold polls share a single walk and all return in 0.36 s.
+
+**The console also tells you what is happening.** The loading panel counts elapsed seconds
+and says so when a controller is taking a while. A failed load now keeps the device
+selected and shows a "Could not load device" page with the reason and a **Try again**
+button, instead of silently dropping back to the empty screen. A failed *refresh* keeps the
+data already on screen rather than blanking it, and backs off for twenty seconds so a dead
+device cannot make the page flicker between loading and error.
+
+One more latent bug was found while testing this: the simulator's own I-Am used the wrong
+context tags (`0x09` is tag 0, not tag 1), so its max-APDU and segmentation fields were
+being misread. It now emits the standard form and the tests assert the decoded fields, not
+just the device instance.
+
+### The inventory pipeline: two-phase discovery (1.3.0)
+
+1.2.4 made discovery *work* and made a single device load quickly. 1.3.0 changes what a
+scan *is*, because "fast" and "correct" are different problems once a site has hundreds of
+controllers.
+
+**Rows first, detail second.** The old scan was one blocking request: Who-Is, then read
+every device's Device object, then return the whole list. On a 400-device site that meant
+the operator watched a spinner for a minute with nothing to look at. A scan is now a job
+with two phases. Phase 1 is presence only — Who-Is, collect I-Ams, return — and it
+completes in about a second. Every device that answered appears immediately as a row with
+its instance, address, vendor id and advertised APDU size. Phase 2 reads each Device
+object in a background pool of eight workers and streams the result into the row that is
+already on screen. The console polls the job every 800 ms and patches rows in place, so a
+device turns from *Reading…* to *identified* without the list ever rebuilding or losing
+scroll position or selection.
+
+**A device is its instance, not its IP address.** Addresses move: DHCP leases roll, a
+controller is re-addressed, a router changes which subnet a device appears on. Keying rows
+on `address:port` meant a re-scan produced a second row for the same controller and lost
+the operator's place. The identity registry now keys on device instance and stores the
+address as a *binding* with first-seen/last-seen history (the last ten are kept). Re-scan
+after a lease change and the row stays put, marked `moved`, with the old address in its
+tooltip. The registry persists to `inventory.json` in the platform data directory, so a
+restart does not forget the site.
+
+**Status is layered, not binary.** "Found" hid four different failures. A row now carries
+one of `identified` (answered and read), `unreadable` (answered Who-Is but not
+ReadProperty — firewall, NAT, or still booting), `refused` (answered with a protocol
+error), `conflict` (the same instance answering from two addresses), `silent` (known from
+a previous scan, absent now) or `probing`. Each non-green row carries a sentence explaining
+what to check, and the sidebar dot is coloured to match. A summary strip counts them live:
+*412 discovered · 388 read · 17 timeouts · 5 conflicts · 2 refused*.
+
+**Timeouts adapt per device.** A fixed 1.5 s timeout is wrong in both directions: too slow
+for a device answering in 4 ms, too short for one behind a slow router. Each device now has
+a rolling p95 of its own successful round trips, and its timeout is `p95 × 3`, floored at
+250 ms and capped at 5 s. Fast devices are polled fast; slow ones are not declared dead
+early.
+
+**A broken device cannot slow the scan.** Three consecutive failures open a per-device
+circuit breaker for two minutes. The device is quarantined with the reason recorded, the
+rest of the scan continues at full speed, and pressing Refresh is the explicit retry. This
+is what stops one dead controller from adding fourteen seconds to every scan.
+
+**Re-verification is unicast.** A repeat scan sends Who-Is directly to every address the
+registry already knows, and only broadcasts for devices that are new or have moved. That
+keeps the broadcast domain quiet on a live job and makes an incremental scan cheap.
+
+**The table is virtualised.** A 20,000-point controller used to mean 20,000 DOM rows and a
+table that stuttered on every scroll. The point table now renders only the rows inside the
+viewport plus a small overscan, with fixed-height spacers standing in for the rest: 201
+points and 20,000 points both keep about twenty rows in the DOM, and scrolling is a
+constant-cost repaint.
+
+**Modbus discovery identifies what it finds.** A unit sweep used to send one read per unit
+id and report a bare number. Each unit is now probed with a single pipelined burst —
+Read Device Identification (FC 43/14), holding registers, input registers and coils, sent
+together on one TCP connection and matched back by transaction id — so a unit costs one
+round trip instead of four and a silent unit costs one timeout instead of four. Results
+carry the vendor, product code and revision where the slave supports FC 43/14, and the
+exception codes are read properly: `0x0B` (gateway target failed to respond) means the unit
+is absent, `0x0A` (gateway path unavailable) is a gateway fault worth showing, and `0x06`
+(slave busy) means the device exists and should be backed off, not written off. All 247
+unit ids sweep in about two seconds at 32-way concurrency.
+
 ### How the Who-Is actually leaves the laptop
 
 Discovery is a two-socket job, and getting this wrong is the single most common reason
@@ -494,12 +611,16 @@ both ends.
 
 ### What is online
 
-**Unit scan** walks a range of unit IDs (1–247) and asks each one for a single register
-or coil. A slave that answers — even with an exception such as *illegal data address* —
-is online; silence means nothing is at that address. TCP scans run in parallel with one
-short-lived connection per worker, so a scan of 247 units finishes in seconds without
-upsetting a gateway. Results list the unit ID, the round-trip time, and whether the answer
-was data or an exception.
+**Unit scan** walks a range of unit IDs (1–247). Each unit gets one pipelined burst on a
+single TCP connection — Read Device Identification (FC 43/14), holding registers, input
+registers and coils — with the replies matched back by MBAP transaction id. A unit
+therefore costs one round trip rather than four, and a unit that is not there costs one
+timeout rather than four. Results show the unit ID, its vendor, product code and revision
+where the slave supports FC 43/14, the round-trip time, and its status. Exception codes are
+read as meaning, not as failure: `0x0B` *gateway target failed to respond* means the unit
+is absent, `0x0A` *gateway path unavailable* is a gateway fault, and `0x06` *slave busy*
+means the unit exists and should be retried later. All 247 IDs sweep in about two seconds
+at 32-way concurrency. RTU sweeps are sequential, because the bus is.
 
 ### Registers
 
@@ -689,13 +810,13 @@ touching the UI.
 ```bash
 python test_protocol.py     # 31 passed, 0 failed
 python test_mstp.py         # 24 passed, 0 failed
-python test_bbmd.py         # 13 passed, 0 failed
+python test_bbmd.py         # 19 passed, 0 failed
 python test_modbus.py       # 54 passed, 0 failed
 python test_modbus_api.py   # 43 passed, 0 failed
-python test_discovery.py    # 90 passed, 0 failed
+python test_discovery.py    # 97 passed, 0 failed
 ```
 
-255 checks in total. The MS/TP test runs against an in-process loopback slave, so it needs
+268 checks in total. The MS/TP test runs against an in-process loopback slave, so it needs
 no serial hardware: real frame encoding, CRC validation, token passing, Who-Is,
 ReadProperty, WriteProperty, priority-array readback, and relinquish.
 

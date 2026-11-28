@@ -200,7 +200,7 @@ button { cursor: pointer; }
 }
 .device-card.active .device-icon { background: var(--navy-700); color: #fff; }
 .device-name { font-weight: 650; font-size: 12.5px; display: flex; align-items: center; gap: 6px; }
-.device-sub { font-size: 10.5px; color: var(--ink-3); margin-top: 1px; }
+.device-sub { display: block; font-size: 10.5px; color: var(--ink-3); margin-top: 1px; }
 .device-inst { font-family: var(--mono); font-size: 10px; color: var(--ink-3); }
 .online-dot { width: 6px; height: 6px; border-radius: 50%; background: var(--green); }
 .sidebar-foot {
@@ -529,3 +529,99 @@ table.reg.traffic td.err { color: var(--red-dark); font-weight: 600; font-family
 }
 .iface-note.pinned { color: var(--teal); font-weight: 500; }
 
+
+/* ---------------------------------------------------------------- scan strip */
+.scan-strip {
+  display: flex; flex-wrap: wrap; gap: 4px 6px; align-items: center;
+  padding: 8px 12px 2px;
+}
+.scan-chip {
+  display: inline-flex; align-items: baseline; gap: 4px;
+  padding: 2px 7px; border-radius: 999px; font-size: 10.5px;
+  background: #eef3f7; color: #52616f; letter-spacing: .01em;
+}
+.scan-chip b { font-size: 11.5px; font-weight: 700; color: #2c3a47; }
+.scan-chip.ok { background: #e6f6ee; color: #1f7a4d; }
+.scan-chip.ok b { color: #14603a; }
+.scan-chip.warn { background: #fdf3e2; color: #8a5a12; }
+.scan-chip.warn b { color: #6d460c; }
+.scan-chip.bad { background: #fdecec; color: #a33a3a; }
+.scan-chip.bad b { color: #8c2626; }
+.scan-strip .link-btn { margin-left: auto; font-size: 10.5px; }
+
+.log-toggle {
+  display: flex; align-items: center; gap: 6px; width: calc(100% - 24px);
+  margin: 6px 12px 0; padding: 5px 8px; border: 0; border-radius: 6px;
+  background: transparent; color: #6b7c8c; font-size: 10.5px; cursor: pointer;
+  font-family: inherit; text-align: left;
+}
+.log-toggle:hover { background: #eef3f7; color: #2c3a47; }
+.log-toggle .ico { width: 12px; height: 12px; }
+.scan-log {
+  margin: 2px 12px 8px; max-height: 148px; overflow-y: auto;
+  border: 1px solid #e2e9ef; border-radius: 7px; background: #fbfcfd;
+  font-family: ui-monospace, "SF Mono", Menlo, Consolas, monospace;
+  font-size: 10px; line-height: 1.55; padding: 5px 7px;
+}
+.scan-log .row { display: flex; gap: 6px; white-space: nowrap; }
+.scan-log .t { color: #9aa9b6; min-width: 40px; text-align: right; }
+.scan-log .k { min-width: 46px; text-transform: uppercase; letter-spacing: .04em; }
+.scan-log .k.iam { color: #2c6fb5; }
+.scan-log .k.read { color: #1f7a4d; }
+.scan-log .k.error { color: #a33a3a; }
+.scan-log .k.conflict { color: #a33a3a; font-weight: 700; }
+.scan-log .k.silent { color: #8a5a12; }
+.scan-log .k.phase { color: #6b5aa8; }
+.scan-log .m { color: #46586a; overflow: hidden; text-overflow: ellipsis; }
+
+/* device row status */
+.device-card .online-dot.bad { background: #d9534f; box-shadow: 0 0 0 3px #fdecec; }
+.device-card .online-dot.warn { background: #e0a03a; box-shadow: 0 0 0 3px #fdf3e2; }
+.device-card .online-dot.mute { background: #9aa9b6; box-shadow: 0 0 0 3px #eef3f7; }
+.device-card .drift-badge {
+  font-size: 9px; text-transform: uppercase; letter-spacing: .05em;
+  padding: 1px 4px; border-radius: 3px; margin-left: 5px;
+  background: #e8eefc; color: #3a5bb5;
+}
+.device-card .drift-badge.missing { background: #f4f0e6; color: #8a5a12; }
+
+/* Compact summary strip: five counters must fit a 240 px rail without
+   spilling onto a third line, so they lay out as a tight 3-column grid. */
+.scan-strip { display: grid; grid-template-columns: repeat(3, minmax(0, 1fr)); gap: 4px; }
+.scan-strip .scan-chip { justify-content: center; padding: 3px 5px; font-size: 10px; }
+.scan-strip .scan-chip b { font-size: 10.5px; }
+.scan-strip #scanCancel { grid-column: 1 / -1; justify-self: start; margin-top: 2px; }
+.device-card .device-flag {
+  display: block; width: fit-content; margin: 3px 0 0; padding: 0 4px; border-radius: 3px;
+  font-size: 9px; font-weight: 600; letter-spacing: .02em; text-transform: uppercase;
+  background: #fdecea; color: #a11a12; vertical-align: 1px;
+}
+.device-card .device-flag.probing { background: #fdf3e2; color: #8a5a12; }
+.device-card .device-flag.silent { background: #eef1f4; color: #6b7a88; }
+
+/* Virtualised point table: the scroller owns the scrollbar, the footer stays
+   pinned, and every row is exactly ROW_H tall so offsets are pure arithmetic. */
+.table-wrap.card {
+  display: flex; flex-direction: column; overflow: hidden;
+  height: calc(100dvh - 340px); min-height: 320px;
+}
+.table-wrap.card .table-scroll { flex: 1 1 auto; min-height: 0; overflow: auto; }
+.table-wrap.card .table-foot { flex: 0 0 auto; border-top: 1px solid var(--line-2); background: #fff; }
+table.points tbody tr.vrow { height: 42px; }
+table.points tbody tr.vrow td { height: 42px; box-sizing: border-box; padding: 4px 10px; overflow: hidden; }
+table.points tbody tr.vrow .point-name,
+table.points tbody tr.vrow .point-desc { white-space: nowrap; overflow: hidden; text-overflow: ellipsis; max-width: 420px; }
+table.points tbody tr.vspacer td { padding: 0 !important; border: 0 !important; background: #fff; }
+
+/* Modbus unit-scan result rows: identification first, status only when it is
+   not plain "online", so a healthy sweep stays quiet. */
+.scan-item .scan-name { overflow: hidden; text-overflow: ellipsis; white-space: nowrap; }
+.mod-flag {
+  display: inline-block; margin-left: 6px; padding: 0 5px; border-radius: 3px;
+  font-size: 9px; font-weight: 700; text-transform: uppercase; letter-spacing: .03em;
+  background: #fdecea; color: #a11a12;
+}
+.mod-flag.busy { background: #fdf3e2; color: #8a5a12; }
+.mod-flag.gateway-fault { background: #f3e8fd; color: #6b2fa0; }
+.scan-chip.mute { background: #eef1f4; color: #6b7a88; }
+.scan-chip.mute b { color: #55636f; }

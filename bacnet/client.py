@@ -1036,14 +1036,34 @@ class BacnetClient:
         # UDP broadcast is lossy and devices are slow to answer a cold Who-Is.
         # Every mainstream tool repeats the request; three bursts over the
         # timeout window is what turns "found 0" into "found 12" on a busy VLAN.
+        #
+        # But a scan must not sit out the whole timeout once the network has
+        # gone quiet: that is what made a 5-second scan feel like a hang even
+        # when a dozen devices had already answered.  Once at least one I-Am has
+        # arrived and nothing new has come in for a short settling window, the
+        # scan ends.  The full timeout is still honoured when nothing answers,
+        # because "no reply yet" is not the same as "no devices".
         burst()
-        deadline = time.time() + timeout
+        start = time.time()
+        deadline = start + timeout
+        quiet = min(0.7, max(0.35, timeout / 4.0))
+        settle = min(1.0, timeout)
         next_burst = time.time() + max(0.4, timeout / 3.0)
+        seen = 0
+        last_change = start
         while time.time() < deadline:
             time.sleep(0.05)
-            if time.time() >= next_burst and time.time() < deadline - 0.15:
+            with self._iam_lock:
+                current = len(self._iams)
+            if current != seen:
+                seen = current
+                last_change = time.time()
+            now = time.time()
+            if seen and now - last_change >= quiet and now - start >= settle:
+                break
+            if now >= next_burst and now < deadline - 0.15:
                 burst()
-                next_burst = time.time() + max(0.4, timeout / 3.0)
+                next_burst = now + max(0.4, timeout / 3.0)
 
         with self._iam_lock:
             records = list(self._iams)

@@ -29,6 +29,24 @@ class UnitData:
         self.discrete = [0] * discrete
         self.holding = [0] * holding
         self.input = [0] * input_regs
+        # Device Identification (FC 43/14) -- what a real gateway or drive
+        # reports so a sweep can say "ABB ACH550" instead of "unit 7".
+        self.vendor_name = "bacpro"
+        self.product_code = "SIM-%03d" % (int(unit) & 0xFFF)
+        self.revision = "1.3.0"
+        self.product_name = "bacpro Modbus Simulator"
+        self.model_name = "SIM-1000"
+        self.vendor_url = "https://example.invalid/bacpro"
+
+    def identity_objects(self) -> dict:
+        return {
+            0x00: self.vendor_name,
+            0x01: self.product_code,
+            0x02: self.revision,
+            0x03: self.vendor_url,
+            0x04: self.product_name,
+            0x05: self.model_name,
+        }
 
     def seed(self):
         """Populate plausible values so the viewer has something to show."""
@@ -119,6 +137,30 @@ class SlaveCore:
             body = b"".join(struct.pack(">H", source[start + i] & 0xFFFF)
                             for i in range(count))
             return bytes([function, len(body)]) + body
+
+        if function == mc.FC_READ_DEVICE_IDENTIFICATION:
+            if len(pdu) < 4:
+                raise mc.ModbusException(function, 0x03)
+            mei, read_code, object_id = pdu[1], pdu[2], pdu[3]
+            if mei != mc.MEI_READ_DEVICE_ID:
+                raise mc.ModbusException(function, 0x01)
+            objects = data.identity_objects()
+            if read_code == 4:
+                if object_id not in objects:
+                    raise mc.ModbusException(function, 0x02)
+                selected = [(object_id, objects[object_id])]
+            elif read_code == 1:
+                selected = [(k, objects[k]) for k in (0x00, 0x01, 0x02)]
+            elif read_code in (2, 3):
+                selected = sorted(objects.items())
+            else:
+                raise mc.ModbusException(function, 0x03)
+            body = bytearray([function, mc.MEI_READ_DEVICE_ID, read_code,
+                              0x81, 0x00, 0x00, len(selected)])
+            for obj_id, value in selected:
+                raw = str(value).encode("utf-8")[:245]
+                body += bytes([obj_id, len(raw)]) + raw
+            return bytes(body)
 
         if function == mc.FC_WRITE_SINGLE_COIL:
             address, value = struct.unpack(">HH", pdu[1:5])

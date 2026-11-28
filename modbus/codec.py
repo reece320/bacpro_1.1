@@ -20,6 +20,7 @@ FC_WRITE_SINGLE_COIL = 0x05
 FC_WRITE_SINGLE_REGISTER = 0x06
 FC_WRITE_MULTIPLE_COILS = 0x0F
 FC_WRITE_MULTIPLE_REGISTERS = 0x10
+FC_READ_DEVICE_IDENTIFICATION = 0x2B
 
 FUNCTION_NAMES = {
     FC_READ_COILS: "Read Coils",
@@ -30,6 +31,7 @@ FUNCTION_NAMES = {
     FC_WRITE_SINGLE_REGISTER: "Write Single Register",
     FC_WRITE_MULTIPLE_COILS: "Write Multiple Coils",
     FC_WRITE_MULTIPLE_REGISTERS: "Write Multiple Registers",
+    FC_READ_DEVICE_IDENTIFICATION: "Read Device Identification",
 }
 
 EXCEPTION_CODES = {
@@ -226,6 +228,70 @@ def parse_response(pdu: bytes):
         return {"address": address, "value": value}
 
     raise ModbusError(f"unexpected function code {function:#04x}")
+
+
+# ---------------------------------------------------------------------------
+# Read Device Identification (function 43 / MEI 14)
+# ---------------------------------------------------------------------------
+MEI_READ_DEVICE_ID = 0x0E
+
+DEVICE_ID_OBJECTS = {
+    0x00: "VendorName",
+    0x01: "ProductCode",
+    0x02: "MajorMinorRevision",
+    0x03: "VendorUrl",
+    0x04: "ProductName",
+    0x05: "ModelName",
+    0x06: "UserApplicationName",
+}
+
+
+def build_device_id_request(read_code: int = 1, object_id: int = 0,
+                            mei: int = MEI_READ_DEVICE_ID) -> bytes:
+    """Build a Read Device Identification request PDU.
+
+    ``read_code`` 1 asks for the basic identification triplet (vendor, product
+    code, revision); 2 adds the regular set; 3 adds extended objects; 4 asks
+    for one specific object id.
+    """
+    return struct.pack(">BBBB", FC_READ_DEVICE_IDENTIFICATION, mei,
+                       int(read_code) & 0xFF, int(object_id) & 0xFF)
+
+
+def parse_device_id_response(pdu: bytes) -> dict:
+    """Decode a Read Device Identification response PDU.
+
+    Returns ``{"conformity", "more", "next_object", "objects": {id: str}}``.
+    """
+    if not pdu or pdu[0] != FC_READ_DEVICE_IDENTIFICATION:
+        raise ModbusError("not a device identification response")
+    if len(pdu) < 7:
+        raise ModbusError("truncated device identification response")
+    if pdu[1] != MEI_READ_DEVICE_ID:
+        raise ModbusError(f"unexpected MEI type {pdu[1]:#04x}")
+    conformity, more, next_object, count = pdu[3], pdu[4], pdu[5], pdu[6]
+    objects: dict[int, str] = {}
+    pos = 7
+    for _ in range(count):
+        if pos + 2 > len(pdu):
+            raise ModbusError("truncated device identification object")
+        obj_id, length = pdu[pos], pdu[pos + 1]
+        pos += 2
+        if pos + length > len(pdu):
+            raise ModbusError("device identification object length mismatch")
+        raw = pdu[pos:pos + length]
+        pos += length
+        try:
+            objects[obj_id] = raw.decode("utf-8", "replace").strip("\x00").strip()
+        except Exception:  # noqa: BLE001
+            objects[obj_id] = raw.hex()
+    return {
+        "conformity": conformity,
+        "more": bool(more),
+        "next_object": next_object,
+        "objects": objects,
+        "named": {DEVICE_ID_OBJECTS.get(k, f"Object{k}"): v for k, v in objects.items()},
+    }
 
 
 # ---------------------------------------------------------------------------
