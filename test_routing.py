@@ -1,0 +1,305 @@
+"""Routing tests: a device behind a BACnet router, and a BBMD-relayed device.
+
+The field failure this covers is "answered Who-Is but not ReadProperty".  A
+router forwards the broadcast from a device on a downstream network and stamps
+the NPCI with that device's source network and MAC.  A plain unicast back to
+the router carries no destination network, so the router drops it silently and
+the console reports a timeout.  These tests build exactly that topology and
+assert that bacpro now addresses the reply correctly.
+"""
+import socket
+import struct
+import threading
+import time
+
+import bacnet.client as bc
+from bacnet import encoding as enc
+
+PASS = 0
+FAIL = 0
+
+
+def check(name, condition, detail=""):
+    global PASS, FAIL
+    if condition:
+        PASS += 1
+        print(f"  PASS  {name}")
+    else:
+        FAIL += 1
+        print(f"  FAIL  {name}  {detail}")
+
+
+def bvlc(function, payload):
+    return bytes([0x81, function]) + struct.pack(">H", len(payload) + 4) + payload
+
+
+def parse_bvlc(data):
+    return data[1], data[4:]
+
+
+def npdu_info(npdu):
+    return bc.BacnetClient._parse_npdu_full(npdu)
+
+
+class FakeRouter:
+    """Pretends to be a router with device 1001 on network 77.
+
+    It forwards the I-Am (with SNET=77, SADR=the device MAC) and then only
+    answers a ReadProperty that carries DNET=77 and that same DADR.
+    """
+
+    def __init__(self, network=77, mac=b"\x0a\x00\x03\xe9"):
+        self.network = network
+        self.mac = mac
+        self.sock = socket.socket(socket.AF_INET, socket.SOCK_DGRAM)
+        self.sock.bind(("127.0.0.1", 0))
+        self.port = self.sock.getsockname()[1]
+        self.bare_unicasts = 0
+        self.routed_unicasts = 0
+        self._running = True
+        self.thread = threading.Thread(target=self._loop, daemon=True)
+        self.thread.start()
+
+    def _loop(self):
+        self.sock.settimeout(0.2)
+        while self._running:
+            try:
+                data, addr = self.sock.recvfrom(4096)
+            except socket.timeout:
+                continue
+            except OSError:
+                break
+            function, payload = parse_bvlc(data)
+            info = npdu_info(payload)
+            if not info or not info["apdu"]:
+                continue
+            apdu = info["apdu"]
+            if apdu[0] == 0x10 and len(apdu) > 1 and apdu[1] == 0x08:
+                # Who-Is: answer as the router would, with routing in the NPCI.
+                iam = bytes([0x10, 0x00]) + enc.ctx_objid(0, 8, 1001)
+                iam += enc.ctx_uint(1, 480) + enc.ctx_uint(2, 3)
+                iam += enc.ctx_uint(3, 999)
+                npdu = bytes([0x01, 0x08]) + struct.pack(">HB", self.network,
+                                                        len(self.mac)) + self.mac + iam
+                self.sock.sendto(bvlc(0x0A, npdu), addr)
+                continue
+            if apdu[0] == 0x00 and len(apdu) >= 4 and apdu[3] == 0x0C:
+                if info["dnet"] == self.network and info["dadr"] == self.mac:
+                    self.routed_unicasts += 1
+                    invoke = apdu[2]
+                    ack = bytes([0x30, invoke, 0x0C])
+                    ack += enc.ctx_objid(0, 8, 1001) + enc.ctx_uint(1, 77)
+                    ack += bytes([0x3E]) + enc.enc_string("Routed-Device")
+                    ack += bytes([0x3F])
+                    self.sock.sendto(bvlc(0x0A, bytes([0x01, 0x00]) + ack), addr)
+                else:
+                    self.bare_unicasts += 1
+                    # A real router drops this without a reply.
+                continue
+
+    def close(self):
+        self._running = False
+        try:
+            self.sock.close()
+        except OSError:
+            pass
+
+
+def test_npdu_roundtrip():
+    print("\n-- NPCI routing encode/decode --")
+    npdu = bc.BacnetClient._npdu(b"\x10\x08", expecting_reply=True,
+                                 dnet=77, dadr=b"\x0a\x00\x03\xe9", snet=0)
+    info = npdu_info(npdu)
+    check("destination specifier round-trips", info["dnet"] == 77, info["dnet"])
+    check("destination MAC round-trips", info["dadr"] == b"\x0a\x00\x03\xe9")
+    check("expecting-reply bit survives routing",
+          bool(npdu[1] & 0x04), bin(npdu[1]))
+    check("APDU is intact", info["apdu"] == b"\x10\x08", info["apdu"])
+
+    plain = bc.BacnetClient._npdu(b"\x10\x08")
+    check("unrouted NPDU is two bytes of header", plain == b"\x01\x00\x10\x08",
+          plain.hex())
+
+    # A truncated NPCI must be rejected, not parsed into nonsense.
+    check("truncated destination specifier is rejected",
+          npdu_info(b"\x01\x20\x00\x4d") is None)
+    check("network-layer message is not an APDU",
+          npdu_info(b"\x01\x80\x00") is None)
+
+
+def test_routed_discovery_and_read():
+    print("\n-- device behind a router --")
+    router = FakeRouter()
+    client = bc.BacnetClient(port=0, timeout=1.0, demo_target=False)
+    try:
+        client.who_is(targets=[("127.0.0.1", router.port)], timeout=1.0)
+        iams = [i for i in client.iams() if i["device_instance"] == 1001]
+        check("the router's I-Am is recorded", len(iams) >= 1, iams)
+        if not iams:
+            return
+        iam = iams[0]
+        check("I-Am carries the source network", iam.get("snet") == 77, iam)
+        check("I-Am carries the source MAC",
+              iam.get("sadr") == b"\x0a\x00\x03\xe9", iam)
+
+        address = (iam["address"], iam["port"])
+        route = client.route_for(address)
+        check("route is learned from the I-Am", route.get("snet") == 77, route)
+
+        plan = client._send_plan(address)
+        first = plan[0][2]
+        check("the first rung is the routed unicast",
+              first.get("dnet") == 77, first)
+        check("a bare unicast is still available as a fallback",
+              any(not kw for _s, _d, kw in plan), plan)
+
+        # This is the whole point: the read must succeed where it used to time out.
+        started = time.time()
+        value = client.read_property(address, 8, 1001, 77, timeout=1.5)
+        elapsed = time.time() - started
+        check("ReadProperty through the router succeeds", value == "Routed-Device",
+              value)
+        check("it answers on the first rung, without waiting out a timeout",
+              elapsed < 1.0, f"{elapsed:.2f}s")
+        check("the router saw a routed unicast", router.routed_unicasts >= 1,
+              router.routed_unicasts)
+        check("no bare unicast was needed", router.bare_unicasts == 0,
+              router.bare_unicasts)
+
+        report = client.diagnose(address, 1001)
+        check("diagnose reports a working route", report["working"] is not None,
+              report)
+        check("diagnose lists every rung", len(report["results"]) >= 2,
+              len(report["results"]))
+        check("diagnose explains the routing",
+              "network 77" in client.explain(address), client.explain(address))
+    finally:
+        client.close()
+        router.close()
+
+
+class FakeBbmd:
+    """Relays an I-Am via BVLC-Forwarded-NPDU and answers only via the BBMD."""
+
+    def __init__(self):
+        self.sock = socket.socket(socket.AF_INET, socket.SOCK_DGRAM)
+        self.sock.bind(("127.0.0.1", 0))
+        self.port = self.sock.getsockname()[1]
+        self.forwarded_replies = 0
+        self.direct_replies = 0
+        self._running = True
+        threading.Thread(target=self._loop, daemon=True).start()
+
+    def _loop(self):
+        self.sock.settimeout(0.2)
+        while self._running:
+            try:
+                data, addr = self.sock.recvfrom(4096)
+            except socket.timeout:
+                continue
+            except OSError:
+                break
+            function, payload = parse_bvlc(data)
+            info = npdu_info(payload)
+            if not info or not info["apdu"]:
+                continue
+            apdu = info["apdu"]
+            if apdu[0] == 0x10 and len(apdu) > 1 and apdu[1] == 0x08:
+                # The device is 10.9.9.9:47808 on the BBMD's own network.
+                origin = socket.inet_aton("10.9.9.9") + struct.pack(">H", 47808)
+                iam = bytes([0x10, 0x00]) + enc.ctx_objid(0, 8, 2002)
+                iam += enc.ctx_uint(1, 480) + enc.ctx_uint(2, 3)
+                iam += enc.ctx_uint(3, 999)
+                # The device is on network 88 behind the BBMD, so the NPCI
+                # carries SNET/SADR just as a router's would.
+                npdu = (bytes([0x01, 0x08])
+                        + struct.pack(">HB", 88, 4) + b"\x0a\x00\x03\xea"
+                        + iam)
+                frame = bvlc(0x04, origin + npdu)
+                self.sock.sendto(frame, addr)
+                continue
+            if apdu[0] == 0x00 and len(apdu) >= 4 and apdu[3] == 0x0C:
+                # Only a request that arrives at the BBMD addressed to the
+                # device's 6-byte address can be delivered.
+                if info["dnet"] == 88 and info["dadr"] == b"\x0a\x00\x03\xea":
+                    self.forwarded_replies += 1
+                    invoke = apdu[2]
+                    ack = bytes([0x30, invoke, 0x0C])
+                    ack += enc.ctx_objid(0, 8, 2002) + enc.ctx_uint(1, 77)
+                    ack += bytes([0x3E]) + enc.enc_string("Relayed-Device")
+                    ack += bytes([0x3F])
+                    self.sock.sendto(bvlc(0x0A, bytes([0x01, 0x00]) + ack), addr)
+                else:
+                    self.direct_replies += 1
+                continue
+
+    def close(self):
+        self._running = False
+        try:
+            self.sock.close()
+        except OSError:
+            pass
+
+
+def test_bbmd_relayed_device():
+    print("\n-- device relayed by a BBMD --")
+    bbmd = FakeBbmd()
+    client = bc.BacnetClient(port=0, timeout=1.0, demo_target=False)
+    try:
+        client.who_is(targets=[("127.0.0.1", bbmd.port)], timeout=1.0)
+        iams = [i for i in client.iams() if i["device_instance"] == 2002]
+        check("the forwarded I-Am is recorded", len(iams) >= 1, iams)
+        if not iams:
+            return
+        iam = iams[0]
+        check("the origin address is the device, not the BBMD",
+              iam["address"] == "10.9.9.9", iam)
+        check("the BBMD is remembered as the way back",
+              iam.get("via") == ("127.0.0.1", bbmd.port), iam)
+
+        address = (iam["address"], iam["port"])
+        plan = client._send_plan(address)
+        check("the first rung sends to the BBMD",
+              plan[0][1] == ("127.0.0.1", bbmd.port), plan[0][1])
+        check("that rung addresses the device's network and MAC",
+              plan[0][2].get("dnet") == 88
+              and plan[0][2].get("dadr") == b"\x0a\x00\x03\xea", plan[0][2])
+
+        value = client.read_property(address, 8, 2002, 77, timeout=1.5)
+        check("ReadProperty through the BBMD succeeds", value == "Relayed-Device",
+              value)
+        check("the BBMD received the addressed request",
+              bbmd.forwarded_replies >= 1, bbmd.forwarded_replies)
+        check("the explanation names the BBMD",
+              "BBMD" in client.explain(address), client.explain(address))
+    finally:
+        client.close()
+        bbmd.close()
+
+
+def test_plain_device_unchanged():
+    print("\n-- a plain device on the local subnet --")
+    client = bc.BacnetClient(port=0, timeout=1.0, demo_target=False)
+    try:
+        plan = client._send_plan(("192.0.2.10", 47808))
+        check("first rung is a direct unicast", plan[0][2] == {}, plan[0][2])
+        check("it targets the address that answered",
+              plan[0][1] == ("192.0.2.10", 47808), plan[0][1])
+        same_socket = [(id(sk), d) for sk, d, _k in plan
+                       if d == ("192.0.2.10", 47808)]
+        check("the same socket is never asked twice for the same destination",
+              len(same_socket) == len(set(same_socket)), same_socket)
+        check("the fallback explanation is honest about the guesswork",
+              "firewall" in client.explain(("192.0.2.10", 47808)),
+              client.explain(("192.0.2.10", 47808)))
+    finally:
+        client.close()
+
+
+if __name__ == "__main__":
+    test_npdu_roundtrip()
+    test_routed_discovery_and_read()
+    test_bbmd_relayed_device()
+    test_plain_device_unchanged()
+    print(f"\n{PASS} passed, {FAIL} failed")
+    raise SystemExit(1 if FAIL else 0)

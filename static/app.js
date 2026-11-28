@@ -633,7 +633,78 @@
     }
   }
 
-  async function loadDevice(refresh) {
+  // A device that answers Who-Is but ignores ReadProperty is the single most
+// common field failure, and "check the firewall" is usually the wrong answer.
+// Ask the transport what it actually tried: direct on the port it answered
+// from, direct on 47808, routed with DNET/SADR, and back through a BBMD.
+// Turn the transport's findings into advice an engineer can act on, instead of
+// the same "check the firewall" line for every possible cause.
+function diagAdvice(data) {
+  const route = data.route || {};
+  if (route.via) {
+    return "This device was relayed by a BBMD, so it is not on this subnet. " +
+      "Register as a foreign device on that BBMD, or check that the BBMD can " +
+      "route back to this PC.";
+  }
+  if (route.snet !== undefined && route.snet !== null) {
+    return "This device is on BACnet network " + route.snet + " behind a router. " +
+      "The router answered for it but is not forwarding our unicast reply \u2014 " +
+      "check its routing table, or add the network number to the BBMD.";
+  }
+  const ports = [...new Set((data.results || []).map((r) => r.source_port))];
+  return "The device answered the broadcast but ignored a read from port" +
+    (ports.length > 1 ? "s " : " ") + ports.join(", ") + ". On Windows, allow " +
+    "inbound UDP 47808 for bacpro; on a routed or NAT'd link, check that the " +
+    "device can reach this PC directly.";
+}
+
+async function diagnoseDevice() {
+  const out = $("#diagOut");
+  const sel = state.selected;
+  if (!out || !sel || !sel.device) return;
+  const device = sel.device;
+  if (device.transport !== "ip") {
+    out.innerHTML = '<p class="diag-note">Diagnose covers BACnet/IP. For MS/TP, ' +
+      "check the RS-485 wiring, baud rate and Max_Master.</p>";
+    return;
+  }
+  out.innerHTML = '<p class="diag-note">Trying every route to ' +
+    esc(device.address) + "\u2026</p>";
+  try {
+    const url = "/api/diagnose?address=" + encodeURIComponent(device.address) +
+      "&instance=" + encodeURIComponent(device.instance);
+    const res = await fetch(url);
+    const data = await res.json();
+    if (data.error) {
+      out.innerHTML = '<p class="diag-note">' + esc(data.error) + "</p>";
+      return;
+    }
+    const rows = (data.results || []).map((r) => {
+      const cls = r.outcome === "ok" ? "ok" : "bad";
+      const detail = r.outcome === "ok"
+        ? (r.value ? "answered: " + esc(String(r.value)) : "answered")
+        : esc(r.outcome);
+      return '<tr><td><span class="diag-dot ' + cls + '"></span>' +
+        esc(r.strategy) + "</td><td>" + esc(r.destination) +
+        (r.source_port ? ' <span class="diag-port">from ' + r.source_port +
+          "</span>" : "") + "</td><td>" + Math.round(r.ms) + " ms</td><td>" +
+        detail + "</td></tr>";
+    }).join("");
+    out.innerHTML =
+      '<div class="diag-wrap"><table class="diag-table"><thead><tr>' +
+      "<th>Route</th><th>Sent to</th><th>Time</th><th>Result</th>" +
+      "</tr></thead><tbody>" + rows + "</tbody></table></div>" +
+      (data.working
+        ? '<p class="diag-note ok">Working route: <b>' + esc(data.working) +
+          "</b>. bacpro will use this from now on.</p>"
+        : '<p class="diag-note bad">No route answered. ' +
+          esc(diagAdvice(data)) + "</p>");
+  } catch (err) {
+    out.innerHTML = '<p class="diag-note bad">' + esc(err.message) + "</p>";
+  }
+}
+
+async function loadDevice(refresh) {
     if (!state.selected) return;
     // A row that the scan already proved unreachable does not need another
     // multi-second timeout: show its explanation immediately instead.
@@ -777,10 +848,14 @@
         main.innerHTML =
           '<div class="empty"><div class="empty-mark">' + icon("bell") +
           "</div><h3>Could not load device</h3><p>" + esc(state.loadError) +
-          '</p><button class="btn" id="retryLoad">' + icon("refresh") +
-          " Try again</button></div>";
+          '</p><div class="empty-actions"><button class="btn" id="retryLoad">' +
+          icon("refresh") + " Try again</button>" +
+          '<button class="btn ghost" id="diagnoseLoad">' + icon("radar") +
+          " Diagnose</button></div><div id=\"diagOut\"></div></div>";
         const retry = $("#retryLoad");
         if (retry) retry.addEventListener("click", () => loadDevice(true));
+        const diag = $("#diagnoseLoad");
+        if (diag) diag.addEventListener("click", diagnoseDevice);
         return;
       }
       return renderEmpty();

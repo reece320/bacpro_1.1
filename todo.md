@@ -39,4 +39,16 @@ Flask + vanilla-JS desktop tool.
 ## 5. Validation
 - [x] new tests: scan engine, statuses, conflicts, drift, RTT, breaker, cancel
 - [x] full suite green; README + version bump 1.3.0
-- [ ] PyInstaller build + zip
+- [x] PyInstaller build + zip
+
+## 6. Round D — v1.3.1 "routing"
+- [x] parse NPCI destination/source specifiers instead of discarding them
+- [x] learn a route from every I-Am (SNET/SADR, BBMD relay, receiving socket)
+- [x] address replies with DNET/DADR behind a router, via the BBMD when relayed
+- [x] send unicast from the socket that heard the device
+- [x] route ladder with a capped total budget (silent device still costs 1 timeout)
+- [x] `/api/diagnose` + Diagnose button on the failure page
+- [x] evidence-based failure text instead of "check UDP 47808"
+- [x] test_routing.py (32 checks): routed device, BBMD-relayed device, plain device
+- [x] full suite 364 green; version 1.3.1; README section
+- [x] rebuild exe + source zip

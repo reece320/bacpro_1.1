@@ -253,7 +253,7 @@ context tags (`0x09` is tag 0, not tag 1), so its max-APDU and segmentation fiel
 being misread. It now emits the standard form and the tests assert the decoded fields, not
 just the device instance.
 
-### The inventory pipeline: two-phase discovery (1.3.0)
+### The inventory pipeline: two-phase discovery (1.3.0, extended in 1.3.1)
 
 1.2.4 made discovery *work* and made a single device load quickly. 1.3.0 changes what a
 scan *is*, because "fast" and "correct" are different problems once a site has hundreds of
@@ -286,6 +286,27 @@ error), `conflict` (the same instance answering from two addresses), `silent` (k
 a previous scan, absent now) or `probing`. Each non-green row carries a sentence explaining
 what to check, and the sidebar dot is coloured to match. A summary strip counts them live:
 *412 discovered · 388 read · 17 timeouts · 5 conflicts · 2 refused*.
+
+**"Answered Who-Is but not ReadProperty" is a routing problem, not a firewall.**
+This was the most misleading message in the tool, and 1.3.1 fixes the cause rather than
+the wording. A BACnet router forwards a broadcast from a device on a downstream network
+and stamps the NPDU with that device's *source network* and *source MAC*. A plain unicast
+sent back to the router's IP carries no destination network, so the router drops it
+silently — the device answered Who-Is and then appeared to ignore every read. The same
+happens in reverse with a BBMD: a relayed I-Am (BVLC-Forwarded-NPDU) carries the device's
+real address, which is not on this subnet at all, so a reply has to go back through the
+BBMD addressed to that device. bacpro now parses the NPCI properly, remembers the route
+learned from each I-Am, and addresses replies with `DNET`/`DADR` when the device is behind
+a router or with the BBMD as the next hop when it was relayed. Unicast also leaves from
+the socket that heard the device, which matters on a multi-homed laptop and on devices
+that only accept requests from the port they were discovered on.
+
+Every read walks a short ladder — routed, then direct on the port it answered from, then
+direct on 47808, then out of each adapter — with the total budget capped at the device's
+timeout so a silent device still costs one timeout and not four. The failure page now has
+a **Diagnose** button that tries each rung in turn and shows what every one of them did,
+with the working route named if there is one. "Check that UDP 47808 is not blocked" is
+still possible advice, but it is now only offered when the evidence actually points there.
 
 **Timeouts adapt per device.** A fixed 1.5 s timeout is wrong in both directions: too slow
 for a device answering in 4 ms, too short for one behind a slow router. Each device now has

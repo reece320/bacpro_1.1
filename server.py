@@ -21,7 +21,7 @@ from bacnet.constants import (
 import inventory as inv
 
 APP_NAME = "bacpro"
-APP_VERSION = "1.3.0"
+APP_VERSION = "1.3.1"
 
 
 def _data_dir() -> str:
@@ -467,6 +467,26 @@ def format_value(value, obj_type: int, state_text=None):
     return str(value)
 
 
+def _unreachable_detail(address) -> str:
+    """Explain a failed read using what the transport actually learned.
+
+    "Check that UDP 47808 is not blocked" is the wrong advice most of the time.
+    A device behind a BACnet router, or one relayed by a BBMD, answers Who-Is
+    and then ignores a plain unicast because the reply carries no routing
+    information -- nothing to do with a firewall.  The client records the route
+    it saw and every strategy it tried, so say that instead of guessing.
+    """
+    kind, addr = resolve_address(address)
+    if kind != "ip":
+        return "The MS/TP bus did not answer the read."
+    try:
+        return ip_client.explain(addr)
+    except Exception:  # noqa: BLE001 - never let diagnostics break a scan
+        return ("Answered Who-Is but did not answer ReadProperty. Usually a "
+                "firewall dropping unicast UDP 47808, NAT, or a device still "
+                "booting.")
+
+
 def read_device_summary(address, iam: dict) -> dict:
     inst = iam["device_instance"]
     props = {
@@ -541,9 +561,7 @@ def read_device_summary(address, iam: dict) -> dict:
         "max_apdu_from_iam": iam.get("max_apdu"),
         "segmentation_from_iam": iam.get("segmentation"),
         "status": "identified" if readable else "unreadable",
-        "detail": None if readable else
-        "Answered Who-Is but did not answer ReadProperty. Usually a firewall "
-        "dropping unicast UDP 47808, NAT, or a device still booting.",
+        "detail": None if readable else _unreachable_detail(address),
         "rtt_ms": round(inv.rtt(_addr_key(address)).last * 1000)
         if inv.rtt(_addr_key(address)).last else None,
     }
@@ -672,8 +690,7 @@ def _walk_device(address, kind: str, addr: str, inst: int) -> dict:
     if not isinstance(count, int):
         raise RuntimeError(
             f"Device {inst} answered Who-Is but not ReadProperty, so its object "
-            "list could not be read. Check that UDP 47808 is not blocked and "
-            "that the device instance is correct.")
+            f"list could not be read. {_unreachable_detail(address)}")
 
     # Devices routinely expose several thousand objects.  Read the whole
     # list; the only ceiling is a sanity guard against a corrupt count.
@@ -1440,6 +1457,34 @@ def api_device():
         payload["device"] = read_device_summary(address, iam)
     payload["loaded_at"] = time.strftime("%H:%M:%S")
     return jsonify(payload)
+
+
+@app.route("/api/diagnose")
+def api_diagnose():
+    """Why did this device answer Who-Is and then ignore every read?
+
+    Tries each way of reaching it -- direct on the port it answered from, direct
+    on 47808, routed with DNET/SADR when the I-Am came from a router, and back
+    through a BBMD when it was relayed -- and reports what each one did.
+    """
+    raw_address = request.args.get("address", "")
+    try:
+        kind, address = resolve_address(raw_address)
+    except ValueError as exc:
+        return jsonify({"error": str(exc)}), 400
+    try:
+        instance = int(request.args.get("instance", "0") or 0)
+    except ValueError:
+        instance = 0
+    if kind != "ip":
+        return jsonify({"error": "Diagnose is for BACnet/IP devices. "
+                                 "Check the MS/TP bus instead."}), 400
+    try:
+        report = ip_client.diagnose(address, instance)
+    except Exception as exc:  # noqa: BLE001
+        return jsonify({"error": str(exc)}), 502
+    report["detail"] = _unreachable_detail(address)
+    return jsonify(report)
 
 
 @app.route("/api/read", methods=["POST"])
