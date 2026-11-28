@@ -322,6 +322,16 @@ class BacnetClient:
             if entry:
                 self.socks.append(entry)
 
+        # A socket bound to a LAN address cannot send to 127.0.0.1 on Windows:
+        # the loopback route rejects a source address that does not belong to
+        # it, and the datagram is dropped.  The demo network and any explicit
+        # 127.x target therefore need their own sender bound to loopback.
+        loop = self._bind_sender({"ip": "127.0.0.1", "broadcast": None,
+                                  "name": "loopback"})
+        if loop:
+            loop["loopback"] = True
+            self.socks.append(loop)
+
         if not self.socks:                        # never leave ourselves socketless
             fallback = self._bind_receiver(0)
             if fallback:
@@ -798,12 +808,23 @@ class BacnetClient:
         plan: list[tuple] = []          # (socket, destination)
         sockets = list(self.socks) or [{"sock": self.sock, "ip": self.local_ip,
                                         "broadcast": None, "role": "recv"}]
-        senders = [entry for entry in sockets if entry.get("role") == "send"]
+        # Broadcasts must not go out of the loopback sender.
+        senders = [entry for entry in sockets
+                   if entry.get("role") == "send" and not entry.get("loopback")]
+        loop_sender = next((entry for entry in sockets
+                            if entry.get("role") == "send" and entry.get("loopback")),
+                           None)
         if not senders:
             senders = [sockets[0]]
         explicit = list(targets or [])
         if self.demo_target:
             explicit.append(("127.0.0.1", DEMO_PORT))
+
+        def sender_for(host: str):
+            """Pick the socket whose source address can actually reach host."""
+            if host.startswith("127.") and loop_sender:
+                return loop_sender["sock"]
+            return senders[0]["sock"]
 
         for entry in senders:
             sock = entry["sock"]
@@ -829,7 +850,7 @@ class BacnetClient:
                 plan.append((senders[0]["sock"], dest))
 
         for dest in explicit:
-            plan.append((senders[0]["sock"], dest))
+            plan.append((sender_for(str(dest[0])), dest))
 
         with self._iam_lock:
             self._iams.clear()
