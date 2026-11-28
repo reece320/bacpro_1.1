@@ -5,7 +5,7 @@
 <meta name="viewport" content="width=device-width, initial-scale=1">
 <title>bacpro — BACnet Commissioning</title>
 <link rel="icon" href="favicon.svg">
-<link rel="stylesheet" href="styles.css?v=38">
+<link rel="stylesheet" href="styles.css?v=40">
 </head>
 <body>
 <svg width="0" height="0" style="position:absolute" aria-hidden="true">
@@ -24,6 +24,9 @@
   <symbol id="i-bolt" viewBox="0 0 24 24"><path d="M13 2 4 14h7l-1 8 9-12h-7z" fill="currentColor"/></symbol>
   <symbol id="i-cable" viewBox="0 0 24 24"><path d="M4 8h5v8H4zM15 8h5v8h-5zM9 12h6" fill="none" stroke="currentColor" stroke-width="1.8" stroke-linecap="round"/></symbol>
   <symbol id="i-check" viewBox="0 0 24 24"><path d="m4.5 12.5 5 5 10-11" fill="none" stroke="currentColor" stroke-width="2.2" stroke-linecap="round" stroke-linejoin="round"/></symbol>
+  <symbol id="i-sliders" viewBox="0 0 24 24"><path d="M4 7h9M17 7h3M4 17h3M11 17h9" fill="none" stroke="currentColor" stroke-width="1.8" stroke-linecap="round"/><circle cx="15" cy="7" r="2.2" fill="none" stroke="currentColor" stroke-width="1.8"/><circle cx="9" cy="17" r="2.2" fill="none" stroke="currentColor" stroke-width="1.8"/></symbol>
+  <symbol id="i-collapse" viewBox="0 0 24 24"><path d="M14 6 8 12l6 6M20 4v16" fill="none" stroke="currentColor" stroke-width="1.9" stroke-linecap="round" stroke-linejoin="round"/></symbol>
+  <symbol id="i-expand" viewBox="0 0 24 24"><path d="M10 6l6 6-6 6M4 4v16" fill="none" stroke="currentColor" stroke-width="1.9" stroke-linecap="round" stroke-linejoin="round"/></symbol>
   <symbol id="i-gear" viewBox="0 0 24 24"><circle cx="12" cy="12" r="3.2" fill="none" stroke="currentColor" stroke-width="1.7"/><path d="M12 2.8v2.4M12 18.8v2.4M4.5 12H2.1M21.9 12h-2.4M6.7 6.7 5 5M19 19l-1.7-1.7M17.3 6.7 19 5M5 19l1.7-1.7" fill="none" stroke="currentColor" stroke-width="1.7" stroke-linecap="round"/></symbol>
 </svg>
 
@@ -69,115 +72,184 @@
       <svg class="ico"><use href="#i-gear"></use></svg><span>Settings</span>
     </button>
     <div class="rail-spacer"></div>
-    <div class="rail-foot">v1.5.0</div>
+    <div class="rail-foot">v1.6.0</div>
   </nav>
 
-  <aside class="sidebar">
-    <div class="panel-head">
-      <h2>Network discovery</h2>
-      <span class="count-chip" id="deviceCount">0</span>
-    </div>
+  <aside class="sidebar" id="sidebar" aria-label="Connection panel">
+    <div class="sb-resize" id="sbResize" title="Drag to resize"></div>
 
-    <div class="segmented" id="transportTabs">
-      <button data-transport="ip" class="active">BACnet/IP</button>
-      <button data-transport="mstp">MS/TP · RS-485</button>
-    </div>
-
-    <div class="transport-panel" id="panelIp">
-      <label class="field">
-        <span>Device ID <em>single or range</em></span>
-        <input id="instanceInput" placeholder="1001  or  1001-1050" autocomplete="off">
-      </label>
-      <label class="field">
-        <span>Network adapter <em>this PC</em></span>
-        <select id="ifaceSelect"><option value="">All adapters</option></select>
-      </label>
-      <div class="iface-note" id="ifaceNote">Broadcasting on every local subnet</div>
-      <label class="field">
-        <span>Directed targets <em>optional</em></span>
-        <input id="targetsInput" placeholder="192.168.1.10, 10.0.5.255:47808" autocomplete="off">
-      </label>
-      <div class="field-row">
-        <label class="field">
-          <span>Who-Is timeout</span>
-          <select id="timeoutSelect">
-            <option value="2">2 seconds</option>
-            <option value="3" selected>3 seconds</option>
-            <option value="5">5 seconds</option>
-            <option value="8">8 seconds</option>
-          </select>
-        </label>
-        <button class="btn primary" id="scanBtn">
-          <svg class="ico"><use href="#i-radar"></use></svg> Scan
+    <section class="sb-panel" data-panel="bacnet">
+      <div class="panel-head">
+        <h2>BACnet discovery</h2>
+        <span class="count-chip" id="deviceCount">0</span>
+        <button class="icon-btn sb-btn" id="sbCustomBtn" title="Choose which fields to show">
+          <svg class="ico"><use href="#i-sliders"></use></svg>
+        </button>
+        <button class="icon-btn sb-btn" id="sbCollapseBtn" title="Hide panel">
+          <svg class="ico"><use href="#i-collapse"></use></svg>
         </button>
       </div>
-      <div class="demo-row">
-        <span class="demo-label"><i class="dot" id="simDot"></i> Demo network <em id="simDetail">Stopped</em></span>
-        <button class="btn tiny" id="simBtn">Start</button>
-      </div>
-    </div>
 
-    <div class="transport-panel" id="panelMstp" hidden>
-      <label class="field">
-        <span>Serial port</span>
-        <select id="serialPort"><option value="">Detecting…</option></select>
-      </label>
-      <div class="field-row">
-        <label class="field">
-          <span>Baud</span>
-          <select id="baudSelect">
-            <option>9600</option><option>19200</option>
-            <option selected>38400</option><option>76800</option><option>115200</option>
-          </select>
-        </label>
-        <label class="field">
-          <span>Our MAC</span>
-          <input id="macInput" type="number" min="0" max="127" value="1">
-        </label>
-      </div>
-      <label class="field">
-        <span>Max Master</span>
-        <input id="maxMasterInput" type="number" min="1" max="127" value="127">
-      </label>
-      <button class="btn primary block" id="mstpBtn">
-        <svg class="ico"><use href="#i-cable"></use></svg> Connect to bus
-      </button>
-      <div class="mstp-status" id="mstpStatus">
-        <span class="muted">Not connected</span>
-      </div>
-    </div>
+      <div class="sb-body" id="sbBody">
+        <div class="sb-field" data-field="transport">
+          <div class="segmented" id="transportTabs">
+            <button data-transport="ip" class="active">BACnet/IP</button>
+            <button data-transport="mstp">MS/TP · RS-485</button>
+          </div>
+        </div>
 
-    <div class="scan-strip" id="scanStrip" hidden>
-      <span class="scan-chip"><b id="scFound">0</b> found</span>
-      <span class="scan-chip ok"><b id="scRead">0</b> read</span>
-      <span class="scan-chip warn"><b id="scTimeouts">0</b> timeouts</span>
-      <span class="scan-chip bad"><b id="scConflicts">0</b> conflicts</span>
-      <span class="scan-chip bad"><b id="scRefused">0</b> refused</span>
-      <span class="scan-chip mute"><b id="scSilent">0</b> silent</span>
-      <button class="link-btn" id="scanCancel" hidden>Cancel</button>
-    </div>
-    <button class="log-toggle" id="logToggle" hidden>
-      <svg class="ico"><use href="#i-clipboard"></use></svg>
-      <span id="logToggleText">Activity log</span>
-    </button>
-    <div class="scan-log" id="scanLog" hidden></div>
+        <div class="transport-panel" id="panelIp">
+          <div class="sb-field" data-field="iface">
+            <label class="field">
+              <span>Network adapter <em>this PC</em></span>
+              <select id="ifaceSelect"><option value="">All adapters</option></select>
+            </label>
+            <div class="iface-note" id="ifaceNote">Broadcasting on every local subnet</div>
+          </div>
+          <div class="sb-field" data-field="instance">
+            <label class="field">
+              <span>Device ID <em>single or range</em></span>
+              <input id="instanceInput" placeholder="1001  or  1001-1050" autocomplete="off">
+            </label>
+          </div>
+          <details class="sb-adv" id="sbAdv">
+            <summary>
+              <svg class="ico"><use href="#i-sliders"></use></svg>
+              <span>Advanced routing</span>
+              <em>ARCNET / MS-TP</em>
+            </summary>
+            <div class="sb-adv-body">
+              <div class="sb-field" data-field="networks">
+                <label class="field">
+                  <span>Routed networks <em>behind a router</em></span>
+                  <input id="networksInput" placeholder="100, 200  (optional)" autocomplete="off">
+                </label>
+                <div class="iface-note">Leave blank to rely on the global broadcast, which reaches every network.</div>
+              </div>
+              <div class="sb-field" data-field="targets">
+                <label class="field">
+                  <span>Directed targets <em>optional</em></span>
+                  <input id="targetsInput" placeholder="192.168.1.10, 10.0.5.255:47808" autocomplete="off">
+                </label>
+              </div>
+            </div>
+          </details>
+          <div class="sb-field" data-field="timeout">
+            <div class="field-row">
+              <label class="field">
+                <span>Who-Is timeout</span>
+                <select id="timeoutSelect">
+                  <option value="2">2 seconds</option>
+                  <option value="3" selected>3 seconds</option>
+                  <option value="5">5 seconds</option>
+                  <option value="8">8 seconds</option>
+                </select>
+              </label>
+              <button class="btn primary" id="scanBtn">
+                <svg class="ico"><use href="#i-radar"></use></svg> Scan
+              </button>
+            </div>
+          </div>
+          <div class="sb-field" data-field="demo">
+            <div class="demo-row">
+              <span class="demo-label"><i class="dot" id="simDot"></i> Demo network <em id="simDetail">Stopped</em></span>
+              <button class="btn tiny" id="simBtn">Start</button>
+            </div>
+          </div>
+        </div>
 
-    <div class="panel-head devices-head">
-      <h2>Devices</h2>
-      <button class="icon-btn" id="refreshAll" title="Re-scan">
-        <svg class="ico"><use href="#i-refresh"></use></svg>
-      </button>
-    </div>
-    <div class="device-filter">
-      <input id="deviceFilter" placeholder="Filter devices by ID, name or address" autocomplete="off">
-    </div>
-    <div class="device-list" id="deviceList"></div>
-    <div class="sidebar-foot">
-      UDP 47808 · MS/TP RS-485<br>
-      Who-Is / I-Am / ReadProperty / WriteProperty<br>
-      <span class="muted">bacpro — independent BACnet / Modbus commissioning console.</span>
-    </div>
+        <div class="transport-panel" id="panelMstp" hidden>
+          <div class="sb-field" data-field="serial">
+            <label class="field">
+              <span>Serial port</span>
+              <select id="serialPort"><option value="">Detecting…</option></select>
+            </label>
+          </div>
+          <div class="sb-field" data-field="baud">
+            <div class="field-row">
+              <label class="field">
+                <span>Baud</span>
+                <select id="baudSelect">
+                  <option>9600</option><option>19200</option>
+                  <option selected>38400</option><option>76800</option><option>115200</option>
+                </select>
+              </label>
+              <label class="field">
+                <span>Our MAC</span>
+                <input id="macInput" type="number" min="0" max="127" value="1">
+              </label>
+            </div>
+          </div>
+          <div class="sb-field" data-field="maxmaster">
+            <label class="field">
+              <span>Max Master</span>
+              <input id="maxMasterInput" type="number" min="1" max="127" value="127">
+            </label>
+          </div>
+          <div class="sb-field" data-field="mstpbtn">
+            <button class="btn primary block" id="mstpBtn">
+              <svg class="ico"><use href="#i-cable"></use></svg> Connect to bus
+            </button>
+            <div class="mstp-status" id="mstpStatus">
+              <span class="muted">Not connected</span>
+            </div>
+          </div>
+        </div>
+
+        <div class="sb-field" data-field="scanstrip">
+          <div class="scan-strip" id="scanStrip" hidden>
+            <span class="scan-chip"><b id="scFound">0</b> found</span>
+            <span class="scan-chip ok"><b id="scRead">0</b> read</span>
+            <span class="scan-chip warn"><b id="scTimeouts">0</b> timeouts</span>
+            <span class="scan-chip bad"><b id="scConflicts">0</b> conflicts</span>
+            <span class="scan-chip bad"><b id="scRefused">0</b> refused</span>
+            <span class="scan-chip mute"><b id="scSilent">0</b> silent</span>
+            <button class="link-btn" id="scanCancel" hidden>Cancel</button>
+          </div>
+        </div>
+        <div class="sb-field" data-field="log">
+          <button class="log-toggle" id="logToggle" hidden>
+            <svg class="ico"><use href="#i-clipboard"></use></svg>
+            <span id="logToggleText">Activity log</span>
+          </button>
+          <div class="scan-log" id="scanLog" hidden></div>
+        </div>
+
+        <div class="sb-field sb-field-devices" data-field="devices">
+          <div class="panel-head devices-head">
+            <h2>Devices</h2>
+            <button class="icon-btn" id="refreshAll" title="Re-scan">
+              <svg class="ico"><use href="#i-refresh"></use></svg>
+            </button>
+          </div>
+          <div class="device-filter">
+            <input id="deviceFilter" placeholder="Filter devices by ID, name or address" autocomplete="off">
+          </div>
+          <div class="device-list" id="deviceList"></div>
+        </div>
+      </div>
+
+      <div class="sidebar-foot">
+        UDP 47808 · MS/TP RS-485 · ARCNET via router<br>
+        Who-Is / I-Am / ReadProperty / WriteProperty<br>
+        <span class="muted">bacpro — independent BACnet / Modbus commissioning console.</span>
+      </div>
+    </section>
+
+    <section class="sb-panel" data-panel="modbus" hidden>
+      <div class="panel-head">
+        <h2>Modbus connection</h2>
+        <button class="icon-btn sb-btn" id="sbModCollapseBtn" title="Hide panel">
+          <svg class="ico"><use href="#i-collapse"></use></svg>
+        </button>
+      </div>
+      <div class="sb-body" id="sbModbusBody"></div>
+    </section>
   </aside>
+
+  <button class="sb-show" id="sbShowBtn" hidden title="Show connection panel">
+    <svg class="ico"><use href="#i-expand"></use></svg>
+  </button>
 
   <main class="main" id="main"></main>
 
@@ -193,6 +265,6 @@
   <span id="statusUpdated">Not scanned yet</span>
 </footer>
 
-<script src="app.js?v=45"></script>
+<script src="app.js?v=47"></script>
 </body>
 </html>

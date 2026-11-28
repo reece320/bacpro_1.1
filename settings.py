@@ -1,14 +1,16 @@
 """bacpro user settings.
 
 One small JSON file next to the inventory cache, so the operator's choices
-survive a restart.  The only thing that really matters here is which BACnet
-object types are worth discovering: a site controller often carries sixty-odd
-Files and eighty Trend Logs that nobody will ever look at from this tool, and
-walking them costs round trips that the nine point types need more.
+survive a restart.  Everything a commissioning engineer expects to be able to
+tune lives here: which object types are walked, how fast the open device is
+polled, how discovery behaves, what a write defaults to, how points are
+displayed, how routers and BBMDs are reached, which adapter is pinned, how long
+the on-disk cache is trusted, and what an export looks like.
 
-Defaults are chosen so a fresh install behaves the way an operator expects --
-every point type on, every non-point type off -- and so that a settings file
-written by an older version still loads.
+The design rule is that this module is the *only* place that knows what a
+setting means.  Every key has a cleaner, a clamp and a default, so a settings
+file written by an older version (or hand-edited into nonsense) still loads and
+still behaves.  Nothing here raises: a bad value falls back to the default.
 """
 
 from __future__ import annotations
@@ -34,19 +36,72 @@ MIN_POLL_MS = 1000
 MAX_POLL_MS = 60000
 DEFAULT_POLL_MS = 4000
 
+MIN_TIMEOUT = 1.0
+MAX_TIMEOUT = 30.0
+DEFAULT_TIMEOUT = 3.0
+
+MIN_PRIORITY = 1
+MAX_PRIORITY = 16
+DEFAULT_PRIORITY = 8
+
+MIN_TTL = 30
+MAX_TTL = 3600
+DEFAULT_TTL = 300
+
+MIN_CACHE_HOURS = 0
+MAX_CACHE_HOURS = 720
+DEFAULT_CACHE_HOURS = 168
+
+DENSITIES = ("comfortable", "compact")
+EXPORT_FORMATS = ("csv", "json")
+
 _LOCK = threading.Lock()
-_PATH = None
-_STATE = {
-    "enabled_types": list(DEFAULT_ENABLED),
-    "poll_ms": DEFAULT_POLL_MS,
-}
 
 
-def configure(path):
-    """Point the store at a file and load it."""
-    global _PATH
-    _PATH = path
-    load()
+# --------------------------------------------------------------------- cleaners
+def _as_bool(raw, default):
+    if isinstance(raw, bool):
+        return raw
+    if isinstance(raw, (int, float)):
+        return bool(raw)
+    if isinstance(raw, str):
+        text = raw.strip().lower()
+        if text in ("1", "true", "yes", "on"):
+            return True
+        if text in ("0", "false", "no", "off", ""):
+            return False
+    return default
+
+
+def _as_int(raw, default, low, high):
+    try:
+        value = int(float(raw))
+    except (TypeError, ValueError):
+        return default
+    return max(low, min(high, value))
+
+
+def _as_float(raw, default, low, high):
+    try:
+        value = float(raw)
+    except (TypeError, ValueError):
+        return default
+    if value != value:  # NaN
+        return default
+    return max(low, min(high, value))
+
+
+def _as_text(raw, default="", limit=400):
+    if raw is None:
+        return default
+    if not isinstance(raw, str):
+        raw = str(raw)
+    return raw.strip()[:limit]
+
+
+def _as_choice(raw, default, choices):
+    text = _as_text(raw).lower()
+    return text if text in choices else default
 
 
 def _clean_types(raw):
@@ -64,11 +119,63 @@ def _clean_types(raw):
 
 
 def _clean_poll(raw):
-    try:
-        value = int(raw)
-    except (TypeError, ValueError):
-        return DEFAULT_POLL_MS
-    return max(MIN_POLL_MS, min(MAX_POLL_MS, value))
+    return _as_int(raw, DEFAULT_POLL_MS, MIN_POLL_MS, MAX_POLL_MS)
+
+
+# ------------------------------------------------------------------------ spec
+# key -> (cleaner, default).  Order here is the order the UI receives them in.
+SPEC = {
+    # what to walk
+    "enabled_types": (_clean_types, list(DEFAULT_ENABLED)),
+    # polling
+    "poll_ms": (_clean_poll, DEFAULT_POLL_MS),
+    "poll_pause_hidden": (lambda v: _as_bool(v, True), True),
+    # discovery
+    "disc_timeout": (lambda v: _as_float(v, DEFAULT_TIMEOUT, MIN_TIMEOUT, MAX_TIMEOUT),
+                     DEFAULT_TIMEOUT),
+    "disc_global": (lambda v: _as_bool(v, True), True),
+    "disc_networks": (lambda v: _as_text(v, "", 200), ""),
+    "disc_auto_select": (lambda v: _as_bool(v, True), True),
+    "disc_reverify": (lambda v: _as_bool(v, False), False),
+    "disc_report_missing": (lambda v: _as_bool(v, True), True),
+    # writes
+    "write_priority": (lambda v: _as_int(v, DEFAULT_PRIORITY, MIN_PRIORITY, MAX_PRIORITY),
+                       DEFAULT_PRIORITY),
+    "write_confirm": (lambda v: _as_bool(v, True), True),
+    "write_relinquish_all": (lambda v: _as_bool(v, True), True),
+    # display
+    "disp_units": (lambda v: _as_bool(v, True), True),
+    "disp_decimals": (lambda v: _as_int(v, 1, 0, 4), 1),
+    "disp_description": (lambda v: _as_bool(v, True), True),
+    "disp_density": (lambda v: _as_choice(v, "comfortable", DENSITIES), "comfortable"),
+    "disp_tab": (lambda v: _as_text(v, "all", 24) or "all", "all"),
+    "disp_sort": (lambda v: _as_choice(v, "inst", ("inst", "name", "type", "value")), "inst"),
+    # routing
+    "route_bbmd": (lambda v: _as_text(v, "", 120), ""),
+    "route_ttl": (lambda v: _as_int(v, DEFAULT_TTL, MIN_TTL, MAX_TTL), DEFAULT_TTL),
+    "route_foreign": (lambda v: _as_bool(v, False), False),
+    "route_networks": (lambda v: _as_text(v, "", 200), ""),
+    # adapters
+    "adapt_iface": (lambda v: _as_text(v, "", 120), ""),
+    "adapt_extra": (lambda v: _as_text(v, "", 200), ""),
+    # cache / export
+    "cache_hours": (lambda v: _as_int(v, DEFAULT_CACHE_HOURS, MIN_CACHE_HOURS, MAX_CACHE_HOURS),
+                    DEFAULT_CACHE_HOURS),
+    "export_format": (lambda v: _as_choice(v, "csv", EXPORT_FORMATS), "csv"),
+}
+
+DEFAULTS = {key: default for key, (_, default) in SPEC.items()}
+
+_PATH = None
+_STATE = dict(DEFAULTS)
+_STATE["enabled_types"] = list(DEFAULT_ENABLED)
+
+
+def configure(path):
+    """Point the store at a file and load it."""
+    global _PATH
+    _PATH = path
+    load()
 
 
 def load():
@@ -82,21 +189,19 @@ def load():
     if not isinstance(payload, dict):
         return
     with _LOCK:
-        if "enabled_types" in payload:
-            _STATE["enabled_types"] = _clean_types(payload["enabled_types"])
-        if "poll_ms" in payload:
-            _STATE["poll_ms"] = _clean_poll(payload["poll_ms"])
+        for key, (clean, _default) in SPEC.items():
+            if key in payload:
+                _STATE[key] = clean(payload[key])
 
 
 def save():
     if not _PATH:
         return
     with _LOCK:
-        payload = {
-            "version": 1,
-            "enabled_types": list(_STATE["enabled_types"]),
-            "poll_ms": _STATE["poll_ms"],
-        }
+        payload = {"version": 2}
+        for key in SPEC:
+            value = _STATE[key]
+            payload[key] = list(value) if isinstance(value, list) else value
     tmp = _PATH + ".tmp"
     try:
         os.makedirs(os.path.dirname(_PATH), exist_ok=True)
@@ -109,22 +214,33 @@ def save():
 
 def snapshot():
     with _LOCK:
-        return {
-            "enabled_types": list(_STATE["enabled_types"]),
-            "poll_ms": _STATE["poll_ms"],
-        }
+        out = {}
+        for key in SPEC:
+            value = _STATE[key]
+            out[key] = list(value) if isinstance(value, list) else value
+        return out
 
 
-def update(enabled_types=None, poll_ms=None):
+def update(**changes):
+    """Apply any subset of the known keys, clamped, then persist."""
     with _LOCK:
-        if enabled_types is not None:
-            _STATE["enabled_types"] = _clean_types(enabled_types)
-        if poll_ms is not None:
-            _STATE["poll_ms"] = _clean_poll(poll_ms)
+        for key, (clean, _default) in SPEC.items():
+            if key in changes and changes[key] is not None:
+                _STATE[key] = clean(changes[key])
     save()
     return snapshot()
 
 
+def reset():
+    """Back to factory defaults (used by the Settings view's Reset button)."""
+    with _LOCK:
+        for key, (_clean, default) in SPEC.items():
+            _STATE[key] = list(default) if isinstance(default, list) else default
+    save()
+    return snapshot()
+
+
+# ------------------------------------------------------------------- accessors
 def type_enabled(obj_type):
     """Should this object type appear in a device walk?"""
     if obj_type in ALWAYS_TYPES:
@@ -141,3 +257,15 @@ def enabled_types():
 def poll_ms():
     with _LOCK:
         return _STATE["poll_ms"]
+
+
+def get(key, default=None):
+    with _LOCK:
+        value = _STATE.get(key, default)
+        return list(value) if isinstance(value, list) else value
+
+
+def cache_seconds():
+    """How long the on-disk device cache is trusted, in seconds (0 = never)."""
+    with _LOCK:
+        return float(_STATE["cache_hours"]) * 3600.0

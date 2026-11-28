@@ -81,7 +81,7 @@ class MstpSlaveSim(BacnetSimulator):
         self._buffer = b""
 
     # -- outbound ----------------------------------------------------------
-    def _send(self, apdu: bytes, addr=None):
+    def _send(self, apdu: bytes, addr=None, device=None):
         frame = build_frame(FRAME_DATA_NOT_EXPECTING_REPLY, self.master_mac,
                             self.mac, apdu_to_npdu(apdu))
         try:

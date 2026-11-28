@@ -78,10 +78,16 @@ button { cursor: pointer; }
 
 /* ------------------------------------------------------------- app shell */
 .shell {
-  display: grid; grid-template-columns: 74px 320px minmax(0, 1fr) 0;
+  display: grid;
+  grid-template-columns: 74px var(--sb-w, 320px) minmax(0, 1fr) 0;
   height: calc(100vh - 54px - 26px); overflow: hidden;
+  transition: grid-template-columns .18s ease;
 }
-.shell.drawer-open { grid-template-columns: 74px 320px minmax(0, 1fr) 392px; }
+.shell.drawer-open { grid-template-columns: 74px var(--sb-w, 320px) minmax(0, 1fr) 392px; }
+.shell.sb-hidden { grid-template-columns: 74px 0 minmax(0, 1fr) 0; }
+.shell.sb-hidden.drawer-open { grid-template-columns: 74px 0 minmax(0, 1fr) 392px; }
+.shell.no-sidebar { grid-template-columns: 74px 0 minmax(0, 1fr) 0; }
+.shell.no-sidebar.drawer-open { grid-template-columns: 74px 0 minmax(0, 1fr) 392px; }
 
 /* ------------------------------------------------------------------ rail */
 .rail {
@@ -691,3 +697,170 @@ table.points tbody tr.vspacer td { padding: 0 !important; border: 0 !important; 
   width: 68px; padding: 5px 8px; border: 1px solid var(--line); border-radius: 5px;
   font: inherit; font-size: 12.5px; text-align: right;
 }
+
+/* ---------------------------------------------- sidebar panels & controls */
+.sidebar { position: relative; }
+.sb-panel {
+  display: flex; flex-direction: column; min-height: 0; flex: 1 1 auto;
+  overflow: hidden;
+}
+.sb-panel[hidden] { display: none; }
+.sb-body {
+  flex: 1 1 auto; min-height: 0; overflow: auto; display: flex;
+  flex-direction: column; gap: 2px;
+}
+.sb-field { padding: 0; }
+.sb-field.hide { display: none; }
+
+/* Advanced routing disclosure — keeps the everyday form short so the
+   device list stays above the fold. */
+.sb-adv {
+  border: 1px solid var(--line);
+  border-radius: 8px;
+  background: color-mix(in srgb, var(--card) 60%, transparent);
+}
+.sb-adv > summary {
+  display: flex;
+  align-items: center;
+  gap: 7px;
+  padding: 7px 9px;
+  cursor: pointer;
+  list-style: none;
+  font-size: 11.5px;
+  font-weight: 600;
+  color: var(--ink);
+  border-radius: 8px;
+  user-select: none;
+}
+.sb-adv > summary::-webkit-details-marker { display: none; }
+.sb-adv > summary:hover { background: color-mix(in srgb, var(--blue) 8%, transparent); }
+.sb-adv > summary .ico { width: 13px; height: 13px; opacity: .6; flex: 0 0 auto; }
+.sb-adv > summary em {
+  font-style: normal;
+  font-weight: 500;
+  font-size: 10.5px;
+  color: var(--muted);
+  margin-left: auto;
+}
+.sb-adv > summary::after {
+  content: "";
+  width: 6px; height: 6px;
+  border-right: 1.5px solid var(--muted);
+  border-bottom: 1.5px solid var(--muted);
+  transform: rotate(45deg);
+  margin-left: 2px;
+  transition: transform .15s ease;
+}
+.sb-adv[open] > summary::after { transform: rotate(-135deg); }
+.sb-adv[open] > summary { border-bottom: 1px solid var(--line); border-radius: 8px 8px 0 0; }
+.sb-adv-body { display: grid; gap: 9px; padding: 9px; }
+.sb-field-devices {
+  display: flex; flex-direction: column; min-height: 160px; flex: 1 1 auto;
+}
+.sb-field-devices .device-list { flex: 1 1 auto; }
+
+/* the drag handle on the right edge */
+.sb-resize {
+  position: absolute; top: 0; right: -3px; bottom: 0; width: 7px;
+  cursor: col-resize; z-index: 30; background: transparent;
+}
+.sb-resize::after {
+  content: ""; position: absolute; top: 50%; right: 3px; width: 2px; height: 34px;
+  transform: translateY(-50%); border-radius: 2px; background: #d3dee7;
+  transition: background .15s ease;
+}
+.sb-resize:hover::after, body.sb-resizing .sb-resize::after { background: var(--blue); }
+body.sb-resizing { cursor: col-resize; user-select: none; }
+body.sb-resizing .shell { transition: none; }
+
+/* small square icon buttons in the panel head */
+.sb-btn { width: 24px; height: 24px; padding: 0; display: inline-grid; place-items: center; }
+.sb-btn .ico { width: 15px; height: 15px; }
+.panel-head .sb-btn + .sb-btn { margin-left: 2px; }
+
+/* floating "show panel" tab when the sidebar is collapsed */
+.sb-show {
+  position: fixed; left: 74px; top: 50%; transform: translateY(-50%);
+  z-index: 40; width: 20px; height: 58px; border: 1px solid var(--line);
+  border-left: 0; border-radius: 0 8px 8px 0; background: #fff; color: var(--navy-600);
+  display: grid; place-items: center; box-shadow: var(--shadow); padding: 0;
+}
+.sb-show .ico { width: 16px; height: 16px; }
+.sb-show:hover { background: #f4f7fa; color: var(--red); }
+.sb-show[hidden] { display: none; }
+
+/* field customiser popover */
+.sb-custom {
+  position: absolute; left: 12px; right: 12px; top: 40px; z-index: 50;
+  background: #fff; border: 1px solid var(--line); border-radius: 9px;
+  box-shadow: 0 12px 30px rgba(9,30,48,.18); padding: 10px 12px;
+}
+.sb-custom[hidden] { display: none; }
+.sb-custom h3 {
+  margin: 0 0 8px; font-size: 10.5px; letter-spacing: 1px; text-transform: uppercase;
+  color: var(--ink-3);
+}
+.sb-custom label {
+  display: flex; align-items: center; gap: 8px; font-size: 12px;
+  padding: 4px 0; color: var(--ink); cursor: pointer;
+}
+.sb-custom input { accent-color: var(--red); }
+.sb-custom .sb-custom-foot {
+  display: flex; justify-content: space-between; margin-top: 8px;
+  padding-top: 8px; border-top: 1px solid var(--line-2);
+}
+
+/* ---------------------------------------------------------------- settings
+ * A settings suite, not a form.  Two columns of label/control rows inside a
+ * card, a sticky save bar at the bottom, and a real switch for booleans so
+ * the state is obvious at a glance.
+ */
+.settings-wrap { max-width: 1080px; padding-bottom: 60px; }
+.head-actions { display: flex; gap: 8px; flex: none; }
+.set-grid { display: grid; grid-template-columns: repeat(auto-fit, minmax(320px, 1fr)); gap: 2px 28px; }
+.set-row {
+  display: flex; align-items: center; justify-content: space-between; gap: 14px;
+  min-height: 40px; padding: 6px 0; border-bottom: 1px solid var(--line);
+  font-size: 12.5px;
+}
+.set-grid > .set-row:last-child { border-bottom: 0; }
+.set-label { display: flex; flex-direction: column; gap: 2px; color: var(--ink); }
+.set-hint { font-size: 11px; line-height: 1.4; color: var(--muted); max-width: 340px; }
+.set-row input[type="text"], .set-row input[type="number"], .set-row select {
+  min-width: 150px; max-width: 220px; height: 30px; padding: 0 8px;
+  border: 1px solid var(--line); border-radius: 6px; background: var(--card);
+  color: var(--ink); font: inherit; font-size: 12.5px;
+}
+.set-row input[type="text"]:focus, .set-row input[type="number"]:focus,
+.set-row select:focus { outline: none; border-color: var(--blue); box-shadow: 0 0 0 3px var(--blue-soft, rgba(56,132,255,.16)); }
+.set-num { display: inline-flex; align-items: center; gap: 6px; }
+.set-num input { width: 84px; min-width: 84px; text-align: right; }
+.set-unit { font-size: 11.5px; color: var(--muted); }
+.set-toggle { cursor: pointer; }
+.switch { position: relative; display: inline-flex; flex: none; }
+.switch input { position: absolute; opacity: 0; width: 100%; height: 100%; margin: 0; cursor: pointer; }
+.switch-track {
+  width: 38px; height: 21px; border-radius: 999px; background: var(--line-strong, #cfd6e0);
+  position: relative; transition: background .16s ease;
+}
+.switch-track::after {
+  content: ""; position: absolute; top: 2px; left: 2px; width: 17px; height: 17px;
+  border-radius: 50%; background: #fff; box-shadow: 0 1px 2px rgba(0,0,0,.25);
+  transition: transform .16s ease;
+}
+.switch input:checked + .switch-track { background: var(--blue); }
+.switch input:checked + .switch-track::after { transform: translateX(17px); }
+.switch input:focus-visible + .switch-track { box-shadow: 0 0 0 3px var(--blue-soft, rgba(56,132,255,.25)); }
+.cache-actions { justify-content: flex-start; flex-wrap: wrap; align-items: center; }
+.cache-actions .muted { margin-left: auto; font-size: 11.5px; }
+.settings-bar {
+  position: sticky; bottom: 0; display: flex; align-items: center; justify-content: flex-end;
+  gap: 14px; padding: 12px 0 4px; margin-top: 4px;
+  background: linear-gradient(to top, var(--bg) 62%, transparent);
+}
+.settings-bar .muted { font-size: 12px; }
+
+/* Compact density: the point table shrinks to 34 px rows. */
+body.dense .point-name { font-size: 12.5px; }
+body.dense .point-desc { display: none; }
+body.dense .table-wrap td { padding-top: 2px; padding-bottom: 2px; }

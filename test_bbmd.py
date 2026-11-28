@@ -107,9 +107,9 @@ def test_load_pipeline():
     calls = {"rpm": 0}
     original = server.ip_client.read_property_multiple
 
-    def counting(address, specs, timeout=4.0):
+    def counting(address, specs, timeout=4.0, device=None):
         calls["rpm"] += 1
-        return original(address, specs, timeout=timeout)
+        return original(address, specs, timeout=timeout, device=device)
 
     server.ip_client.read_property_multiple = counting
     try:

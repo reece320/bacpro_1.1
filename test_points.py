@@ -487,9 +487,9 @@ def test_refresh_is_scoped_to_the_selected_type():
     try:
         _load(47863, 5005)
 
-        def spy(address, objects):
+        def spy(address, objects, device=None):
             seen.append({o["type"] for o in objects})
-            return real(address, objects)
+            return real(address, objects, device=device)
 
         server.read_live_batch = spy
         try:

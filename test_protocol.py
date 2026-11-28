@@ -109,7 +109,7 @@ def main():
         from bacnet.client import encode_rpm, parse_rpm_ack
         captured = []
         original_send = sim._send
-        sim._send = lambda apdu, a: captured.append(apdu)
+        sim._send = lambda apdu, a, device=None: captured.append(apdu)
         try:
             sim._handle_rpm(encode_rpm(42, [(8, inst, [PROPERTIES["object-name"],
                                                        PROPERTIES["vendor-name"]])]), addr)

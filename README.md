@@ -439,6 +439,75 @@ single-shot tool misses.
 > falls back to an ephemeral port rather than pretending the network is empty — but in
 > that state only directed/unicast targets will answer.
 
+### Routed (ARCNET) discovery and a UI that gets out of the way (1.6.0)
+
+Automated Logic and other site controllers are frequently not on the IP network at all: they
+sit on an ARCNET or MS/TP segment behind a BACnet router. This release makes those devices
+discoverable and writable, and reworks the console shell so the connection panel is only
+present when it is useful.
+
+#### Why ARCNET devices were invisible
+
+An ARCNET controller has a one-octet MAC and no IP address. It never hears a plain Who-Is,
+because a plain Who-Is has no destination specifier and a router will not forward it. What a
+router *will* forward is a Who-Is carrying either a global broadcast (DNET `0xFFFF`) or the
+number of the downstream network, both with a zero-length DADR. bacpro now sends those in
+addition to the ordinary local broadcast, so one scan finds the IP devices and everything
+behind every router at once.
+
+The subtle bug was in the NPDU encoder, which tested the destination address for truthiness:
+
+```python
+if dnet is not None and dadr:      # b"" is falsy -> the specifier was dropped
+```
+
+A zero-length DADR is exactly what a routed broadcast needs, so the request silently went out
+as a local one and the router ignored it. The test is now `dadr is not None`.
+
+#### Routes are keyed by device, not by address
+
+Every device behind one router answers from the router's own IP and port. Keying the learned
+route table on `(host, port)` alone meant the last I-Am won and every read went to the wrong
+MAC — which surfaces as "answered Who-Is but not ReadProperty". Routes are now keyed on
+`(host, port, device_instance)`, with a newest-first fallback for callers that only know the
+address.
+
+#### What the device list shows
+
+A routed device carries its network number and remote MAC, so the row reads
+`via router, net 100, MAC 05` instead of pretending to be an IP device. The sidebar has a
+**Routed networks** field for naming segments directly, and the global broadcast is on by
+default.
+
+#### The sidebar is a tool, not furniture
+
+The connection panel now appears only on the two views that connect to something: **Devices**
+shows the BACnet panel, **Modbus** shows the Modbus panel, and Alarms, Command, Network and
+Settings get the full width. The panel can be collapsed to a 20 px tab, dragged between 240
+and 560 px, and trimmed field by field through the sliders button. All of it is remembered in
+`localStorage`, so the console opens the way it was left. Double-clicking the drag handle
+resets the width.
+
+#### A real settings suite
+
+Settings is now eight sections, all persisted server-side in `settings.json` and all wired to
+behaviour rather than decoration:
+
+| Section | What it controls |
+| --- | --- |
+| Discovery | Who-Is wait, global broadcast, routed networks, auto-open first device, re-verify, report missing |
+| Polling | Refresh interval, pause while the window is in the background |
+| Writes & overrides | Default priority, confirm before writing, relinquish-all behaviour |
+| Display | Units, decimal places, descriptions, row density, opening tab, default sort |
+| Routing & BBMD | BBMD address, foreign-device TTL, auto-registration, hidden networks |
+| Adapters | Preferred network card, extra directed broadcast addresses |
+| Cache & export | Cache lifetime in hours, CSV or JSON export, three cache-clearing buttons |
+| Object types | The nine point types plus the ten optional non-point types |
+
+Every key is clamped on the server (`settings.SPEC` holds a cleaner and a default for each),
+so an old file or a hand-edited one still loads. Clearing the cache drops the in-memory
+object lists, the on-disk device cache, and the learned RPM batch widths independently.
+
 ### Load speed, units, priorities and the points bar (1.5.0)
 
 This release is mostly about the two things an operator notices first: how long a big

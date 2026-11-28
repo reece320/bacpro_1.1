@@ -618,7 +618,15 @@ class BacnetClient:
         """
         control = 0x04 if expecting_reply else 0x00
         body = b""
-        if dnet is not None and dadr:
+        # A *zero-length* DADR is meaningful, not absent: DLEN 0 with a DNET is
+        # how BACnet says "broadcast on that network" (DNET 0xFFFF = the global
+        # broadcast, any other value = a remote broadcast onto that network).
+        # That is the only form a router forwards downstream, so it is the only
+        # way to find a controller sitting on an ARCNET or MS/TP segment behind
+        # a router.  Testing ``dadr`` for truthiness instead of ``is not None``
+        # silently dropped the destination specifier and turned a routed
+        # broadcast into a local one.
+        if dnet is not None and dadr is not None:
             control |= 0x20
             body += struct.pack(">HB", int(dnet) & 0xFFFF, len(dadr))
             body += bytes(dadr) + bytes([hop & 0xFF])
@@ -855,7 +863,9 @@ class BacnetClient:
             record["via"] = tuple(via)
         with self._iam_lock:
             self._iams.append(record)
-        self._learn_route(addr, info or {}, via, local_port)
+        route_info = dict(info or {})
+        route_info["device_instance"] = instance
+        self._learn_route(addr, route_info, via, local_port)
 
     # ------------------------------------------------------------------
     # Routing: how to actually reach a device that answered Who-Is
@@ -879,12 +889,12 @@ class BacnetClient:
             Which of our sockets heard it.  A device that filters on the source
             address of the request only answers that socket.
         """
-        key = (addr[0], int(addr[1]))
+        key = (addr[0], int(addr[1]), int(info.get("device_instance") or 0))
         entry = {"snet": info.get("snet"), "sadr": info.get("sadr"),
                  "via": tuple(via) if via else None,
                  "local_port": local_port, "seen": time.time()}
         with self._route_lock:
-            previous = self._routes.get(key)
+            previous = self._routes.get(key) or self._routes.get(key[:2])
             if previous and previous.get("local_port") and not local_port:
                 entry["local_port"] = previous["local_port"]
             # A fresh I-Am updates how to reach the device, but the rung that
@@ -894,16 +904,63 @@ class BacnetClient:
                 entry["winner"] = previous["winner"]
             self._routes[key] = entry
 
-    def route_for(self, address) -> dict:
-        """The learned route for an address, or an empty dict."""
+    def _route_key(self, address, device=None):
+        """Key a route by device instance when we know it, else by address.
+
+        An address is not a device.  Every controller on an ARCNET or MS/TP
+        segment behind one router answers from the *router's* IP, so keying the
+        learned route on (host, port) alone leaves one entry shared by all of
+        them: the last I-Am wins and every read is then addressed to the wrong
+        MAC.  The device instance is the only stable identity here.
+        """
         try:
-            key = (str(address[0]), int(address[1]))
+            base = (str(address[0]), int(address[1]))
         except (TypeError, IndexError, ValueError):
+            return None
+        try:
+            inst = int(device) if device is not None else 0
+        except (TypeError, ValueError):
+            inst = 0
+        return base + (inst,)
+
+    def _routes_for_address(self, address):
+        """Every learned route that shares this (host, port), newest first."""
+        try:
+            base = (str(address[0]), int(address[1]))
+        except (TypeError, IndexError, ValueError):
+            return []
+        with self._route_lock:
+            matches = [(key, entry) for key, entry in self._routes.items()
+                       if key[:2] == base]
+        matches.sort(key=lambda item: item[1].get("seen") or 0, reverse=True)
+        return matches
+
+    def route_for(self, address, device=None) -> dict:
+        """The learned route for a device (or an address), or an empty dict.
+
+        With a device instance this is exact.  Without one -- a caller that
+        only knows the address -- fall back to the newest route heard from that
+        address.  That keeps single-device code (and a plain controller) working
+        while still never confusing two devices behind one router when the
+        instance *is* known.
+        """
+        key = self._route_key(address, device)
+        if key is None:
             return {}
         with self._route_lock:
-            return dict(self._routes.get(key) or {})
+            entry = self._routes.get(key)
+        if entry is not None:
+            return dict(entry)
+        if device is not None:
+            # A route learned before we knew the instance, keyed by address.
+            with self._route_lock:
+                entry = self._routes.get(key[:2])
+            if entry is not None:
+                return dict(entry)
+        matches = self._routes_for_address(address)
+        return dict(matches[0][1]) if matches else {}
 
-    def _send_plan(self, address) -> tuple:
+    def _send_plan(self, address, device=None) -> tuple:
         """Ordered list of ``(socket, destination, npdu_kwargs)`` to try.
 
         The order is deliberate.  A routed or relayed device is tried with its
@@ -922,7 +979,7 @@ class BacnetClient:
             port = int(address[1])
         except (TypeError, IndexError, ValueError):
             port = DEFAULT_PORT
-        route = self.route_for((host, port))
+        route = self.route_for((host, port), device)
         plan: list[tuple] = []
         seen: set = set()
 
@@ -1003,7 +1060,7 @@ class BacnetClient:
         return "direct unicast"
 
     def _transact(self, build_apdu, address, timeout: float, retries: int,
-                  label: str, segment_parser=None):
+                  label: str, segment_parser=None, device=None):
         """Send a confirmed request, walking the route ladder until one answers.
 
         Returns the slot value: ``{"ok": True}`` for a SimpleACK, the parsed
@@ -1011,7 +1068,7 @@ class BacnetClient:
         last error if every strategy and retry fails.
         """
         last_error: Optional[Exception] = None
-        plan, pinned = self._send_plan(address)
+        plan, pinned = self._send_plan(address, device)
         if not plan:
             plan = [(self.sock, tuple(address), {})]
             pinned = False
@@ -1065,7 +1122,7 @@ class BacnetClient:
                     if slot["error"]:
                         last_error = slot["error"]
                         continue
-                    self._pin_route(address, sock, dest, kwargs)
+                    self._pin_route(address, sock, dest, kwargs, device)
                     result = slot["value"]
                     if isinstance(result, dict) and result.get("ok"):
                         return result
@@ -1082,27 +1139,38 @@ class BacnetClient:
                 if pinned and index == 0:
                     # The pinned route has gone quiet.  Drop it and walk the
                     # full ladder on the next pass rather than trusting it.
-                    self._clear_pin(address)
-                    plan, pinned = self._send_plan(address)
+                    self._clear_pin(address, device)
+                    plan, pinned = self._send_plan(address, device)
                     deadline = time.time() + timeout
 
         raise last_error or BacnetTimeout(f"{label} timed out")
 
-    def _pin_route(self, address, sock, dest, kwargs) -> None:
+    def _resolve_route_key(self, address, device=None):
+        """The key of the route actually stored for this device/address."""
+        key = self._route_key(address, device)
+        if key is None:
+            return None
+        with self._route_lock:
+            if key in self._routes:
+                return key
+            if device is not None and key[:2] in self._routes:
+                return key[:2]
+        matches = self._routes_for_address(address)
+        return matches[0][0] if matches else key
+
+    def _pin_route(self, address, sock, dest, kwargs, device=None) -> None:
         """Remember the rung that just carried a confirmed request."""
-        try:
-            key = (str(address[0]), int(address[1]))
-        except (TypeError, IndexError, ValueError):
+        key = self._resolve_route_key(address, device)
+        if key is None:
             return
         with self._route_lock:
             entry = self._routes.setdefault(key, {})
             entry["winner"] = {"sock": sock, "dest": tuple(dest),
                                "kwargs": dict(kwargs), "at": time.time()}
 
-    def _clear_pin(self, address) -> None:
-        try:
-            key = (str(address[0]), int(address[1]))
-        except (TypeError, IndexError, ValueError):
+    def _clear_pin(self, address, device=None) -> None:
+        key = self._resolve_route_key(address, device)
+        if key is None:
             return
         with self._route_lock:
             entry = self._routes.get(key)
@@ -1117,9 +1185,9 @@ class BacnetClient:
         conformant device must have, so a failure is a reachability failure and
         not a property-support quirk.
         """
-        route = self.route_for(address)
+        route = self.route_for(address, instance)
         results = []
-        plan, _pinned = self._send_plan(address)
+        plan, _pinned = self._send_plan(address, instance)
         for sock, dest, kwargs in plan:
             invoke = self._next_invoke()
             slot = {"event": threading.Event(), "value": None, "error": None}
@@ -1169,9 +1237,9 @@ class BacnetClient:
             "working": worked["strategy"] if worked else None,
         }
 
-    def explain(self, address) -> str:
+    def explain(self, address, device=None) -> str:
         """A one-line, human explanation of why a read failed."""
-        route = self.route_for(address)
+        route = self.route_for(address, device)
         attempts = self.attempts_for(address)
         if route.get("via"):
             return ("This device was relayed by a BBMD at %s:%s, so it is not on "
@@ -1329,7 +1397,9 @@ class BacnetClient:
                ranges: Optional[Iterable[tuple]] = None,
                timeout: Optional[float] = None,
                broadcasts: Optional[Iterable[str]] = None,
-               auto_broadcast: bool = True) -> list[dict]:
+               auto_broadcast: bool = True,
+               networks: Optional[Iterable[int]] = None,
+               global_broadcast: bool = True) -> list[dict]:
         """Send Who-Is and collect I-Am replies.
 
         ``ranges`` is a list of inclusive (low, high) device-instance ranges.
@@ -1340,6 +1410,17 @@ class BacnetClient:
         ASHRAE 135 clause 16.10.1 defines those parameters as context-tagged
         UNSIGNED values ([0] low limit, [1] high limit) encoded with the minimum
         number of octets -- not as object identifiers.
+
+        ``global_broadcast`` adds a Who-Is with a destination specifier of
+        DNET 0xFFFF / DLEN 0, which every BACnet router is required to forward
+        onto each of its downstream networks.  Without it, a device on an
+        ARCNET (or MS/TP, or Ethernet) segment behind a router never hears the
+        Who-Is at all: the plain local broadcast stops at the router, and a
+        unicast to the router only ever asks the router's own device.
+
+        ``networks`` adds a remote broadcast per network number, for the sites
+        where the router does not forward the global broadcast (some older
+        ARCNET bridges do not) and the operator knows the network number.
         """
         timeout = self.timeout if timeout is None else timeout
         request_ranges: list[tuple[int, int]] = []
@@ -1348,13 +1429,31 @@ class BacnetClient:
         elif low is not None and high is not None:
             request_ranges.append((int(low), int(high)))
 
-        npdus: list[bytes] = []
+        apdus: list[bytes] = []
         if request_ranges:
             for lo, hi in request_ranges:
-                apdu = bytes([0x10, 0x08]) + enc.ctx_uint(0, lo) + enc.ctx_uint(1, hi)
-                npdus.append(self._npdu(apdu))
+                apdus.append(bytes([0x10, 0x08]) + enc.ctx_uint(0, lo) + enc.ctx_uint(1, hi))
         else:
-            npdus.append(self._npdu(bytes([0x10, 0x08])))
+            apdus.append(bytes([0x10, 0x08]))
+
+        npdus: list[bytes] = [self._npdu(apdu) for apdu in apdus]
+
+        # Routed variants: the same Who-Is, wrapped with a destination network
+        # and a zero-length MAC so a router forwards it downstream.
+        remote_nets = []
+        for net in (networks or []):
+            try:
+                net = int(net)
+            except (TypeError, ValueError):
+                continue
+            if 1 <= net <= 0xFFFE and net not in remote_nets:
+                remote_nets.append(net)
+        if global_broadcast:
+            for apdu in apdus:
+                npdus.append(self._npdu(apdu, dnet=0xFFFF, dadr=b"", hop=255))
+        for net in remote_nets:
+            for apdu in apdus:
+                npdus.append(self._npdu(apdu, dnet=net, dadr=b"", hop=255))
 
         # Which socket sends what.  A directed broadcast must leave the adapter
         # that owns that subnet, otherwise the kernel routes it out of whichever
@@ -1501,7 +1600,8 @@ class BacnetClient:
 
     def read_property(self, address: tuple, obj_type: int, instance: int,
                       prop_id: int, array_index: Optional[int] = None,
-                      timeout: Optional[float] = None, retries: int = 1):
+                      timeout: Optional[float] = None, retries: int = 1,
+                      device: Optional[int] = None):
         timeout = self.timeout if timeout is None else timeout
 
         def build(invoke):
@@ -1514,11 +1614,13 @@ class BacnetClient:
 
         result = self._transact(
             build, address, timeout, retries,
-            f"ReadProperty {obj_type}:{instance} property {prop_id}")
+            f"ReadProperty {obj_type}:{instance} property {prop_id}",
+            device=device)
         return result["value"] if isinstance(result, dict) else result
 
     def read_property_multiple(self, address: tuple, specs,
-                               timeout: Optional[float] = None, retries: int = 0):
+                               timeout: Optional[float] = None, retries: int = 0,
+                               device: Optional[int] = None):
         """Read many properties in one request (Clause 15.7 ReadPropertyMultiple).
 
         ``specs`` is ``[(obj_type, instance, [prop_id | (prop_id, index), ...])]``.
@@ -1532,23 +1634,26 @@ class BacnetClient:
         result = self._transact(
             lambda invoke: encode_rpm(invoke, specs), address, timeout, retries,
             "ReadPropertyMultiple",
-            segment_parser=lambda data: {"rpm": parse_rpm_ack(data)})
+            segment_parser=lambda data: {"rpm": parse_rpm_ack(data)},
+            device=device)
         entries = result.get("rpm") if isinstance(result, dict) else None
         if entries is None:
             raise BacnetError("Malformed ReadPropertyMultiple-ACK")
         return {(e["object_type"], e["object_instance"]): e for e in entries}
 
     def read_array(self, address: tuple, obj_type: int, instance: int,
-                   prop_id: int, max_items: int = 512) -> list:
+                   prop_id: int, max_items: int = 512,
+                   device: Optional[int] = None) -> list:
         """Read an array property by first reading index 0 (the count)."""
-        count = self.read_property(address, obj_type, instance, prop_id, array_index=0)
+        count = self.read_property(address, obj_type, instance, prop_id,
+                                   array_index=0, device=device)
         if not isinstance(count, int):
             return []
         count = min(count, max_items)
         items = []
         for index in range(1, count + 1):
             items.append(self.read_property(address, obj_type, instance, prop_id,
-                                            array_index=index))
+                                            array_index=index, device=device))
         return items
 
     # ------------------------------------------------------------------
@@ -1556,7 +1661,8 @@ class BacnetClient:
     # ------------------------------------------------------------------
     def write_property(self, address: tuple, obj_type: int, instance: int,
                        prop_id: int, value, priority=None,
-                       array_index=None, timeout=None, retries: int = 0):
+                       array_index=None, timeout=None, retries: int = 0,
+                       device: Optional[int] = None):
         """Write a property.  ``value=None`` relinquishes the priority slot."""
         timeout = self.timeout if timeout is None else timeout
 
@@ -1572,5 +1678,6 @@ class BacnetClient:
             return apdu
 
         self._transact(build, address, timeout, retries,
-                       f"WriteProperty {obj_type}:{instance} property {prop_id}")
+                       f"WriteProperty {obj_type}:{instance} property {prop_id}",
+                       device=device)
         return True

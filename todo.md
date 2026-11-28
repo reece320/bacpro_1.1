@@ -130,3 +130,18 @@ settings hide the 162 non-point objects, all-types-on shows 297, analog-only sho
 Measured: site 1.22 s -> 0.17 s, 1000 pt 8.21 s -> 0.94 s, 3000 pt 25.05 s -> 2.94 s,
 3000 pt @150 ms 90.40 s -> 9.98 s. First sweep after a restart is now as fast as the
 steady state (0.79 s cold vs 18.92 s before).
+
+## 11. Round I — v1.6.0 "routed (ARCNET) discovery + a UI that gets out of the way"
+- [x] `_npdu()` accepts a zero-length DADR so a global/remote broadcast can be encoded
+- [x] `who_is(networks=, global_broadcast=)`: global broadcast (DNET 0xFFFF) + per-network
+      remote broadcast, on every adapter and through a BBMD
+- [x] Simulator "router" personality: local device + ARCNET devices on a downstream net that
+      only answer a global/remote Who-Is and only accept reads carrying DNET/SADR
+- [x] `/api/discover` + `/api/scan/start` accept `networks` and `global`; device rows carry
+      `network` / `mac` so the list can show "via router, net 100, MAC 5"
+- [x] Tests: NPDU encoding, global-broadcast discovery, routed read, plain scan unaffected
+- [x] Sidebar only on the views that need it; BACnet panel on Devices, Modbus panel on Modbus
+- [x] Sidebar collapsible, drag-resizable, and field-customisable (persisted)
+- [x] Settings suite: discovery, polling, writes, display, routing, adapters, cache, export
+- [x] Full UI review + screenshots
+- [x] Bump 1.6.0, tests, README, exe, zip, commit

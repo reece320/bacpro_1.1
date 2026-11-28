@@ -296,10 +296,111 @@ def test_plain_device_unchanged():
         client.close()
 
 
+def test_zero_length_dadr_encoding():
+    print("\n-- broadcast to a downstream network (ARCNET / MS-TP behind a router) --")
+    # A zero-length DADR is the *only* form a router forwards downstream: it
+    # means "broadcast on that network".  Truthiness-testing the DADR used to
+    # drop the destination specifier and silently turn it into a local broadcast.
+    glob = bc.BacnetClient._npdu(b"\x10\x08", expecting_reply=False,
+                                 dnet=0xFFFF, dadr=b"", hop=255)
+    info = npdu_info(glob)
+    check("global broadcast keeps the destination specifier",
+          info is not None and info["dnet"] == 0xFFFF, info)
+    check("global broadcast carries a zero-length DADR",
+          info is not None and info["dadr"] == b"", info)
+    check("global broadcast is not mistaken for a local one",
+          bool(glob[1] & 0x20), bin(glob[1]))
+
+    remote = bc.BacnetClient._npdu(b"\x10\x08", expecting_reply=False,
+                                   dnet=100, dadr=b"", hop=255)
+    rinfo = npdu_info(remote)
+    check("remote broadcast encodes DNET 100", rinfo["dnet"] == 100, rinfo)
+    check("remote broadcast carries a zero-length DADR", rinfo["dadr"] == b"", rinfo)
+
+    # A routed unicast still needs its real DADR.
+    uni = bc.BacnetClient._npdu(b"\x10\x08", dnet=100, dadr=b"\x05", hop=255)
+    uinfo = npdu_info(uni)
+    check("routed unicast keeps its MAC", uinfo["dadr"] == b"\x05", uinfo)
+
+
+def test_arcnet_simulator_router():
+    print("\n-- simulator: three controllers on an ARCNET segment behind a router --")
+    from bacnet.simulator import BacnetSimulator
+
+    sim = BacnetSimulator(port=0, router_net=100)
+    sim.start()
+    port = sim.port
+    client = bc.BacnetClient(port=0, timeout=1.5, demo_target=False)
+    target = [("127.0.0.1", port)]
+    try:
+        time.sleep(0.2)
+        plain = client.who_is(targets=target, timeout=1.2, global_broadcast=False)
+        plain_ids = sorted(d["device_instance"] for d in plain)
+        check("a plain local Who-Is does not reach ARCNET devices",
+              all(i < 7000 for i in plain_ids), plain_ids)
+
+        glob = client.who_is(targets=target, timeout=1.2, global_broadcast=True)
+        glob_ids = sorted(d["device_instance"] for d in glob)
+        check("a global broadcast reaches the ARCNET devices",
+              {7001, 7002, 7003}.issubset(set(glob_ids)), glob_ids)
+        by_id = {d["device_instance"]: d for d in glob}
+        check("the ARCNET I-Am carries network 100",
+              by_id.get(7001, {}).get("snet") == 100, by_id.get(7001))
+        check("each ARCNET device has its own MAC",
+              len({by_id.get(i, {}).get("sadr") for i in (7001, 7002, 7003)}) == 3,
+              {i: by_id.get(i, {}).get("sadr") for i in (7001, 7002, 7003)})
+
+        net100 = client.who_is(targets=target, timeout=1.2, global_broadcast=False,
+                               networks=[100])
+        check("a remote broadcast onto net 100 also reaches them",
+              {7001, 7002, 7003}.issubset(
+                  {d["device_instance"] for d in net100}),
+              sorted(d["device_instance"] for d in net100))
+        net200 = client.who_is(targets=target, timeout=1.2, global_broadcast=False,
+                               networks=[200])
+        check("a remote broadcast onto the wrong network reaches none of them",
+              not ({7001, 7002, 7003} & {d["device_instance"] for d in net200}),
+              sorted(d["device_instance"] for d in net200))
+
+        # The route-key collision: all three answer from the router's IP, so a
+        # read must be keyed by instance or the last I-Am wins for everyone.
+        addr = ("127.0.0.1", port)
+        name = client.read_property(addr, 8, 7001, 77, device=7001)
+        check("routed read of device 7001 resolves its own name",
+              name == "ARCNET-AHU-1", name)
+        name2 = client.read_property(addr, 8, 7002, 77, device=7002)
+        check("routed read of device 7002 resolves its own name",
+              name2 == "ARCNET-AHU-2", name2)
+
+        v = client.read_property(addr, 0, 3, 85, device=7001)
+        check("routed present-value reads a real number",
+              isinstance(v, (int, float)) and v > 0, v)
+        units = client.read_property(addr, 0, 3, 117, device=7001)
+        check("routed units reads Pa (53)", units == 53, units)
+
+        # Write isolation: writing 7002 must not touch 7001.
+        before = client.read_property(addr, 1, 1, 85, device=7001)
+        client.write_property(addr, 1, 1, 85, 55.5, priority=8, device=7002)
+        written = client.read_property(addr, 1, 1, 85, device=7002)
+        after = client.read_property(addr, 1, 1, 85, device=7001)
+        check("routed write lands on the addressed device", written == 55.5, written)
+        check("routed write leaves the neighbouring device untouched",
+              abs(after - before) < 3.0, (before, after))
+        client.write_property(addr, 1, 1, 85, None, priority=8, device=7002)
+        relinquished = client.read_property(addr, 1, 1, 85, device=7002)
+        check("routed relinquish drops the override",
+              relinquished != 55.5, relinquished)
+    finally:
+        client.close()
+        sim.stop()
+
+
 if __name__ == "__main__":
     test_npdu_roundtrip()
     test_routed_discovery_and_read()
     test_bbmd_relayed_device()
     test_plain_device_unchanged()
+    test_zero_length_dadr_encoding()
+    test_arcnet_simulator_router()
     print(f"\n{PASS} passed, {FAIL} failed")
     raise SystemExit(1 if FAIL else 0)

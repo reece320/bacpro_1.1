@@ -124,6 +124,56 @@ def _build_site_device() -> dict:
     }
 
 
+def _build_routed_devices(net: int) -> dict[int, dict]:
+    """Controllers on a downstream ARCNET segment behind a BACnet router.
+
+    An ARCNET device is not reachable by IP at all: it sits on its own LAN
+    behind a router, has a one-octet MAC address, and only ever hears a Who-Is
+    that the router forwarded -- which means a destination specifier of either
+    DNET 0xFFFF (global broadcast) or its own network number.  A plain local
+    Who-Is stops at the router, and a confirmed request that does not carry
+    DNET/SADR is dropped by the router without an error.
+
+    Modelling that here is the only way to prove that discovery and reads work
+    against the ARCNET controllers on site, because the failure mode is silence
+    rather than an error.
+    """
+    devices: dict[int, dict] = {}
+    profiles = [
+        (7001, "ARCNET-AHU-1", b"\x05", "AHU-1 controller on ARCNET"),
+        (7002, "ARCNET-AHU-2", b"\x11", "AHU-2 controller on ARCNET"),
+        (7003, "ARCNET-VAV-7", b"\x2A", "VAV-7 controller on ARCNET"),
+    ]
+    for instance, name, mac, description in profiles:
+        points = [
+            _point(0, 1, "Space Temperature", "Zone temperature sensor", 21.5, 62, 0.3),
+            _point(0, 2, "Duct Temperature", "Discharge air temperature", 14.2, 62, 0.2),
+            _point(0, 3, "Static Pressure", "Duct static pressure", 312.0, 53, 4.0),
+            _point(1, 1, "Damper Position", "Damper command", 45.0, 98, 1.5),
+            _point(2, 1, "Cooling Setpoint", "Occupied cooling setpoint", 23.0, 62),
+            _point(3, 1, "Fan Status", "Supply fan proof", 1),
+            _point(4, 1, "Fan Command", "Supply fan command", 1),
+            _point(5, 1, "Occupied", "Occupancy flag", 1),
+            _point(19, 1, "Operating Mode", "Unit operating mode", 1,
+                   states=["Off", "Fan Only", "Cooling", "Heating"]),
+        ]
+        devices[instance] = {
+            "instance": instance,
+            "name": name,
+            "model": f"ARC-{instance}",
+            "firmware": "2.4.0",
+            "software": "bacpro Sim 1.0",
+            "location": f"ARCNET net {net}",
+            "description": description,
+            "vendor_id": 999,
+            "vendor_name": "bacpro",
+            "points": points,
+            "net": net,
+            "mac": mac,
+        }
+    return devices
+
+
 def _build_devices(large_points: int = 0, site_device: bool = False) -> dict[int, dict]:
     ahu_points = [
         _point(0, 1, "Space Temperature", "Zone temperature sensor", 22.4, 62, 0.35),
@@ -262,9 +312,19 @@ class BacnetSimulator:
                  max_props_per_object: int = 0,
                  site_device: bool = False,
                  latency: float = 0.0,
-                 silent_unknown_property: bool = False):
+                 silent_unknown_property: bool = False,
+                 router_net: int = 0):
         self.port = port
         self.devices = _build_devices(large_points, site_device)
+        # Router role.  When ``router_net`` is set the simulator also stands in
+        # for a BACnet router with a downstream ARCNET segment carrying three
+        # controllers.  Those devices are only reachable through a forwarded
+        # broadcast and only answer a request that carries DNET/SADR, which is
+        # exactly how a real ARCNET segment behaves.
+        self.router_net = int(router_net or 0)
+        if self.router_net:
+            for inst, device in _build_routed_devices(self.router_net).items():
+                self.devices[inst] = device
         # A real controller is not instantaneous.  A routed MS/TP device or a
         # busy plant controller answers in tens of milliseconds; modelling that
         # is the only way to measure a load honestly.
@@ -302,6 +362,7 @@ class BacnetSimulator:
         self.sock.setsockopt(socket.SOL_SOCKET, socket.SO_REUSEADDR, 1)
         self.sock.setsockopt(socket.SOL_SOCKET, socket.SO_BROADCAST, 1)
         self.sock.bind(("0.0.0.0", self.port))
+        self.port = self.sock.getsockname()[1]
         self.sock.settimeout(0.25)
         self._running = True
         self._thread = threading.Thread(target=self._loop, daemon=True)
@@ -451,10 +512,15 @@ class BacnetSimulator:
         offset = 1
         control = npdu[offset]
         offset += 1
+        route = {"dnet": None, "dadr": None}
         if control & 0x20:
             if offset + 3 > len(npdu):
                 return
-            offset += 3 + npdu[offset + 2] + 1
+            route["dnet"] = struct.unpack(">H", npdu[offset:offset + 2])[0]
+            dlen = npdu[offset + 2]
+            offset += 3
+            route["dadr"] = npdu[offset:offset + dlen]
+            offset += dlen + 1
         if control & 0x08:
             if offset + 3 > len(npdu):
                 return
@@ -465,18 +531,43 @@ class BacnetSimulator:
         pdu_type = apdu[0] & 0xF0
 
         if pdu_type == 0x10 and len(apdu) >= 2 and apdu[1] == 0x08:
-            self._handle_who_is(apdu, addr)
+            self._handle_who_is(apdu, addr, route)
         elif pdu_type == 0x00 and len(apdu) >= 4 and apdu[3] == 0x0C:
             self.requests += 1
-            self._handle_read_property(apdu, addr)
+            self._handle_read_property(apdu, addr, route)
         elif pdu_type == 0x00 and len(apdu) >= 4 and apdu[3] == 0x0F:
             self.requests += 1
-            self._handle_write_property(apdu, addr)
+            self._handle_write_property(apdu, addr, route)
         elif pdu_type == 0x00 and len(apdu) >= 4 and apdu[3] == 0x0E:
             self.requests += 1
-            self._handle_rpm(apdu, addr)
+            self._handle_rpm(apdu, addr, route)
 
-    def _handle_who_is(self, apdu: bytes, addr):
+    def _routed(self, route) -> bool:
+        """Was this request addressed through a router (a DNET was present)?"""
+        return bool(route) and route.get("dnet") is not None
+
+    def _owns(self, device: dict, route) -> bool:
+        """Does this device sit on the network the request was addressed to?
+
+        A router does not deliver a local request downstream, and it does not
+        deliver a request for network N to a device on network M.  Getting this
+        wrong is what makes a routed scan look like it works while every read
+        then times out.
+        """
+        net = int(device.get("net") or 0)
+        dnet = route.get("dnet") if route else None
+        dadr = route.get("dadr") if route else None
+        if dnet is None:
+            return net == 0
+        if dnet == 0xFFFF:              # global broadcast: reaches everything
+            return True
+        if net == 0 or dnet != net:
+            return False
+        if dadr is None or len(dadr) == 0:
+            return True                 # remote broadcast onto that network
+        return bytes(dadr) == bytes(device.get("mac") or b"")
+
+    def _handle_who_is(self, apdu: bytes, addr, route=None):
         # Optional device-instance-range: [0] low limit, [1] high limit, both
         # context-tagged UNSIGNED with the minimum number of octets (clause
         # 16.10.1). Absent parameters mean "every device".
@@ -500,6 +591,8 @@ class BacnetSimulator:
             inst = device["instance"]
             if low is not None and high is not None and not (low <= inst <= high):
                 continue
+            if not self._owns(device, route):
+                continue
             # Standard I-Am (ASHRAE 135 clause 16.9.2): the device identifier
             # is context tag 0, and the three trailing fields are context tags
             # 1, 2 and 3.  Emitting the standard form here matters: an earlier
@@ -514,9 +607,9 @@ class BacnetSimulator:
                 + bytes([0x32])                           # [3] vendor, 2 octets
                 + struct.pack(">H", device["vendor_id"])
             )
-            self._send(apdu_out, addr)
+            self._send(apdu_out, addr, device)
 
-    def _handle_read_property(self, apdu: bytes, addr):
+    def _handle_read_property(self, apdu: bytes, addr, route=None):
         invoke = apdu[2]
         offset = 4
         try:
@@ -538,7 +631,12 @@ class BacnetSimulator:
         except Exception:
             return
 
-        value, kind = self._lookup(obj_type, obj_instance, prop_id, index)
+        owner = self._target_device(route)
+        if owner is None and self._routed(route):
+            # A routed request that names no reachable device is dropped, just
+            # as a real router would.  A local request is unscoped (owner None).
+            return
+        value, kind = self._lookup(obj_type, obj_instance, prop_id, index, owner)
         if value is None and kind is None:
             self._send_error(invoke, obj_type, obj_instance, prop_id, addr)
             return
@@ -552,22 +650,49 @@ class BacnetSimulator:
         if index is not None:
             out += enc.ctx_uint(2, index)
         out += body
-        self._send(out, addr)
+        self._send(out, addr, owner)
 
-    def _lookup(self, obj_type: int, obj_instance: int, prop_id: int, index):
+    def _target_device(self, route):
+        """The device a request was addressed to, or None if nothing is there.
+
+        A confirmed request must name exactly one device.  A global broadcast
+        (DNET 0xFFFF) or a remote broadcast (DLEN 0) is not a valid destination
+        for one, so it is dropped -- which is what a real router does.
+        """
+        dnet = route.get("dnet") if route else None
+        dadr = route.get("dadr") if route else None
+        if dnet is None:
+            # A plain local request names no device in the NPCI.  Several local
+            # devices share one IP, so there is nothing to pin here -- leave the
+            # lookup unscoped and let the object identifier select the device.
+            return None
+        if dnet == 0xFFFF or dadr is None or len(dadr) == 0:
+            return None
+        for device in self.devices.values():
+            if self._owns(device, route):
+                if bytes(dadr) == bytes(device.get("mac") or b""):
+                    return device
+        return None
+
+    def _lookup(self, obj_type: int, obj_instance: int, prop_id: int, index,
+                device=None):
         """Resolve one property to ``(value, kind)``; ``(None, None)`` if unknown."""
         if obj_type != 8:
-            for candidate_device in self.devices.values():
+            candidates = ([device] if device is not None else list(self.devices.values()))
+            for candidate_device in candidates:
                 for candidate in candidate_device["points"]:
                     if candidate["type"] == obj_type and candidate["instance"] == obj_instance:
                         return self._point_property(candidate, prop_id, index)
             return None, None
-        device = self.devices.get(obj_instance)
-        if device is None:
+        if device is not None:
+            found = device if device["instance"] == obj_instance else None
+        else:
+            found = self.devices.get(obj_instance)
+        if found is None:
             return None, None
-        return self._device_property(device, prop_id, index)
+        return self._device_property(found, prop_id, index)
 
-    def _handle_rpm(self, apdu: bytes, addr):
+    def _handle_rpm(self, apdu: bytes, addr, route=None):
         """ReadPropertyMultiple: answer every requested property in one ACK."""
         invoke = apdu[2]
         pos = 4
@@ -610,6 +735,11 @@ class BacnetSimulator:
         # A Reject-PDU is what a device that cannot serve this request sends.
         # bacpro has to degrade to metadata-only and then to single reads
         # rather than reporting every point as nameless.
+        owner = self._target_device(route)
+        if owner is None and self._routed(route):
+            # A routed request that names no reachable device is dropped, just
+            # as a real router would.  A local request is unscoped (owner None).
+            return
         if self.refuse_rpm:
             self._send_reject(invoke, 0x0E, addr, reason=9)   # unrecognized-service
             return
@@ -624,7 +754,7 @@ class BacnetSimulator:
             # real-world case and the one worth benchmarking.
             for otype, oinst, props in specs:
                 for pid, index in props:
-                    value, kind = self._lookup(otype, oinst, pid, index)
+                    value, kind = self._lookup(otype, oinst, pid, index, owner)
                     if value is None and kind is None:
                         return
 
@@ -637,7 +767,7 @@ class BacnetSimulator:
         for otype, oinst, props in specs:
             out += enc.ctx_objid(0, otype, oinst) + enc.ctx_opening(1)
             for pid, index in props:
-                value, kind = self._lookup(otype, oinst, pid, index)
+                value, kind = self._lookup(otype, oinst, pid, index, owner)
                 out += enc.ctx_uint(2, pid)
                 if index is not None:
                     out += enc.ctx_uint(3, index)
@@ -649,7 +779,7 @@ class BacnetSimulator:
                     out += (enc.ctx_opening(4) + self._encode_value(value, kind)
                             + enc.ctx_closing(4))
             out += enc.ctx_closing(1)
-        self._send(out, addr)
+        self._send(out, addr, owner)
 
     # ------------------------------------------------------------------
     def _device_property(self, device: dict, prop: int, index):
@@ -809,8 +939,16 @@ class BacnetSimulator:
             return out + b"\x3f"
         return enc.enc_null()
 
-    def _send(self, apdu: bytes, addr):
-        npdu = bytes([0x01, 0x00]) + apdu
+    def _send(self, apdu: bytes, addr, device=None):
+        # A reply for a device on a downstream network must carry the source
+        # specifier, otherwise the router has no idea which segment to put it
+        # back on and drops it silently.
+        net = int((device or {}).get("net") or 0)
+        mac = (device or {}).get("mac")
+        if net and mac:
+            npdu = bytes([0x01, 0x08]) + struct.pack(">HB", net, len(mac)) + bytes(mac) + apdu
+        else:
+            npdu = bytes([0x01, 0x00]) + apdu
         if self._forward_to is not None:
             # The request arrived through a foreign device, so the reply must
             # go back the same way, wrapped in a Forwarded-NPDU whose origin
@@ -844,7 +982,7 @@ class BacnetSimulator:
     # ------------------------------------------------------------------
     # WriteProperty
     # ------------------------------------------------------------------
-    def _handle_write_property(self, apdu: bytes, addr):
+    def _handle_write_property(self, apdu: bytes, addr, route=None):
         invoke = apdu[2]
         offset = 4
         try:
@@ -873,14 +1011,22 @@ class BacnetSimulator:
             return
 
         point = None
-        device = None
-        for candidate_device in self.devices.values():
-            for candidate in candidate_device["points"]:
-                if candidate["type"] == obj_type and candidate["instance"] == obj_instance:
-                    point, device = candidate, candidate_device
+        device = self._target_device(route)
+        if device is None and not self._routed(route):
+            # Local write: the object identifier selects the device.
+            for candidate_device in self.devices.values():
+                for candidate in candidate_device["points"]:
+                    if (candidate["type"] == obj_type
+                            and candidate["instance"] == obj_instance):
+                        point, device = candidate, candidate_device
+                        break
+                if point is not None:
                     break
-            if point:
-                break
+        elif device is not None:
+            for candidate in device["points"]:
+                if candidate["type"] == obj_type and candidate["instance"] == obj_instance:
+                    point = candidate
+                    break
 
         if point is None or device is None:
             self._send_error(invoke, obj_type, obj_instance, prop_id, addr,
@@ -920,7 +1066,7 @@ class BacnetSimulator:
         point["flags"] = flags
 
         self._log_write(device, point, value, priority, outcome)
-        self._send(bytes([0x20, invoke, 0x0F]), addr)
+        self._send(bytes([0x20, invoke, 0x0F]), addr, device)
 
     def _log_write(self, device, point, value, priority, outcome):
         entry = {

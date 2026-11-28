@@ -28,6 +28,46 @@
   const COMMANDABLE = new Set([1, 2, 4, 5, 14, 19]);
   const POLL_MS = 4000;
 
+  // Every tunable lives on the server (settings.py) and arrives in
+  // state.settings.  cfg() is the single read path, with the same defaults the
+  // server uses, so the UI is correct even before the first /api/settings call
+  // returns.
+  const CFG_DEFAULTS = {
+    poll_ms: POLL_MS,
+    poll_pause_hidden: true,
+    disc_timeout: 3,
+    disc_global: true,
+    disc_networks: "",
+    disc_auto_select: true,
+    disc_reverify: false,
+    disc_report_missing: true,
+    write_priority: 8,
+    write_confirm: true,
+    write_relinquish_all: true,
+    disp_units: true,
+    disp_decimals: 1,
+    disp_description: true,
+    disp_density: "comfortable",
+    disp_tab: "all",
+    disp_sort: "inst",
+    route_bbmd: "",
+    route_ttl: 300,
+    route_foreign: false,
+    route_networks: "",
+    adapt_iface: "",
+    adapt_extra: "",
+    cache_hours: 168,
+    export_format: "csv",
+  };
+  function cfg(key) {
+    const s = state.settings;
+    if (s && s[key] !== undefined && s[key] !== null) return s[key];
+    return CFG_DEFAULTS[key];
+  }
+  function applyDensity() {
+    document.body.classList.toggle("dense", cfg("disp_density") === "compact");
+  }
+
   const state = {
     iface: "",               // local adapter IP to bind the Who-Is socket to
     transport: "ip",
@@ -63,6 +103,7 @@
     scan: null,              // last scan payload (phase, counts, log)
     scanTimer: null,         // setInterval handle while a scan is running
     settings: null,          // /api/settings payload
+    ui: null,                // sidebar layout: width, collapsed, visible fields
   };
 
   /* ------------------------------------------------------------------ api */
@@ -275,12 +316,19 @@
   function scanParams() {
     const instances = $("#instanceInput") ? $("#instanceInput").value.trim() : "";
     state.instanceQuery = instances;
+    const networks = $("#networksInput") ? $("#networksInput").value.trim() : "";
+    state.networksQuery = networks;
     return {
       transport: state.transport,
-      timeout: Number($("#timeoutSelect").value) || 3,
+      timeout: Number($("#timeoutSelect").value) || Number(cfg("disc_timeout")) || 3,
       targets: $("#targetsInput").value.trim(),
       instances,
-      iface: state.iface || "",
+      networks,
+      // The global broadcast is what reaches an ARCNET or MS/TP segment behind
+      // a router.  It costs one extra datagram and is off only when the
+      // operator has explicitly trimmed the panel.
+      global: cfg("disc_global") === false ? "0" : "1",
+      iface: state.iface || cfg("adapt_iface") || "",
     };
   }
 
@@ -419,6 +467,13 @@
           );
         }
         refreshStatus();
+        // Opening the first device automatically is what an operator expects
+        // after a scan on a small site; on a large one it is a nuisance, so it
+        // is a setting.  Only ever fires when nothing is selected yet.
+        if (!state.selected && cfg("disc_auto_select") && state.devices.length
+            && payload.phase !== "failed" && !payload.cancelled) {
+          selectDevice(state.devices[0]);
+        }
       }
     } catch (err) {
       if (state.scanTimer) clearInterval(state.scanTimer);
@@ -595,7 +650,11 @@
     };
     state.point = null;
     state.priority = null;
-    state.tab = "points";
+    state.tab = cfg("disp_tab") === "info" ? "info" : "points";
+    const savedSort = cfg("disp_sort");
+    state.sort = savedSort && savedSort !== "inst"
+      ? { key: savedSort === "type" ? "type" : savedSort, dir: 1 }
+      : { key: null, dir: 1 };
     state.data = null;
     state.history = new Map();
     closeDrawer();
@@ -1128,7 +1187,9 @@ async function loadDevice(refresh) {
   // to lay out more than ~40 rows.  Rows are a fixed 42 px so the scrollbar
   // geometry can be computed without measuring anything.
   const ROW_H = 42;
+  const ROW_H_DENSE = 34;
   const OVERSCAN = 8;
+  const rowH = () => (cfg("disp_density") === "compact" ? ROW_H_DENSE : ROW_H);
 
   function pointRowHtml(o) {
     const badge = OBJ_BADGE[o.type] || String(o.type);
@@ -1137,7 +1198,7 @@ async function loadDevice(refresh) {
       state.point && state.point.type === o.type && state.point.instance === o.instance;
     return (
       `<tr class="vrow${selected ? " selected" : ""}" data-key="${o.type}:${o.instance}" ` +
-      `style="height:${ROW_H}px">` +
+      `style="height:${rowH()}px">` +
       `<td><span class="obj-badge ${objClass}">${esc(badge)}</span></td>` +
       `<td class="inst">${esc(o.instance)}</td>` +
       `<td><div class="point-name"><span>${esc(o.name)}</span>` +
@@ -1146,10 +1207,11 @@ async function loadDevice(refresh) {
           `<svg class="ico"><use href="#i-pencil"></use></svg>WRITTEN</span>`
         : "") +
       `</div>` +
-      (o.description ? `<div class="point-desc">${esc(o.description)}</div>` : "") +
+      (o.description && cfg("disp_description")
+        ? `<div class="point-desc">${esc(o.description)}</div>` : "") +
       "</td>" +
       `<td class="pv">${esc(o.present_value_display)}</td>` +
-      `<td class="units">${esc(o.units || "")}</td>` +
+      `<td class="units">${esc(cfg("disp_units") ? (o.units || "") : "")}</td>` +
       `<td class="spark-cell">${sparkline(o)}</td>` +
       `<td><span class="status-badge ${statusClass(o.status)}">${esc(o.status)}</span></td>` +
       "</tr>"
@@ -1254,16 +1316,16 @@ async function loadDevice(refresh) {
       const live = wrap._rows || rows;
       const viewH = scroller.clientHeight || 640;
       const top = scroller.scrollTop;
-      let start = Math.max(0, Math.floor(top / ROW_H) - OVERSCAN);
-      let end = Math.min(live.length, Math.ceil((top + viewH) / ROW_H) + OVERSCAN);
+      let start = Math.max(0, Math.floor(top / rowH()) - OVERSCAN);
+      let end = Math.min(live.length, Math.ceil((top + viewH) / rowH()) + OVERSCAN);
       if (end <= start) end = Math.min(live.length, start + 1);
       if (!force && start === first && end === last) return;
       first = start;
       last = end;
       let html = "";
-      if (start > 0) html += spacerRow(start * ROW_H);
+      if (start > 0) html += spacerRow(start * rowH());
       for (let i = start; i < end; i += 1) html += pointRowHtml(live[i]);
-      if (end < live.length) html += spacerRow((live.length - end) * ROW_H);
+      if (end < live.length) html += spacerRow((live.length - end) * rowH());
       body.innerHTML = html;
     };
 
@@ -1684,7 +1746,7 @@ async function loadDevice(refresh) {
       `<label>Priority<select id="cmdPriority">` +
       Array.from({ length: 16 }, (_, i) => {
         const p = i + 1;
-        const sel = p === 8 ? " selected" : "";
+        const sel = p === Number(cfg("write_priority")) ? " selected" : "";
         const label = p === 8 ? "8 — operator" : String(p);
         return `<option value="${p}"${sel}>${label}</option>`;
       }).join("") +
@@ -1743,6 +1805,12 @@ async function loadDevice(refresh) {
       else if (o.type === 19) value = Number(raw);
       else if (o.type === 0 || o.type === 1 || o.type === 2) value = Number(raw);
     }
+    if (cfg("write_confirm")) {
+      const what = relinquish
+        ? `Relinquish ${o.name}? The point returns to automatic control.`
+        : `Write ${value} to ${o.name} at priority ${priority}?`;
+      if (!window.confirm(what)) return;
+    }
     const btn = $("#cmdWrite");
     const relBtn = $("#cmdRelinquish");
     btn.disabled = relBtn.disabled = true;
@@ -1758,8 +1826,9 @@ async function loadDevice(refresh) {
         priority,
         relinquish,
         // Relinquish clears every priority that is actually driving the point,
-        // not just the one selected in the box.
-        relinquish_all: relinquish,
+        // not just the one selected in the box (unless the operator turned
+        // that behaviour off in Settings).
+        relinquish_all: relinquish && cfg("write_relinquish_all") !== false,
         point_name: o.name,
         device_name: state.selected.device.name,
         device_instance: state.selected.instance,
@@ -1811,7 +1880,9 @@ async function loadDevice(refresh) {
     if (o.type === 3 || o.type === 4 || o.type === 5) return value ? "On" : "Off";
     if (o.type === 19 && o.state_text && o.state_text[value - 1]) return o.state_text[value - 1];
     if (o.type === 0 || o.type === 1 || o.type === 2) {
-      return typeof value === "number" ? value.toFixed(2) : String(value);
+      if (typeof value !== "number") return String(value);
+      const places = Math.max(0, Math.min(4, Number(cfg("disp_decimals")) || 0));
+      return value.toFixed(places);
     }
     return String(value);
   }
@@ -1955,6 +2026,13 @@ async function loadDevice(refresh) {
     if (liveInput) state.bbmdAddr = liveInput.value;
     const liveTtl = $("#bbmdTtl");
     if (liveTtl) state.bbmdTtl = liveTtl.value;
+    // Fall back to the saved BBMD / TTL so a site's registration details are
+    // already filled in the first time this view is opened.
+    if (!state.bbmdAddr && cfg("route_bbmd")) state.bbmdAddr = cfg("route_bbmd");
+    if (!state.bbmdTtl || state.bbmdTtl === 300) {
+      const savedTtl = Number(cfg("route_ttl"));
+      if (savedTtl) state.bbmdTtl = savedTtl;
+    }
     const scroll = main.scrollTop;
     main.innerHTML = "";
     const head = el("div", "device-header");
@@ -2181,6 +2259,78 @@ async function loadDevice(refresh) {
       .join("");
   }
 
+  function renderModbusPanel() {
+    const host = $("#sbModbusBody");
+    if (!host) return;
+    const m = mod();
+    host.innerHTML =
+      '<div class="sb-field" data-field="transport">' +
+      '<div class="segmented" id="modModeTabs">' +
+      `<button data-mode="tcp" class="${m.mode === "tcp" ? "active" : ""}">Modbus TCP</button>` +
+      `<button data-mode="rtu" class="${m.mode === "rtu" ? "active" : ""}">RTU \u00b7 RS-485</button>` +
+      "</div></div>" +
+      '<div class="sb-field" data-field="iface">' +
+      (m.mode === "tcp"
+        ? '<label class="field"><span>Host</span>' +
+          `<input id="modHost" value="${esc(m.host)}" placeholder="192.168.1.20" autocomplete="off"></label>` +
+          '<label class="field"><span>Port</span>' +
+          `<input id="modPort" type="number" min="1" max="65535" value="${esc(m.port)}"></label>`
+        : '<label class="field"><span>Serial port</span><select id="modSerial">' +
+          modPortOptions(m) +
+          "</select></label>" +
+          '<label class="field"><span>Baud</span><select id="modBaud">' +
+          [1200, 2400, 4800, 9600, 19200, 38400, 57600, 115200]
+            .map((b) => `<option${b === m.baudrate ? " selected" : ""}>${b}</option>`)
+            .join("") +
+          "</select></label>" +
+          '<label class="field"><span>Parity</span><select id="modParity">' +
+          ["N", "E", "O"]
+            .map((p) => `<option${p === m.parity ? " selected" : ""}>${p}</option>`)
+            .join("") +
+          "</select></label>") +
+      "</div>" +
+      '<div class="sb-field" data-field="instance">' +
+      '<div class="field-row">' +
+      '<label class="field"><span>Unit ID</span>' +
+      `<input id="modUnit" type="number" min="1" max="247" value="${esc(m.unit)}"></label>` +
+      '<label class="field"><span>Timeout s</span>' +
+      `<input id="modTimeout" type="number" min="0.2" max="10" step="0.1" value="${esc(m.timeout)}"></label>` +
+      "</div></div>" +
+      '<div class="sb-field" data-field="timeout">' +
+      `<button class="btn ${m.connected ? "" : "primary"} block" id="modConnectBtn">` +
+      `${m.connected ? icon("close") + " Disconnect" : icon("cable") + " Connect"}</button>` +
+      "</div>" +
+      (m.error ? `<div class="mstp-status"><span class="bad">${esc(m.error)}</span></div>` : "") +
+      '<div class="sb-field" data-field="log">' +
+      '<div class="mod-note">' +
+      (m.connected
+        ? `Linked to <b>${esc(m.target || "device")}</b> as unit ${esc(m.unit)}.`
+        : "Enter the device address and unit ID, then Connect. The scan, register and " +
+          "simulator tools stay in the main pane.") +
+      "</div></div>";
+
+    $$("#modModeTabs button", host).forEach((btn) =>
+      btn.addEventListener("click", () => {
+        modCapture();
+        m.mode = btn.dataset.mode;
+        renderModbusView();
+      })
+    );
+    const connectBtn = $("#modConnectBtn", host);
+    if (connectBtn) {
+      connectBtn.addEventListener("click", () => {
+        if (m.connected) modDisconnect();
+        else modConnect();
+      });
+    }
+    // Respect the field customiser here too.
+    const ui = uiState();
+    $$(".sb-field", host).forEach((node) => {
+      const key = node.dataset.field;
+      if (key && ui.fields[key] === false) node.classList.add("hide");
+    });
+  }
+
   function renderModbusView() {
     const main = $("#main");
     const m = mod();
@@ -2194,51 +2344,9 @@ async function loadDevice(refresh) {
       `<span class="chip mono">Unit ${esc(m.unit)}</span></div></div>`;
     main.appendChild(head);
 
-    /* ---- connection bar ---- */
-    const bar = el("div", "mod-bar");
-    bar.innerHTML =
-      '<div class="segmented" id="modModeTabs">' +
-      `<button data-mode="tcp" class="${m.mode === "tcp" ? "active" : ""}">Modbus TCP</button>` +
-      `<button data-mode="rtu" class="${m.mode === "rtu" ? "active" : ""}">RTU · RS-485</button>` +
-      "</div>" +
-      (m.mode === "tcp"
-        ? '<label class="field grow"><span>Host</span>' +
-          `<input id="modHost" value="${esc(m.host)}" placeholder="192.168.1.20" autocomplete="off"></label>` +
-          '<label class="field"><span>Port</span>' +
-          `<input id="modPort" type="number" min="1" max="65535" value="${esc(m.port)}"></label>`
-        : '<label class="field grow"><span>Serial port</span><select id="modSerial">' +
-          modPortOptions(m) +
-          "</select></label>" +
-          '<label class="field"><span>Baud</span><select id="modBaud">' +
-          [1200, 2400, 4800, 9600, 19200, 38400, 57600, 115200]
-            .map((b) => `<option${b === m.baudrate ? " selected" : ""}>${b}</option>`)
-            .join("") +
-          "</select></label>" +
-          '<label class="field"><span>Parity</span><select id="modParity">' +
-          ["N", "E", "O"]
-            .map((p) => `<option${p === m.parity ? " selected" : ""}>${p}</option>`)
-            .join("") +
-          "</select></label>") +
-      '<label class="field"><span>Unit ID</span>' +
-      `<input id="modUnit" type="number" min="1" max="247" value="${esc(m.unit)}"></label>` +
-      '<label class="field"><span>Timeout s</span>' +
-      `<input id="modTimeout" type="number" min="0.2" max="10" step="0.1" value="${esc(m.timeout)}"></label>` +
-      '<div class="spacer"></div>' +
-      `<button class="btn ${m.connected ? "" : "primary"}" id="modConnectBtn">` +
-      `${m.connected ? icon("close") + " Disconnect" : icon("cable") + " Connect"}</button>`;
-    main.appendChild(bar);
-
-    bar.querySelectorAll("#modModeTabs button").forEach((btn) =>
-      btn.addEventListener("click", () => {
-        modCapture();
-        m.mode = btn.dataset.mode;
-        renderModbusView();
-      })
-    );
-    bar.querySelector("#modConnectBtn").addEventListener("click", () => {
-      if (m.connected) modDisconnect();
-      else modConnect();
-    });
+    // The connection controls live in the sidebar, so the main pane starts at
+    // the scan / simulator / register cards.
+    renderModbusPanel();
 
     /* ---- scan + simulator ---- */
     const grid = el("div", "mod-grid");
@@ -2857,7 +2965,160 @@ async function loadDevice(refresh) {
     } catch (err) {
       state.settings = null;
     }
+    applyDensity();
     if (state.view === "settings") renderMain();
+  }
+
+  // The Settings view is generated from this schema.  Adding a setting means
+  // adding one line here plus one cleaner in settings.py -- nothing else.
+  const SET_SECTIONS = [
+    {
+      id: "discovery",
+      title: "Discovery",
+      note: "How bacpro looks for controllers. The global broadcast is what " +
+        "reaches an ARCNET or MS/TP segment behind a BACnet router; routed " +
+        "networks let you name those segments directly.",
+      fields: [
+        { key: "disc_timeout", label: "Who-Is wait", type: "number",
+          min: 1, max: 30, step: 0.5, unit: "s",
+          hint: "How long to listen for I-Am replies. 3 s suits most sites." },
+        { key: "disc_global", label: "Global broadcast", type: "toggle",
+          hint: "Send DNET 0xFFFF so routers forward the Who-Is downstream." },
+        { key: "disc_networks", label: "Routed networks", type: "text",
+          placeholder: "100, 200", hint: "ARCNET / MS-TP network numbers behind a router." },
+        { key: "disc_auto_select", label: "Open first device after a scan", type: "toggle" },
+        { key: "disc_reverify", label: "Re-verify known devices", type: "toggle",
+          hint: "Re-read a device that was already in the inventory." },
+        { key: "disc_report_missing", label: "Report devices that stopped answering", type: "toggle" },
+      ],
+    },
+    {
+      id: "polling",
+      title: "Polling",
+      note: "How often the open device is re-read. The real interval also grows " +
+        "with the object count, so a 3,000-point controller is never asked for " +
+        "more than it can answer.",
+      fields: [
+        { key: "poll_ms", label: "Refresh interval", type: "number", scale: 1000,
+          min: 1, max: 60, step: 1, unit: "s" },
+        { key: "poll_pause_hidden", label: "Pause while the window is in the background", type: "toggle" },
+      ],
+    },
+    {
+      id: "writes",
+      title: "Writes & overrides",
+      note: "Defaults for the Command drawer. Nothing here changes what the " +
+        "device accepts -- only what bacpro pre-fills and asks first.",
+      fields: [
+        { key: "write_priority", label: "Default priority", type: "select",
+          options: Array.from({ length: 16 }, (_, i) => [String(i + 1),
+            i + 1 === 8 ? "8 — operator" : String(i + 1)]) },
+        { key: "write_confirm", label: "Ask before writing", type: "toggle" },
+        { key: "write_relinquish_all", label: "Relinquish clears every priority", type: "toggle",
+          hint: "Off releases only the slot selected in the drawer." },
+      ],
+    },
+    {
+      id: "display",
+      title: "Display",
+      note: "How points are presented. These are per-install preferences and do " +
+        "not touch the device.",
+      fields: [
+        { key: "disp_units", label: "Show engineering units", type: "toggle" },
+        { key: "disp_decimals", label: "Decimal places", type: "number", min: 0, max: 4, step: 1 },
+        { key: "disp_description", label: "Show point descriptions", type: "toggle" },
+        { key: "disp_density", label: "Row density", type: "select",
+          options: [["comfortable", "Comfortable"], ["compact", "Compact"]] },
+        { key: "disp_tab", label: "Open device on", type: "select",
+          options: [["points", "Points"], ["info", "Device info"]] },
+        { key: "disp_sort", label: "Default point sort", type: "select",
+          options: [["inst", "Instance"], ["type", "Type"], ["name", "Point name"],
+                    ["value", "Present value"]] },
+      ],
+    },
+    {
+      id: "routing",
+      title: "Routing & BBMD",
+      note: "For sites where the BACnet/IP broadcast domain does not reach the " +
+        "controllers: register as a foreign device with the site BBMD, or list " +
+        "the networks a router is hiding.",
+      fields: [
+        { key: "route_bbmd", label: "BBMD address", type: "text",
+          placeholder: "10.0.0.5 or 10.0.0.5:47808" },
+        { key: "route_ttl", label: "Foreign-device TTL", type: "number",
+          min: 30, max: 3600, step: 30, unit: "s" },
+        { key: "route_foreign", label: "Register as a foreign device automatically", type: "toggle" },
+        { key: "route_networks", label: "Networks behind the router", type: "text",
+          placeholder: "100, 200" },
+      ],
+    },
+    {
+      id: "adapters",
+      title: "Adapters",
+      note: "Pin the socket to one network card, or add a directed broadcast " +
+        "address for a subnet that does not answer 255.255.255.255.",
+      fields: [
+        { key: "adapt_iface", label: "Preferred adapter", type: "iface" },
+        { key: "adapt_extra", label: "Extra broadcast addresses", type: "text",
+          placeholder: "10.0.10.255, 10.0.20.255" },
+      ],
+    },
+    {
+      id: "cache",
+      title: "Cache & export",
+      note: "The on-disk cache remembers each controller's object list so a " +
+        "second visit costs one count read instead of a full walk.",
+      fields: [
+        { key: "cache_hours", label: "Trust cached object lists for", type: "number",
+          min: 0, max: 720, step: 1, unit: "h",
+          hint: "0 disables the disk cache entirely." },
+        { key: "export_format", label: "Export format", type: "select",
+          options: [["csv", "CSV"], ["json", "JSON"]] },
+      ],
+    },
+  ];
+
+  function setFieldHtml(f) {
+    const value = cfg(f.key);
+    const id = "set_" + f.key;
+    if (f.type === "toggle") {
+      return (
+        '<label class="set-row set-toggle" for="' + id + '">' +
+        '<span class="set-label">' + esc(f.label) +
+        (f.hint ? '<span class="set-hint">' + esc(f.hint) + "</span>" : "") +
+        "</span>" +
+        '<span class="switch"><input type="checkbox" id="' + id + '" data-key="' + f.key + '"' +
+        (value ? " checked" : "") + '><span class="switch-track"></span></span></label>'
+      );
+    }
+    let control;
+    if (f.type === "select") {
+      control = '<select id="' + id + '" data-key="' + f.key + '">' +
+        f.options.map(([v, label]) =>
+          '<option value="' + esc(v) + '"' + (String(value) === String(v) ? " selected" : "") +
+          ">" + esc(label) + "</option>").join("") + "</select>";
+    } else if (f.type === "iface") {
+      const adapters = state.adapters || [];
+      control = '<select id="' + id + '" data-key="' + f.key + '"><option value="">All adapters</option>' +
+        adapters.map((a) =>
+          '<option value="' + esc(a.ip) + '"' + (value === a.ip ? " selected" : "") + ">" +
+          esc(a.name) + " — " + esc(a.ip) + "/" + a.prefix + (a.up ? "" : " (down)") +
+          "</option>").join("") + "</select>";
+    } else if (f.type === "number") {
+      const shown = f.scale ? Math.round(Number(value) / f.scale) : value;
+      control = '<span class="set-num"><input type="number" id="' + id + '" data-key="' + f.key +
+        '" data-scale="' + (f.scale || 1) + '" min="' + f.min + '" max="' + f.max +
+        '" step="' + (f.step || 1) + '" value="' + esc(shown) + '">' +
+        (f.unit ? '<span class="set-unit">' + esc(f.unit) + "</span>" : "") + "</span>";
+    } else {
+      control = '<input type="text" id="' + id + '" data-key="' + f.key + '" value="' +
+        esc(value || "") + '" placeholder="' + esc(f.placeholder || "") + '">';
+    }
+    return (
+      '<div class="set-row"><label class="set-label" for="' + id + '">' + esc(f.label) +
+      (f.hint ? '<span class="set-hint">' + esc(f.hint) + "</span>" : "") +
+      "</label>" + control + "</div>"
+    );
   }
 
   function renderSettingsView() {
@@ -2884,11 +3145,32 @@ async function loadDevice(refresh) {
       );
     }).join("");
 
+    const sections = SET_SECTIONS.map((sec) =>
+      '<section class="card settings-card" id="set-' + sec.id + '">' +
+      '<div class="card-head"><h3>' + esc(sec.title) + "</h3></div>" +
+      (sec.note ? '<p class="settings-note">' + esc(sec.note) + "</p>" : "") +
+      '<div class="set-grid">' + sec.fields.map(setFieldHtml).join("") + "</div>" +
+      (sec.id === "cache"
+        ? '<div class="settings-actions cache-actions">' +
+          '<button class="btn ghost" id="cacheMemory">Clear memory cache</button>' +
+          '<button class="btn ghost" id="cacheDisk">Clear device cache</button>' +
+          '<button class="btn ghost" id="cacheLearned">Forget learned batches</button>' +
+          '<span class="muted" id="cacheCount">' + (s.cache_entries || 0) + " devices in memory</span>" +
+          "</div>"
+        : "") +
+      "</section>"
+    ).join("");
+
     main.innerHTML =
       '<div class="view-head"><div><h2>Settings</h2>' +
-      '<p class="muted">Choose what bacpro asks controllers for. Fewer object ' +
-      "types means a faster load and a lighter poll.</p></div></div>" +
-      '<div class="card settings-card">' +
+      '<p class="muted">Everything bacpro does, tuned to the site. Changes are ' +
+      "saved to this machine and survive a restart.</p></div>" +
+      '<div class="head-actions">' +
+      '<button class="btn ghost" id="settingsReset">' + icon("refresh") + " Reset to defaults</button>" +
+      '<button class="btn primary" id="settingsSave">' + icon("check") + " Save settings</button>" +
+      "</div></div>" +
+      '<div class="settings-wrap">' + sections +
+      '<section class="card settings-card" id="set-types">' +
       '<div class="card-head"><h3>Object types to discover</h3>' +
       '<span class="muted" id="settingsCount"></span></div>' +
       '<p class="settings-note">A controller often carries dozens of Files, ' +
@@ -2897,64 +3179,335 @@ async function loadDevice(refresh) {
       "Files and 79 Trend Logs that is 162 objects and, on some controllers, " +
       "over a minute of timeouts.</p>" +
       '<div class="type-grid">' + rows + "</div>" +
-      '<div class="settings-actions">' +
-      '<button class="btn ghost" id="settingsReset">Reset to defaults</button>' +
-      '<button class="btn primary" id="settingsSave">' + icon("check") +
-      " Save settings</button></div>" +
-      "</div>" +
-      '<div class="card settings-card">' +
-      '<div class="card-head"><h3>Polling</h3></div>' +
-      '<p class="settings-note">How often the open device re-reads its point ' +
-      "values. Longer is gentler on a busy controller; shorter feels more " +
-      "live.</p>" +
-      '<label class="poll-row">Refresh every ' +
-      '<input type="number" id="pollSeconds" min="' + Math.round((s.min_poll_ms || 1000) / 1000) +
-      '" max="' + Math.round((s.max_poll_ms || 60000) / 1000) +
-      '" value="' + Math.round((s.poll_ms || 4000) / 1000) + '"> seconds</label>' +
-      "</div>";
+      "</section></div>" +
+      '<div class="settings-bar"><span class="muted" id="settingsDirty">No unsaved changes</span>' +
+      '<button class="btn primary" id="settingsSave2">' + icon("check") + " Save settings</button></div>";
 
     const count = $("#settingsCount");
     const updateCount = () => {
-      const n = main.querySelectorAll('input[data-type]:checked').length;
+      const n = main.querySelectorAll("input[data-type]:checked").length;
       count.textContent = n + " of " + (s.types || []).length + " enabled";
     };
     updateCount();
+    const markDirty = () => {
+      const flag = $("#settingsDirty");
+      if (flag) flag.textContent = "Unsaved changes";
+    };
     main.querySelectorAll("input[data-type]").forEach((box) =>
-      box.addEventListener("change", updateCount)
+      box.addEventListener("change", () => { updateCount(); markDirty(); })
     );
-    $("#settingsReset").addEventListener("click", () => {
-      main.querySelectorAll("input[data-type]").forEach((box) => {
-        box.checked = (s.point_types || []).includes(Number(box.dataset.type));
-      });
-      $("#pollSeconds").value = Math.round(4000 / 1000);
-      updateCount();
-    });
+    main.querySelectorAll("[data-key]").forEach((input) =>
+      input.addEventListener("change", markDirty)
+    );
+
+    $("#settingsReset").addEventListener("click", resetSettings);
     $("#settingsSave").addEventListener("click", saveSettings);
+    $("#settingsSave2").addEventListener("click", saveSettings);
+
+    const clear = (what, label) => async () => {
+      try {
+        const res = await postJson("/api/cache/clear", { what });
+        toast(label + " cleared" + (res.removed ? " (" + res.removed + " files)" : ""), "info");
+        const c = $("#cacheCount");
+        if (c) c.textContent = (res.cache_entries || 0) + " devices in memory";
+        state.data = null;
+      } catch (err) {
+        toast(err.message, "error");
+      }
+    };
+    const cm = $("#cacheMemory"); if (cm) cm.addEventListener("click", clear("memory", "Memory cache"));
+    const cd = $("#cacheDisk"); if (cd) cd.addEventListener("click", clear("disk", "Device cache"));
+    const cl = $("#cacheLearned"); if (cl) cl.addEventListener("click", clear("learned", "Learned batches"));
   }
 
-  async function saveSettings() {
+  function collectSettings() {
     const main = $("#main");
+    const body = {};
+    main.querySelectorAll("[data-key]").forEach((input) => {
+      const key = input.dataset.key;
+      if (input.type === "checkbox") {
+        body[key] = input.checked;
+      } else if (input.type === "number") {
+        const scale = Number(input.dataset.scale) || 1;
+        body[key] = Number(input.value) * scale;
+      } else {
+        body[key] = input.value;
+      }
+    });
     const enabled = [];
     main.querySelectorAll("input[data-type]:checked").forEach((box) =>
       enabled.push(Number(box.dataset.type))
     );
-    const seconds = Number(($("#pollSeconds") || {}).value) || 4;
-    const btn = $("#settingsSave");
-    if (btn) btn.disabled = true;
+    body.enabled_types = enabled;
+    return body;
+  }
+
+  async function saveSettings() {
+    const body = collectSettings();
+    const buttons = $$("#settingsSave, #settingsSave2");
+    buttons.forEach((b) => (b.disabled = true));
     try {
-      state.settings = await api("/api/settings", {
-        method: "POST",
-        headers: { "Content-Type": "application/json" },
-        body: JSON.stringify({ enabled_types: enabled, poll_ms: seconds * 1000 }),
-      });
+      state.settings = await postJson("/api/settings", body);
       // The cached object list was built under the old filter, so the open
       // device must be re-walked for the change to show.
       state.data = null;
+      applyDensity();
       toast("Settings saved", "ok");
+      renderSettingsView();
+      if (state.view === "devices" && state.selected) loadDevice(true);
+    } catch (err) {
+      toast(err.message, "error");
+      buttons.forEach((b) => (b.disabled = false));
+    }
+  }
+
+  async function resetSettings() {
+    if (!window.confirm("Reset every setting to its factory default?")) return;
+    try {
+      state.settings = await postJson("/api/settings/reset", {});
+      state.data = null;
+      applyDensity();
+      toast("Settings reset to defaults", "ok");
       renderSettingsView();
     } catch (err) {
       toast(err.message, "error");
-      if (btn) btn.disabled = false;
+    }
+  }
+
+
+  /* --------------------------------------------------------------- sidebar
+   * The connection panel is a tool, not furniture.  It is shown only on the
+   * two views that connect to something (Devices -> BACnet, Modbus -> Modbus),
+   * it can be collapsed, dragged wider, and trimmed to the fields an operator
+   * actually uses.  All of that is remembered per browser so the console opens
+   * the way it was left.
+   */
+  const SB_KEY = "bacpro.sidebar.v1";
+  const SB_FIELDS = [
+    ["transport", "Protocol tabs (IP / MS-TP)"],
+    ["iface", "Network adapter"],
+    ["instance", "Device ID / range"],
+    ["networks", "Routed networks (ARCNET)"],
+    ["targets", "Directed targets"],
+    ["timeout", "Who-Is timeout"],
+    ["demo", "Demo network"],
+    ["serial", "Serial port"],
+    ["baud", "Baud / our MAC"],
+    ["maxmaster", "Max master"],
+    ["mstpbtn", "Connect to bus"],
+    ["scanstrip", "Scan progress"],
+    ["log", "Activity log"],
+    ["devices", "Device list"],
+  ];
+  const SB_DEFAULT = {
+    width: 320,
+    collapsed: false,
+    fields: Object.fromEntries(SB_FIELDS.map(([k]) => [k, true])),
+  };
+
+  function uiState() {
+    if (state.ui) return state.ui;
+    let saved = null;
+    try {
+      saved = JSON.parse(localStorage.getItem(SB_KEY) || "null");
+    } catch (err) {
+      saved = null;
+    }
+    const merged = {
+      width: Number(saved && saved.width) || SB_DEFAULT.width,
+      collapsed: !!(saved && saved.collapsed),
+      fields: Object.assign({}, SB_DEFAULT.fields,
+                            (saved && saved.fields) || {}),
+    };
+    merged.width = Math.min(Math.max(merged.width, 240), 560);
+    state.ui = merged;
+    return merged;
+  }
+
+  function saveUi() {
+    try {
+      localStorage.setItem(SB_KEY, JSON.stringify(uiState()));
+    } catch (err) {
+      /* private mode / quota -- layout just will not persist */
+    }
+  }
+
+  const SIDEBAR_VIEWS = { devices: "bacnet", modbus: "modbus" };
+
+  function applySidebar() {
+    const ui = uiState();
+    const shell = $(".shell");
+    const sidebar = $("#sidebar");
+    const show = $("#sbShowBtn");
+    if (!shell || !sidebar) return;
+    const panel = SIDEBAR_VIEWS[state.view] || null;
+
+    shell.classList.toggle("no-sidebar", !panel);
+    shell.classList.toggle("sb-hidden", !!panel && ui.collapsed);
+    shell.style.setProperty("--sb-w", ui.width + "px");
+
+    $$(".sb-panel", sidebar).forEach((node) => {
+      node.hidden = node.dataset.panel !== panel;
+    });
+
+    if (show) show.hidden = !(panel && ui.collapsed);
+
+    $$(".sb-field", sidebar).forEach((node) => {
+      const key = node.dataset.field;
+      node.classList.toggle("hide", key ? ui.fields[key] === false : false);
+    });
+
+    // The Advanced routing disclosure is pointless once both of its fields are
+    // hidden by the customiser.
+    const adv = $("#sbAdv");
+    if (adv) {
+      const both = ui.fields.networks === false && ui.fields.targets === false;
+      adv.hidden = both;
+    }
+
+    // The transport panels inside the BACnet view follow the protocol tabs.
+    const ipPanel = $("#panelIp");
+    const mstpPanel = $("#panelMstp");
+    if (ipPanel && mstpPanel) {
+      const mstp = state.transport === "mstp";
+      ipPanel.hidden = mstp;
+      mstpPanel.hidden = !mstp;
+    }
+  }
+
+  function setSidebarCollapsed(collapsed) {
+    uiState().collapsed = !!collapsed;
+    saveUi();
+    applySidebar();
+  }
+
+  function initSidebar() {
+    const ui = uiState();
+    const resize = $("#sbResize");
+    const collapse = $("#sbCollapseBtn");
+    const collapseMod = $("#sbModCollapseBtn");
+    const show = $("#sbShowBtn");
+    const customBtn = $("#sbCustomBtn");
+
+    if (collapse) collapse.addEventListener("click", () => setSidebarCollapsed(true));
+    if (collapseMod) collapseMod.addEventListener("click", () => setSidebarCollapsed(true));
+    if (show) show.addEventListener("click", () => setSidebarCollapsed(false));
+
+    // Advanced routing disclosure: remember whether it was left open, and open
+    // it automatically when a routed network is configured (otherwise the user
+    // would never see the value that is driving their scan).
+    const adv = $("#sbAdv");
+    if (adv) {
+      try {
+        const open = localStorage.getItem("bacpro.sbadv.v1");
+        if (open === "1") adv.open = true;
+        if (open === null && String(cfg("disc_networks") || "").trim()) adv.open = true;
+      } catch (err) { /* ignore */ }
+      adv.addEventListener("toggle", () => {
+        try { localStorage.setItem("bacpro.sbadv.v1", adv.open ? "1" : "0"); } catch (err) { /* ignore */ }
+      });
+    }
+
+    if (customBtn) {
+      customBtn.addEventListener("click", (event) => {
+        event.stopPropagation();
+        toggleFieldCustomiser();
+      });
+    }
+
+    if (resize) {
+      let startX = 0;
+      let startW = 0;
+      let dragging = false;
+      const move = (event) => {
+        if (!dragging) return;
+        const next = Math.min(Math.max(startW + (event.clientX - startX), 240), 560);
+        uiState().width = Math.round(next);
+        $(".shell").style.setProperty("--sb-w", uiState().width + "px");
+      };
+      const up = () => {
+        if (!dragging) return;
+        dragging = false;
+        document.body.classList.remove("sb-resizing");
+        saveUi();
+        window.removeEventListener("mousemove", move);
+        window.removeEventListener("mouseup", up);
+      };
+      resize.addEventListener("mousedown", (event) => {
+        event.preventDefault();
+        dragging = true;
+        startX = event.clientX;
+        startW = ui.width;
+        document.body.classList.add("sb-resizing");
+        window.addEventListener("mousemove", move);
+        window.addEventListener("mouseup", up);
+      });
+      // Double-click the handle to snap back to the default width.
+      resize.addEventListener("dblclick", () => {
+        uiState().width = SB_DEFAULT.width;
+        saveUi();
+        applySidebar();
+      });
+    }
+
+    document.addEventListener("click", (event) => {
+      const pop = $("#sbCustom");
+      if (pop && !pop.hidden && !pop.contains(event.target)) pop.hidden = true;
+    });
+  }
+
+  function toggleFieldCustomiser() {
+    let pop = $("#sbCustom");
+    if (!pop) {
+      pop = el("div", "sb-custom");
+      pop.id = "sbCustom";
+      pop.hidden = true;
+      const sidebar = $("#sidebar");
+      if (!sidebar) return;
+      sidebar.appendChild(pop);
+    }
+    if (!pop.hidden) {
+      pop.hidden = true;
+      return;
+    }
+    const ui = uiState();
+    pop.innerHTML =
+      "<h3>Show in the panel</h3>" +
+      SB_FIELDS.map(
+        ([key, label]) =>
+          `<label><input type="checkbox" data-field="${key}"` +
+          `${ui.fields[key] === false ? "" : " checked"}> ${esc(label)}</label>`
+      ).join("") +
+      '<div class="sb-custom-foot">' +
+      '<button class="link-btn" id="sbCustomAll">Show all</button>' +
+      '<button class="link-btn" id="sbCustomReset">Reset layout</button>' +
+      "</div>";
+    pop.hidden = false;
+    $$("input[data-field]", pop).forEach((box) => {
+      box.addEventListener("change", () => {
+        uiState().fields[box.dataset.field] = box.checked;
+        saveUi();
+        applySidebar();
+      });
+    });
+    const all = $("#sbCustomAll", pop);
+    if (all) {
+      all.addEventListener("click", () => {
+        SB_FIELDS.forEach(([key]) => { uiState().fields[key] = true; });
+        saveUi();
+        applySidebar();
+        toggleFieldCustomiser();
+        toggleFieldCustomiser();
+      });
+    }
+    const reset = $("#sbCustomReset", pop);
+    if (reset) {
+      reset.addEventListener("click", () => {
+        state.ui = null;
+        try { localStorage.removeItem(SB_KEY); } catch (err) { /* ignore */ }
+        applySidebar();
+        pop.hidden = true;
+      });
     }
   }
 
@@ -2972,6 +3525,8 @@ async function loadDevice(refresh) {
     }
     if (view === "network") refreshBbmd();
     if (view === "settings") loadSettings();
+    applySidebar();
+    if (view === "modbus") renderModbusPanel();
     renderMain();
     if (view === "modbus") modSchedule();
   }
@@ -2979,6 +3534,31 @@ async function loadDevice(refresh) {
   /* ------------------------------------------------------------------- csv */
   function exportCsv() {
     if (!state.data) return;
+    const name = state.selected ? state.selected.device.name.replace(/[^\w-]+/g, "_") : "device";
+    if (cfg("export_format") === "json") {
+      const payload = {
+        device: state.selected
+          ? { instance: state.selected.instance, name: state.selected.device.name,
+              address: state.selected.address }
+          : null,
+        exported: new Date().toISOString(),
+        objects: (state.data.objects || []).map((o) => ({
+          type: o.type, type_name: o.type_name, instance: o.instance,
+          name: o.name, description: o.description || "",
+          present_value: o.present_value, display: o.present_value_display,
+          units: o.units || "", status: o.status,
+        })),
+      };
+      const blob = new Blob([JSON.stringify(payload, null, 2)],
+                            { type: "application/json;charset=utf-8" });
+      const link = document.createElement("a");
+      link.href = URL.createObjectURL(blob);
+      link.download = `bacpro_${name}_${Date.now()}.json`;
+      link.click();
+      URL.revokeObjectURL(link.href);
+      toast("JSON exported", "info");
+      return;
+    }
     const rows = [["type", "instance", "name", "description", "present_value", "units", "status"]];
     (state.data.objects || []).forEach((o) => {
       rows.push([
@@ -2996,7 +3576,6 @@ async function loadDevice(refresh) {
       .join("\r\n");
     const blob = new Blob([csv], { type: "text/csv;charset=utf-8" });
     const link = document.createElement("a");
-    const name = state.selected ? state.selected.device.name.replace(/[^\w-]+/g, "_") : "device";
     link.href = URL.createObjectURL(blob);
     link.download = `bacpro_${name}_${Date.now()}.csv`;
     link.click();
@@ -3141,6 +3720,8 @@ async function loadDevice(refresh) {
     tickClock();
     setInterval(tickClock, 1000);
     wire();
+    initSidebar();
+    applySidebar();
     renderEmpty();
     refreshStatus();
     loadAudit();
@@ -3161,7 +3742,7 @@ async function loadDevice(refresh) {
       // Never stack polls.  A device with thousands of objects can take longer
       // than the interval to answer, and queueing a second sweep on top of the
       // first is what makes older controllers stop responding altogether.
-      if (!state.loading) {
+      if (!state.loading && !(cfg("poll_pause_hidden") && document.hidden)) {
         // After a failed load, leave the failure page up for a while instead
         // of retrying every four seconds: a device that cannot answer would
         // make the console flicker between "Loading" and an error forever.
