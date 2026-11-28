@@ -8,6 +8,12 @@ in pure Python with **no external BACnet library**, the Modbus master and simula
 equally self-contained, and the front end is dependency-free vanilla JavaScript. No runtime,
 no database, no installer bloat — one executable.
 
+![bacpro discovered-devices summary](docs/screenshot-summary.png)
+
+*A scan lands on the architecture summary: IP controllers at the root of each segment, ARCNET
+and MS/TP devices nested underneath the router that fronts them, and a controller inventory
+below. No point data is read until you open a controller.*
+
 ![bacpro points view](docs/screenshot-points.png)
 
 > **Independent project.** bacpro is a standalone tool: it is not affiliated with,
@@ -438,6 +444,94 @@ single-shot tool misses.
 > broadcast I-Am. If another tool already holds it, bacpro says so in the status bar and
 > falls back to an ephemeral port rather than pretending the network is empty — but in
 > that state only directed/unicast targets will answer.
+
+### Gutters, honest obscure points, and a quieter sidebar (1.7.1)
+
+Three small things that add up to a console you can leave open all day.
+
+**Every field sits on the same gutter.** The connection panel used to let a few widgets hug
+the panel edge while others floated in from it, so the left column read as slightly crooked.
+All horizontal padding now lives in one place on the panel body, and the segmented control,
+adapter picker, device-ID box, routing disclosure, timeout, Scan button, result chips, log
+toggle, filter and device cards all start and end on the same 14 px line. The panel also has a
+single scroll container, so the last device card is no longer clipped.
+
+**An obscure point tells you the truth instead of guessing.** On a live site a third-party
+controller will hand back objects with a cryptic name and no description at all. bacpro does
+not invent one. The table row shows only the real name; open the drawer and the subtitle reads
+*no description on device* in italic grey, with a small `i` line giving the object type's
+generic purpose ("Analogue setpoint or calculated value"). The point detail adds a
+**Description** field that says *Not reported by this controller*. Everything else \u2014 present
+value, status, priority array, command form \u2014 is exactly as for any other point. Nothing is
+hidden, nothing is fabricated, and the layout does not grow a single extra row. The demo
+network now ships two such objects (`AV_17_XDCR` and `Spare AV 3`) so you can see it without a
+site visit.
+
+**The sidebar gets out of the way on the summary page.** With the architecture map in the main
+pane, the full filter-and-cards device list on the left was redundant clutter. While you are on
+**Discovered devices** the list collapses to a single **Jump to controller** dropdown \u2014 every
+controller with its address or network number \u2014 plus one line of context. Open a controller
+and the full list comes straight back. You keep a fast way to jump between controllers without
+the panel fighting the map for attention.
+
+![an undescribed analogue value shown honestly](docs/screenshot-obscure.png)
+
+### The discovered-devices summary, and a console that reads at a glance (1.7.0)
+
+A scan used to drop you straight into whichever controller answered first. That is the wrong
+default on a site with a dozen controllers and a hundred VAVs behind them: you cannot see the
+shape of the network, and the first thing bacpro does is spend a minute reading points you did
+not ask for. This release puts an architecture view between the scan and the controller.
+
+#### Discovery now lands on a summary, not a controller
+
+When a scan finishes you are taken to **Discovered devices**, which answers the two questions
+an engineer actually has: *what is here*, and *how is it wired*.
+
+The architecture block groups devices by the IP address and port they answered from. Devices
+that answered for themselves sit at the root of the segment; devices that arrived with a
+network number and a remote MAC (`via_router`) are nested underneath in a labelled
+`Network 100 \u00b7 ARCNET / MS-TP` branch, with their MAC shown next to the name. If a
+segment reports children but the router itself never answered, a ghost *Router at this
+address* node is drawn so the tree still makes sense. MS/TP devices found on the local RS-485
+bus form their own segment. Each segment header carries the controller count, and each node
+carries a state dot \u2014 operational, reading, refused, silent \u2014 so a dead controller is
+obvious before you click it.
+
+Below that is the controller inventory: controller, model, vendor, firmware, address, network,
+MAC, max APDU, segmentation, status and round-trip time, one row per device. **Export
+inventory** writes the same table to CSV for a commissioning record.
+
+#### It costs nothing on the wire
+
+The summary is built entirely from the I-Am and the device-object read that discovery already
+performed. No point data is requested until you open a controller, so landing on the summary
+is instant and does not add a single packet. `applyScan()` re-renders the tree as I-Ams arrive,
+so the page fills in live during the scan rather than appearing at the end.
+
+#### Forwards and backwards, like a browser
+
+Selecting a controller pushes a history entry (`#device-1001`), and the breadcrumb grows an
+**\u2039 All devices** button. The browser's back and forward buttons walk between the summary
+and the controllers you were reading, `Escape` steps back one level (closing the point drawer
+first if it is open), and a deep link to `#device-<instance>` reopens that controller after a
+reload. Nothing is a dead end.
+
+#### The rest of the polish
+
+* The left rail is now **BacNet, Modbus, Alarms, Commands, Network, Settings**, in the order a
+  commissioning session actually runs.
+* The Modbus panel is rebuilt to match the BACnet panel exactly: the same segmented transport
+  control, the same paired field rows, the same full-width primary button, and the same
+  connection-guide disclosure pinned at the bottom.
+* Both connection panels now carry a **Connection guide** \u2014 a short numbered walkthrough of
+  what each field is for, what to leave blank, and what to check when nothing answers.
+* The point drawer has a drag handle on its left edge. Drag it, or focus it and use the arrow
+  keys, to widen the panel for long descriptions; double-click (or `Home`) restores the stock
+  width. The width is remembered per browser.
+* Settings is compacted into a card grid that fills the page, and the object-type list now
+  explains what each type *is* rather than how many points it costs.
+* `disc_auto_select` now defaults to off, so a scan never hijacks the view.
 
 ### Routed (ARCNET) discovery and a UI that gets out of the way (1.6.0)
 

@@ -38,7 +38,7 @@
     disc_timeout: 3,
     disc_global: true,
     disc_networks: "",
-    disc_auto_select: true,
+    disc_auto_select: false,
     disc_reverify: false,
     disc_report_missing: true,
     write_priority: 8,
@@ -434,6 +434,11 @@
       }
     }
     renderDevices();
+    // The summary is the landing page, so it should fill in as devices arrive
+    // rather than appear only when the scan finishes.
+    if (state.view === "devices" && !state.selected && state.devices.length) {
+      if (!document.querySelector(".arch") || payload.done) renderMain();
+    }
     renderScanStrip(payload);
     renderScanLog(payload);
     $("#statusUpdated").textContent = payload.done
@@ -473,6 +478,8 @@
         if (!state.selected && cfg("disc_auto_select") && state.devices.length
             && payload.phase !== "failed" && !payload.cancelled) {
           selectDevice(state.devices[0]);
+        } else if (state.view === "devices" && !state.selected) {
+          renderMain();
         }
       }
     } catch (err) {
@@ -508,12 +515,15 @@
       } else {
         state.scanTimer = setInterval(() => pollScan(payload.id), SCAN_POLL_MS);
       }
-      // Prefer a device we can actually read: auto-selecting a silent row
-      // would drop the operator on a failure page for no reason.
-      const firstReadable =
-        state.devices.find((d) => d.status === "identified") ||
-        state.devices.find((d) => d.status === "probing");
-      if (firstReadable) selectDevice(firstReadable);
+      // The summary is the landing page.  Only open a controller directly when
+      // the operator has asked for that, and then prefer one we can read — a
+      // silent row would drop them on a failure page for no reason.
+      if (cfg("disc_auto_select")) {
+        const firstReadable =
+          state.devices.find((d) => d.status === "identified") ||
+          state.devices.find((d) => d.status === "probing");
+        if (firstReadable) selectDevice(firstReadable);
+      }
     } catch (err) {
       setScanBusy(false);
       setConnPill("bad", "Scan failed");
@@ -570,7 +580,42 @@
     return state.devices.filter((d) => deviceMatches(d, state.deviceFilter));
   }
 
+  // On the summary page the architecture view *is* the device list, so the
+  // sidebar swaps its full station list for a one-line jump control.  Opening a
+  // controller brings the list back, because then you are switching between
+  // devices rather than surveying them.
+  function applyDeviceListMode() {
+    const full = $(".sb-field-devices");
+    const slim = $("#sbSwitch");
+    if (!full || !slim) return;
+    const summary = state.view === "devices" && !state.selected && state.devices.length > 0;
+    slim.hidden = !summary;
+    full.hidden = summary;
+  }
+
+  function renderSwitch() {
+    const select = $("#sbSwitchSelect");
+    const count = $("#sbSwitchCount");
+    if (!select) return;
+    const sig = state.devices.map((d) => d.instance + ":" + (d.name || "")).join("|");
+    if (select.dataset.sig !== sig) {
+      select.dataset.sig = sig;
+      select.innerHTML = state.devices
+        .map((d) => {
+          const label = `${d.name || "Device " + d.instance} \u00b7 ${d.instance}`;
+          const where = d.via_router && d.network != null
+            ? ` \u2014 net ${d.network}`
+            : d.address ? ` \u2014 ${d.address}` : "";
+          return `<option value="${esc(String(d.instance))}">${esc(label + where)}</option>`;
+        })
+        .join("");
+    }
+    if (count) count.textContent = state.devices.length;
+  }
+
   function renderDevices() {
+    applyDeviceListMode();
+    renderSwitch();
     const list = $("#deviceList");
     const shown = visibleDevices();
     $("#deviceCount").textContent = state.deviceFilter
@@ -651,6 +696,10 @@
     state.point = null;
     state.priority = null;
     state.tab = cfg("disp_tab") === "info" ? "info" : "points";
+    try {
+      history.pushState({ bacpro: "device", inst: device.instance },
+                        "", "#device-" + device.instance);
+    } catch (err) { /* ignore */ }
     const savedSort = cfg("disp_sort");
     state.sort = savedSort && savedSort !== "inst"
       ? { key: savedSort === "type" ? "type" : savedSort, dir: 1 }
@@ -913,7 +962,10 @@ async function loadDevice(refresh) {
     if (state.view === "modbus") return renderModbusView();
     if (state.view === "settings") return renderSettingsView();
 
-    if (!state.selected) return renderEmpty();
+    if (!state.selected) {
+      if (state.devices.length) return renderSummary();
+      return renderEmpty();
+    }
     if (!state.data) {
       main.dataset.deviceKey = "";
       if (state.loading) {
@@ -958,9 +1010,13 @@ async function loadDevice(refresh) {
     main.innerHTML = "";
     const crumb = el("div", "breadcrumb");
     crumb.innerHTML =
+      `<button type="button" class="crumb-back" id="crumbBack">` +
+      `${icon("back")} All devices</button><span class="crumb-sep">/</span>` +
       `<b>${esc(device.name)}</b><span>/</span><span id="crumbTab"></span>` +
       `<span class="grow"></span><span class="muted" id="crumbCount"></span>`;
     main.appendChild(crumb);
+    const back = crumb.querySelector("#crumbBack");
+    if (back) back.addEventListener("click", backToSummary);
 
     const header = el("div", "device-header");
     header.innerHTML =
@@ -1040,6 +1096,250 @@ async function loadDevice(refresh) {
       `<div class="stat ${kind || ""}"><div class="label">${esc(label)}</div>` +
       `<div class="value">${esc(value)}</div></div>`
     );
+  }
+
+  function backToSummary(push) {
+    if (push !== false) {
+      try {
+        history.pushState({ bacpro: "summary" }, "", location.pathname + location.search);
+      } catch (err) { /* file:// or blocked history */ }
+    }
+    state.selected = null;
+    state.data = null;
+    state.point = null;
+    state.loading = false;
+    state.loadError = null;
+    closeDrawer();
+    $("#stationName").textContent = "Local station";
+    $("#topbarPath").textContent = "No device selected";
+    renderDevices();
+    renderMain();
+    const main = $("#main");
+    if (main) main.scrollTop = 0;
+  }
+
+  /* ------------------------------------------------------- summary / plan */
+  // The landing page after a scan. It reads nothing from the wire: every field
+  // here comes from the I-Am and the device-object reads the scan already did,
+  // so opening a controller stays the only thing that costs a round trip.
+  const STATUS_LABEL = {
+    identified: "Operational", probing: "Reading\u2026", unreadable: "Unreadable",
+    refused: "Refused", conflict: "Conflict", silent: "Silent",
+  };
+  const STATUS_TONE = {
+    identified: "ok", probing: "warn", unreadable: "bad", refused: "bad",
+    conflict: "bad", silent: "mute",
+  };
+
+  function summarySegments() {
+    const ip = new Map();
+    const mstp = [];
+    state.devices.forEach((d) => {
+      if (d.transport === "mstp") { mstp.push(d); return; }
+      const key = `${d.address}:${d.port || 47808}`;
+      if (!ip.has(key)) ip.set(key, []);
+      ip.get(key).push(d);
+    });
+    const segs = [];
+    ip.forEach((list, key) => {
+      const parents = list.filter((d) => !d.via_router);
+      const children = list.filter((d) => d.via_router);
+      segs.push({
+        kind: "ip", key,
+        address: list[0].address, port: list[0].port || 47808,
+        parents, children,
+      });
+    });
+    if (mstp.length) {
+      segs.push({ kind: "mstp", key: "mstp", parents: mstp, children: [] });
+    }
+    // Segments with the most downstream devices first, then plain IP.
+    segs.sort((a, b) => (b.children.length - a.children.length) || a.key.localeCompare(b.key));
+    return segs;
+  }
+
+  function archNode(device, role) {
+    const tone = STATUS_TONE[device.status] || "ok";
+    const sub = device.transport === "mstp"
+      ? `MAC ${esc(device.mac)}`
+      : device.via_router
+        ? `net ${esc(device.network)} \u00b7 MAC ${esc(device.remote_mac || "\u2014")}`
+        : `${esc(device.address)}:${esc(device.port || 47808)}`;
+    return (
+      `<button type="button" class="arch-node ${role}" data-inst="${esc(device.instance)}">` +
+      `<span class="arch-dot ${tone}"></span>` +
+      `<span class="arch-node-main"><span class="arch-name">${esc(device.name)}</span>` +
+      `<span class="arch-sub">#${esc(device.instance)} \u00b7 ${esc(device.model || "\u2014")} \u00b7 ${sub}</span></span>` +
+      `<span class="arch-state ${tone}">${esc(STATUS_LABEL[device.status] || "Operational")}</span>` +
+      `<span class="arch-open">Open \u203a</span>` +
+      "</button>"
+    );
+  }
+
+  function archSegment(seg) {
+    const total = seg.parents.length + seg.children.length;
+    const head = seg.kind === "mstp"
+      ? `<span class="arch-ico">${icon("cable")}</span><b>MS/TP bus</b>` +
+        `<span class="chip mono">RS-485</span>`
+      : `<span class="arch-ico">${icon("network")}</span>` +
+        `<b>${esc(seg.address)}:${esc(seg.port)}</b><span class="chip mono">BACnet/IP</span>` +
+        (seg.children.length ? `<span class="chip blue">router</span>` : "");
+
+    let body = "";
+    if (seg.kind === "ip" && seg.children.length && !seg.parents.length) {
+      body +=
+        '<div class="arch-node ghost"><span class="arch-dot warn"></span>' +
+        '<span class="arch-node-main"><span class="arch-name">Router at this address</span>' +
+        '<span class="arch-sub">forwarding to a downstream network \u00b7 the router itself did not answer Who-Is</span></span></div>';
+    }
+    seg.parents.forEach((d) => { body += archNode(d, "root"); });
+
+    if (seg.children.length) {
+      const nets = new Map();
+      seg.children.forEach((d) => {
+        const n = d.network === null || d.network === undefined ? "\u2014" : d.network;
+        if (!nets.has(n)) nets.set(n, []);
+        nets.get(n).push(d);
+      });
+      body += '<div class="arch-branch">';
+      nets.forEach((list, net) => {
+        body +=
+          `<div class="arch-net"><span class="arch-line"></span>` +
+          `<span class="arch-net-label">Network ${esc(net)}</span>` +
+          `<span class="arch-net-kind">${seg.kind === "mstp" ? "MS/TP" : "ARCNET / MS-TP"}</span>` +
+          `<span class="arch-net-count">${list.length}</span></div>`;
+        list.forEach((d) => { body += archNode(d, "child"); });
+      });
+      body += "</div>";
+    }
+
+    return (
+      `<section class="arch-seg">` +
+      `<header class="arch-seg-head">${head}` +
+      `<span class="arch-count">${total} controller${total === 1 ? "" : "s"}</span></header>` +
+      `<div class="arch-nodes">${body}</div></section>`
+    );
+  }
+
+  function summaryRow(device) {
+    const tone = STATUS_TONE[device.status] || "ok";
+    const addr = device.transport === "mstp"
+      ? `MS/TP \u00b7 MAC ${esc(device.mac)}`
+      : `${esc(device.address)}:${esc(device.port || 47808)}`;
+    const net = device.via_router ? esc(device.network) : "\u2014";
+    const mac = device.via_router ? esc(device.remote_mac || "\u2014") : "\u2014";
+    return (
+      `<tr class="sum-row" data-inst="${esc(device.instance)}" tabindex="0">` +
+      `<td class="sum-dev"><span class="arch-dot ${tone}"></span>` +
+      `<span><b>${esc(device.name)}</b><i>#${esc(device.instance)}</i></span></td>` +
+      `<td>${esc(device.model || "\u2014")}</td>` +
+      `<td>${esc(device.vendor || "\u2014")}</td>` +
+      `<td class="mono">${esc(device.firmware || "\u2014")}</td>` +
+      `<td class="mono">${addr}</td>` +
+      `<td class="mono">${net}</td>` +
+      `<td class="mono">${mac}</td>` +
+      `<td class="mono">${device.max_apdu || "\u2014"}</td>` +
+      `<td>${esc(device.segmentation || "\u2014")}</td>` +
+      `<td><span class="arch-state ${tone}">${esc(STATUS_LABEL[device.status] || "Operational")}</span></td>` +
+      `<td class="mono">${device.rtt_ms ? device.rtt_ms + " ms" : "\u2014"}</td>` +
+      "</tr>"
+    );
+  }
+
+  function renderSummary() {
+    const main = $("#main");
+    main.dataset.deviceKey = "";
+    main.innerHTML = "";
+
+    const segs = summarySegments();
+    const routed = state.devices.filter((d) => d.via_router).length;
+    const ipCount = state.devices.filter((d) => d.transport !== "mstp").length;
+    const busCount = state.devices.length - ipCount;
+
+    const head = el("div", "device-header");
+    head.innerHTML =
+      '<div class="device-title"><h1>Discovered devices</h1>' +
+      '<div class="chips">' +
+      `<span class="chip">${state.devices.length} controller${state.devices.length === 1 ? "" : "s"}</span>` +
+      `<span class="chip blue">${ipCount} on IP</span>` +
+      (routed ? `<span class="chip blue">${routed} behind a router</span>` : "") +
+      (busCount ? `<span class="chip">${busCount} on MS/TP</span>` : "") +
+      `<span class="chip">${segs.length} segment${segs.length === 1 ? "" : "s"}</span>` +
+      "</div></div>" +
+      '<div class="header-actions">' +
+      `<button class="btn" id="sumScan">${icon("radar")} Scan again</button>` +
+      `<button class="btn" id="sumExport">${icon("download")} Export inventory</button>` +
+      "</div>";
+    main.appendChild(head);
+
+    const note = el("div", "sum-note");
+    note.innerHTML =
+      "Select a controller to read its objects and points. This page only uses what the " +
+      "scan already learned, so it opens instantly and costs nothing on the wire.";
+    main.appendChild(note);
+
+    /* ---- architecture ---- */
+    const archWrap = el("section", "sum-block");
+    archWrap.innerHTML =
+      '<div class="sum-block-head"><h2>Network architecture</h2>' +
+      '<span class="sum-block-sub">How the controllers are physically connected</span></div>' +
+      `<div class="arch">${segs.map(archSegment).join("")}</div>`;
+    main.appendChild(archWrap);
+
+    /* ---- inventory ---- */
+    const tableWrap = el("section", "sum-block");
+    tableWrap.innerHTML =
+      '<div class="sum-block-head"><h2>Controller inventory</h2>' +
+      `<span class="sum-block-sub">${state.devices.length} devices \u00b7 every field read from the device object</span></div>` +
+      '<div class="sum-table-wrap"><table class="sum-table"><thead><tr>' +
+      "<th>Controller</th><th>Model</th><th>Vendor</th><th>Firmware</th>" +
+      "<th>Address</th><th>Network</th><th>MAC</th><th>Max APDU</th>" +
+      "<th>Segmentation</th><th>Status</th><th>RTT</th>" +
+      "</tr></thead><tbody>" +
+      state.devices.map(summaryRow).join("") +
+      "</tbody></table></div>";
+    main.appendChild(tableWrap);
+
+    const open = (inst) => {
+      const device = state.devices.find((d) => String(d.instance) === String(inst));
+      if (device) selectDevice(device);
+    };
+    $$("[data-inst]", main).forEach((node) => {
+      node.addEventListener("click", () => open(node.dataset.inst));
+      if (node.tagName === "TR") {
+        node.addEventListener("keydown", (event) => {
+          if (event.key === "Enter" || event.key === " ") {
+            event.preventDefault();
+            open(node.dataset.inst);
+          }
+        });
+      }
+    });
+    const scan = $("#sumScan");
+    if (scan) scan.addEventListener("click", () => startScan());
+    const exp = $("#sumExport");
+    if (exp) exp.addEventListener("click", exportInventory);
+  }
+
+  function exportInventory() {
+    const cols = ["instance", "name", "model", "vendor", "firmware", "software",
+      "location", "address", "port", "network", "remote_mac", "transport",
+      "max_apdu", "segmentation", "protocol_version", "system_status", "status"];
+    const head = cols.join(",");
+    const lines = state.devices.map((d) =>
+      cols.map((c) => {
+        const v = d[c] === null || d[c] === undefined ? "" : String(d[c]);
+        return /[",\n]/.test(v) ? '"' + v.replace(/"/g, '""') + '"' : v;
+      }).join(",")
+    );
+    const blob = new Blob([[head].concat(lines).join("\n")],
+                          { type: "text/csv;charset=utf-8" });
+    const link = document.createElement("a");
+    link.href = URL.createObjectURL(blob);
+    link.download = `bacpro_inventory_${Date.now()}.csv`;
+    link.click();
+    URL.revokeObjectURL(link.href);
+    toast("Inventory exported", "info");
   }
 
   function renderEmpty() {
@@ -1524,6 +1824,133 @@ async function loadDevice(refresh) {
     drawer.innerHTML = "";
   }
 
+  // What a BACnet object type *is*, in one line.  This is a legend for the
+  // type, never a guess about the individual point: a controller that reports
+  // no description gets an honest "not reported" instead of an invented one.
+  // Short tags for the settings grid: three or four words that say what the
+  // type is for, sized to sit on one line beside the name.
+  const TYPE_TAG = {
+    0: "Sensor input",
+    1: "Analogue output",
+    2: "Setpoint / value",
+    3: "Status input",
+    4: "Relay output",
+    5: "Binary flag",
+    6: "Date pattern",
+    9: "Alarm routing",
+    10: "File storage",
+    13: "Multi-state in",
+    14: "Multi-state out",
+    15: "Alarm recipients",
+    16: "Control program",
+    17: "Weekly schedule",
+    19: "Mode selector",
+    20: "Single-value trend",
+    25: "Alarm event log",
+    27: "Multi trend",
+    42: "Network interface",
+  };
+
+  const TYPE_UNKNOWN_BLURB = "Vendor-specific or uncommon object type";
+
+  function typeBlurb(type) {
+    return TYPE_BLURB[type] || TYPE_UNKNOWN_BLURB;
+  }
+
+  // ---- point drawer sizing ------------------------------------------------
+  // The drawer is a grid column, so resizing it is a matter of moving one CSS
+  // variable. Width is remembered per browser and clamped so the table behind
+  // it never disappears.
+  const DW_KEY = "bacpro.drawer.v1";
+  const DW_DEFAULT = 392;
+
+  function drawerWidth() {
+    try {
+      const v = parseInt(localStorage.getItem(DW_KEY) || "", 10);
+      if (v > 0) return v;
+    } catch (err) { /* ignore */ }
+    return DW_DEFAULT;
+  }
+
+  function applyDrawerWidth(width) {
+    const shell = $(".shell");
+    if (!shell) return DW_DEFAULT;
+    const max = Math.max(320, Math.round(window.innerWidth * 0.72));
+    const value = Math.round(Math.min(Math.max(width, 280), max));
+    shell.style.setProperty("--dw", value + "px");
+    return value;
+  }
+
+  function saveDrawerWidth() {
+    const shell = $(".shell");
+    const value = parseInt(shell.style.getPropertyValue("--dw"), 10);
+    try {
+      if (value > 0) localStorage.setItem(DW_KEY, String(value));
+    } catch (err) { /* ignore */ }
+  }
+
+  function mountDrawerResize(drawer) {
+    const handle = el("div", "drawer-resize");
+    handle.title = "Drag to resize \u00b7 double-click to reset";
+    handle.setAttribute("role", "separator");
+    handle.setAttribute("aria-orientation", "vertical");
+    handle.tabIndex = 0;
+
+    let startX = 0;
+    let startW = 0;
+    let dragging = false;
+
+    const move = (event) => {
+      if (!dragging) return;
+      applyDrawerWidth(startW - (event.clientX - startX));
+    };
+    const up = () => {
+      if (!dragging) return;
+      dragging = false;
+      document.body.classList.remove("dw-resizing");
+      saveDrawerWidth();
+      window.removeEventListener("mousemove", move);
+      window.removeEventListener("mouseup", up);
+    };
+
+    handle.addEventListener("mousedown", (event) => {
+      event.preventDefault();
+      dragging = true;
+      startX = event.clientX;
+      startW = drawer.getBoundingClientRect().width;
+      document.body.classList.add("dw-resizing");
+      window.addEventListener("mousemove", move);
+      window.addEventListener("mouseup", up);
+    });
+
+    // Double-click restores the stock width.
+    handle.addEventListener("dblclick", (event) => {
+      event.preventDefault();
+      applyDrawerWidth(DW_DEFAULT);
+      try { localStorage.removeItem(DW_KEY); } catch (err) { /* ignore */ }
+    });
+
+    // Keyboard: left/right nudge by 24 px, Home resets.
+    handle.addEventListener("keydown", (event) => {
+      const current = drawer.getBoundingClientRect().width;
+      if (event.key === "ArrowLeft") {
+        event.preventDefault();
+        applyDrawerWidth(current + 24);
+        saveDrawerWidth();
+      } else if (event.key === "ArrowRight") {
+        event.preventDefault();
+        applyDrawerWidth(current - 24);
+        saveDrawerWidth();
+      } else if (event.key === "Home") {
+        event.preventDefault();
+        applyDrawerWidth(DW_DEFAULT);
+        try { localStorage.removeItem(DW_KEY); } catch (err) { /* ignore */ }
+      }
+    });
+
+    drawer.appendChild(handle);
+  }
+
   async function loadPriority(o) {
     if (!state.selected || !COMMANDABLE.has(o.type)) return;
     try {
@@ -1560,13 +1987,19 @@ async function loadDevice(refresh) {
       : -1;
 
     drawer.innerHTML = "";
+    mountDrawerResize(drawer);
     const head = el("div", "drawer-head");
     head.innerHTML =
       `<div class="drawer-top"><span class="obj-badge ${OBJ_BADGE[o.type] ? "obj-" + o.type : "obj-other"}">${esc(OBJ_BADGE[o.type] || o.type)}</span>` +
       `<h2>${esc(o.name)}</h2>` +
       `<button class="icon-btn" id="drawerClose" title="Close">${icon("close")}</button></div>` +
       `<div class="drawer-sub">${esc(o.type_name)} ${esc(o.instance)}` +
-      (o.description ? " · " + esc(o.description) : "") + "</div>" +
+      (o.description
+        ? " · " + esc(o.description)
+        : ' · <span class="drawer-nodesc">no description on device</span>') +
+      "</div>" +
+      (o.description ? "" :
+        `<div class="drawer-typehint">${icon("info")}${esc(typeBlurb(o.type))}</div>`) +
       `<div class="drawer-value"><span class="big" id="drawerBig">${esc(controlDisplay(o).text)}</span>` +
       `<span class="u">${esc(o.units || "")}</span>` +
       `<span class="status-badge ${statusClass(o.status)}" id="drawerStatus" style="margin-left:auto">${esc(o.status)}</span></div>`;
@@ -1587,6 +2020,8 @@ async function loadDevice(refresh) {
       : "—";
     kv.innerHTML =
       "<h4>Point detail</h4><dl class='kv'>" +
+      `<dt>Description</dt><dd class="${o.description ? "" : "drawer-nodesc"}">` +
+      `${esc(o.description || "Not reported by this controller")}</dd>` +
       `<dt>Object</dt><dd>${esc(o.type_name)}</dd>` +
       `<dt>Instance</dt><dd>${esc(o.instance)}</dd>` +
       `<dt>Status flags</dt><dd>${esc(flagText)}</dd>` +
@@ -2263,39 +2698,53 @@ async function loadDevice(refresh) {
     const host = $("#sbModbusBody");
     if (!host) return;
     const m = mod();
+    const tcp = m.mode === "tcp";
     host.innerHTML =
       '<div class="sb-field" data-field="transport">' +
       '<div class="segmented" id="modModeTabs">' +
-      `<button data-mode="tcp" class="${m.mode === "tcp" ? "active" : ""}">Modbus TCP</button>` +
-      `<button data-mode="rtu" class="${m.mode === "rtu" ? "active" : ""}">RTU \u00b7 RS-485</button>` +
+      `<button data-mode="tcp" class="${tcp ? "active" : ""}">Modbus TCP</button>` +
+      `<button data-mode="rtu" class="${!tcp ? "active" : ""}">RTU \u00b7 RS-485</button>` +
       "</div></div>" +
       '<div class="sb-field" data-field="iface">' +
-      (m.mode === "tcp"
-        ? '<label class="field"><span>Host</span>' +
+      '<div class="field-row">' +
+      (tcp
+        ? '<label class="field grow"><span>Host</span>' +
           `<input id="modHost" value="${esc(m.host)}" placeholder="192.168.1.20" autocomplete="off"></label>` +
-          '<label class="field"><span>Port</span>' +
+          '<label class="field" style="flex:0 0 74px"><span>Port</span>' +
           `<input id="modPort" type="number" min="1" max="65535" value="${esc(m.port)}"></label>`
-        : '<label class="field"><span>Serial port</span><select id="modSerial">' +
+        : '<label class="field grow"><span>Serial port</span><select id="modSerial">' +
           modPortOptions(m) +
           "</select></label>" +
-          '<label class="field"><span>Baud</span><select id="modBaud">' +
+          '<label class="field" style="flex:0 0 92px"><span>Baud</span><select id="modBaud">' +
           [1200, 2400, 4800, 9600, 19200, 38400, 57600, 115200]
             .map((b) => `<option${b === m.baudrate ? " selected" : ""}>${b}</option>`)
             .join("") +
-          "</select></label>" +
-          '<label class="field"><span>Parity</span><select id="modParity">' +
-          ["N", "E", "O"]
-            .map((p) => `<option${p === m.parity ? " selected" : ""}>${p}</option>`)
-            .join("") +
           "</select></label>") +
       "</div>" +
-      '<div class="sb-field" data-field="instance">' +
-      '<div class="field-row">' +
-      '<label class="field"><span>Unit ID</span>' +
-      `<input id="modUnit" type="number" min="1" max="247" value="${esc(m.unit)}"></label>` +
-      '<label class="field"><span>Timeout s</span>' +
-      `<input id="modTimeout" type="number" min="0.2" max="10" step="0.1" value="${esc(m.timeout)}"></label>` +
-      "</div></div>" +
+      (!tcp
+        ? '<div class="field-row" style="margin-top:8px">' +
+          '<label class="field" style="flex:0 0 92px"><span>Parity</span><select id="modParity">' +
+          [["N", "8N1"], ["E", "8E1"], ["O", "8O1"]]
+            .map(([p, label]) => `<option value="${p}"${p === m.parity ? " selected" : ""}>${label}</option>`)
+            .join("") +
+          "</select></label>" +
+          '<label class="field grow"><span>Unit ID</span>' +
+          `<input id="modUnit" type="number" min="1" max="247" value="${esc(m.unit)}"></label>` +
+          "</div>"
+        : "") +
+      "</div>" +
+      (tcp
+        ? '<div class="sb-field" data-field="instance">' +
+          '<div class="field-row">' +
+          '<label class="field grow"><span>Unit ID</span>' +
+          `<input id="modUnit" type="number" min="1" max="247" value="${esc(m.unit)}"></label>` +
+          '<label class="field" style="flex:0 0 92px"><span>Timeout s</span>' +
+          `<input id="modTimeout" type="number" min="0.2" max="10" step="0.1" value="${esc(m.timeout)}"></label>` +
+          "</div></div>"
+        : '<div class="sb-field" data-field="instance">' +
+          '<label class="field"><span>Timeout s</span>' +
+          `<input id="modTimeout" type="number" min="0.2" max="10" step="0.1" value="${esc(m.timeout)}"></label>` +
+          "</div>") +
       '<div class="sb-field" data-field="timeout">' +
       `<button class="btn ${m.connected ? "" : "primary"} block" id="modConnectBtn">` +
       `${m.connected ? icon("close") + " Disconnect" : icon("cable") + " Connect"}</button>` +
@@ -2975,29 +3424,27 @@ async function loadDevice(refresh) {
     {
       id: "discovery",
       title: "Discovery",
-      note: "How bacpro looks for controllers. The global broadcast is what " +
-        "reaches an ARCNET or MS/TP segment behind a BACnet router; routed " +
-        "networks let you name those segments directly.",
+      note: "How bacpro looks for controllers. The global broadcast reaches "
+        + "segments behind a BACnet router.",
       fields: [
         { key: "disc_timeout", label: "Who-Is wait", type: "number",
           min: 1, max: 30, step: 0.5, unit: "s",
-          hint: "How long to listen for I-Am replies. 3 s suits most sites." },
+          hint: "3 s suits most sites." },
         { key: "disc_global", label: "Global broadcast", type: "toggle",
-          hint: "Send DNET 0xFFFF so routers forward the Who-Is downstream." },
+          hint: "Reaches routers downstream." },
         { key: "disc_networks", label: "Routed networks", type: "text",
-          placeholder: "100, 200", hint: "ARCNET / MS-TP network numbers behind a router." },
-        { key: "disc_auto_select", label: "Open first device after a scan", type: "toggle" },
+          placeholder: "100, 200", hint: "ARCNET / MS-TP numbers." },
+        { key: "disc_auto_select", label: "Open the first controller after a scan", type: "toggle" },
         { key: "disc_reverify", label: "Re-verify known devices", type: "toggle",
-          hint: "Re-read a device that was already in the inventory." },
+          hint: "Re-read devices already known." },
         { key: "disc_report_missing", label: "Report devices that stopped answering", type: "toggle" },
       ],
     },
     {
       id: "polling",
       title: "Polling",
-      note: "How often the open device is re-read. The real interval also grows " +
-        "with the object count, so a 3,000-point controller is never asked for " +
-        "more than it can answer.",
+      note: "How often the open device is re-read. The interval grows with the "
+        + "object count.",
       fields: [
         { key: "poll_ms", label: "Refresh interval", type: "number", scale: 1000,
           min: 1, max: 60, step: 1, unit: "s" },
@@ -3007,8 +3454,8 @@ async function loadDevice(refresh) {
     {
       id: "writes",
       title: "Writes & overrides",
-      note: "Defaults for the Command drawer. Nothing here changes what the " +
-        "device accepts -- only what bacpro pre-fills and asks first.",
+      note: "Defaults for the Command drawer. Nothing here changes what the "
+        + "device accepts.",
       fields: [
         { key: "write_priority", label: "Default priority", type: "select",
           options: Array.from({ length: 16 }, (_, i) => [String(i + 1),
@@ -3021,8 +3468,8 @@ async function loadDevice(refresh) {
     {
       id: "display",
       title: "Display",
-      note: "How points are presented. These are per-install preferences and do " +
-        "not touch the device.",
+      note: "How points are presented. Per-install only; nothing touches the "
+        + "device.",
       fields: [
         { key: "disp_units", label: "Show engineering units", type: "toggle" },
         { key: "disp_decimals", label: "Decimal places", type: "number", min: 0, max: 4, step: 1 },
@@ -3039,9 +3486,8 @@ async function loadDevice(refresh) {
     {
       id: "routing",
       title: "Routing & BBMD",
-      note: "For sites where the BACnet/IP broadcast domain does not reach the " +
-        "controllers: register as a foreign device with the site BBMD, or list " +
-        "the networks a router is hiding.",
+      note: "For sites the local broadcast cannot reach: register with the site "
+        + "BBMD, or name the networks a router hides.",
       fields: [
         { key: "route_bbmd", label: "BBMD address", type: "text",
           placeholder: "10.0.0.5 or 10.0.0.5:47808" },
@@ -3055,8 +3501,8 @@ async function loadDevice(refresh) {
     {
       id: "adapters",
       title: "Adapters",
-      note: "Pin the socket to one network card, or add a directed broadcast " +
-        "address for a subnet that does not answer 255.255.255.255.",
+      note: "Pin the socket to one network card, or add a directed broadcast "
+        + "address.",
       fields: [
         { key: "adapt_iface", label: "Preferred adapter", type: "iface" },
         { key: "adapt_extra", label: "Extra broadcast addresses", type: "text",
@@ -3121,6 +3567,28 @@ async function loadDevice(refresh) {
     );
   }
 
+  const TYPE_BLURB = {
+    0: "Sensor reading \u2014 temperature, pressure, flow",
+    1: "Driven analogue output \u2014 valve or damper position",
+    2: "Analogue setpoint or calculated value",
+    3: "Voltage-free status input \u2014 run, alarm, proof",
+    4: "Relay or digital output \u2014 start/stop, enable",
+    5: "Binary setpoint or software flag",
+    6: "Date pattern used by schedules",
+    9: "Links a detector to its notification routing",
+    10: "File object \u2014 trends, graphics, configuration",
+    13: "Multi-state status input \u2014 mode, stage",
+    14: "Multi-state output \u2014 fan speed, valve position",
+    15: "Alarm distribution list and priority",
+    16: "Controller program block",
+    17: "Weekly schedule driving a setpoint or output",
+    19: "Multi-state setpoint or mode selector",
+    20: "Logged trend of one value",
+    25: "Logged record of alarm events",
+    27: "Logged trend of several values at once",
+    42: "Network interface and its IP settings",
+  };
+
   function renderSettingsView() {
     const main = $("#main");
     const s = state.settings;
@@ -3139,8 +3607,10 @@ async function loadDevice(refresh) {
         '<label class="type-row' + (isPoint ? " is-point" : "") + '">' +
         '<input type="checkbox" data-type="' + t.id + '"' +
         (checked ? " checked" : "") + ">" +
-        '<span class="type-name">' + esc(t.name) + "</span>" +
-        '<span class="type-id">' + t.id + "</span>" +
+        '<span class="type-name" title="' + esc(t.name + " \u00b7 object type " + t.id) +
+        '">' + esc(t.name) + "</span>" +
+        '<span class="type-blurb" title="' + esc(typeBlurb(t.id)) + '">' +
+        esc(TYPE_TAG[t.id] || TYPE_UNKNOWN_BLURB) + "</span>" +
         "</label>"
       );
     }).join("");
@@ -3166,6 +3636,7 @@ async function loadDevice(refresh) {
       '<p class="muted">Everything bacpro does, tuned to the site. Changes are ' +
       "saved to this machine and survive a restart.</p></div>" +
       '<div class="head-actions">' +
+      '<span class="settings-dirty" id="settingsDirty">No unsaved changes</span>' +
       '<button class="btn ghost" id="settingsReset">' + icon("refresh") + " Reset to defaults</button>" +
       '<button class="btn primary" id="settingsSave">' + icon("check") + " Save settings</button>" +
       "</div></div>" +
@@ -3173,15 +3644,12 @@ async function loadDevice(refresh) {
       '<section class="card settings-card" id="set-types">' +
       '<div class="card-head"><h3>Object types to discover</h3>' +
       '<span class="muted" id="settingsCount"></span></div>' +
-      '<p class="settings-note">A controller often carries dozens of Files, ' +
-      "Trend Logs and Programs that this tool never reads. Leaving them off " +
-      "stops bacpro asking for them at all \u2014 on a site controller with 64 " +
-      "Files and 79 Trend Logs that is 162 objects and, on some controllers, " +
-      "over a minute of timeouts.</p>" +
+      '<p class="settings-note">Choose which object types bacpro reads from a ' +
+      "controller. Types a controller does not use can be switched off to keep " +
+      "the load short.</p>" +
       '<div class="type-grid">' + rows + "</div>" +
       "</section></div>" +
-      '<div class="settings-bar"><span class="muted" id="settingsDirty">No unsaved changes</span>' +
-      '<button class="btn primary" id="settingsSave2">' + icon("check") + " Save settings</button></div>";
+      "";
 
     const count = $("#settingsCount");
     const updateCount = () => {
@@ -3202,7 +3670,6 @@ async function loadDevice(refresh) {
 
     $("#settingsReset").addEventListener("click", resetSettings);
     $("#settingsSave").addEventListener("click", saveSettings);
-    $("#settingsSave2").addEventListener("click", saveSettings);
 
     const clear = (what, label) => async () => {
       try {
@@ -3244,7 +3711,7 @@ async function loadDevice(refresh) {
 
   async function saveSettings() {
     const body = collectSettings();
-    const buttons = $$("#settingsSave, #settingsSave2");
+    const buttons = $$("#settingsSave");
     buttons.forEach((b) => (b.disabled = true));
     try {
       state.settings = await postJson("/api/settings", body);
@@ -3678,6 +4145,13 @@ async function loadDevice(refresh) {
         renderDevices();
       });
     }
+    const switcher = $("#sbSwitchSelect");
+    if (switcher) {
+      switcher.addEventListener("change", () => {
+        const device = state.devices.find((d) => String(d.instance) === switcher.value);
+        if (device) selectDevice(device);
+      });
+    }
     $("#simBtn").addEventListener("click", toggleSimulator);
     $("#refreshAll").addEventListener("click", () => {
       if (state.selected) loadDevice(true);
@@ -3716,13 +4190,71 @@ async function loadDevice(refresh) {
   }
 
   /* ------------------------------------------------------------------- boot */
+  // A bookmarked or reloaded #device-<instance> link reopens that controller.
+  // The device list lives in memory, so fall back to the persisted inventory
+  // registry to recover the address the controller last answered from.
+  async function restoreFromHash() {
+    const match = /^#device-(\d+)$/.exec(location.hash || "");
+    if (!match) return false;
+    const instance = Number(match[1]);
+    let device = state.devices.find((d) => Number(d.instance) === instance) || null;
+    if (!device) {
+      try {
+        const data = await api("/api/inventory");
+        const record = (data.devices || []).find((d) => Number(d.instance) === instance);
+        if (record) {
+          const binding = (record.bindings || []).slice(-1)[0] || {};
+          device = {
+            instance: record.instance,
+            name: record.name,
+            model: record.model,
+            vendor: record.vendor,
+            address: binding.address,
+            port: binding.port,
+            transport: binding.transport || "ip",
+            network: record.network,
+            mac: record.mac,
+            status: "unknown",
+            detail: "Restored from the device inventory",
+          };
+        }
+      } catch (err) { /* offline -- just show the empty state */ }
+    }
+    if (!device || !device.address) return false;
+    if (!state.devices.some((d) => Number(d.instance) === instance)) state.devices.push(device);
+    await selectDevice(device);
+    return true;
+  }
+
   function boot() {
     tickClock();
     setInterval(tickClock, 1000);
     wire();
     initSidebar();
     applySidebar();
+    // Restore the point-drawer width, and keep it legal if the window shrinks.
+    applyDrawerWidth(drawerWidth());
+    window.addEventListener("resize", () => {
+      applyDrawerWidth(parseInt($(".shell").style.getPropertyValue("--dw"), 10) || drawerWidth());
+    });
+    // Fluid back/forward: the browser buttons walk between the summary and the
+    // controller you were reading, exactly like a normal page stack.
+    window.addEventListener("popstate", (event) => {
+      const st = event.state || {};
+      if (st.bacpro === "device") {
+        const device = state.devices.find((d) => String(d.instance) === String(st.inst));
+        if (device) { selectDevice(device); return; }
+      }
+      if (state.selected) backToSummary(false);
+    });
+    document.addEventListener("keydown", (event) => {
+      if (event.key !== "Escape") return;
+      const drawer = $("#drawer");
+      if (drawer && !drawer.hidden) { closeDrawer(); return; }
+      if (state.selected && state.view === "devices") backToSummary();
+    });
     renderEmpty();
+    restoreFromHash();
     refreshStatus();
     loadAudit();
     loadPorts();

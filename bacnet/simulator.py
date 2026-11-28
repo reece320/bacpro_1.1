@@ -187,6 +187,10 @@ def _build_devices(large_points: int = 0, site_device: bool = False) -> dict[int
         _point(1, 3, "Supply Fan Speed", "VFD speed command", 78.0, 98, 1.5),
         _point(1, 4, "Damper Position", "Outside air damper", 35.0, 98, 1.0),
         _point(2, 1, "Static Pressure Setpoint", "Duct static pressure setpoint", 1.8, 58),
+        # Two objects that mimic what a third-party controller really hands
+        # back: a live value with a cryptic name and no description at all.
+        _point(2, 2, "AV_17_XDCR", "", 0.0, 95),
+        _point(2, 3, "Spare AV 3", "", 12.5, 62),
         _point(3, 1, "Supply Fan Status", "Fan proof switch", 1),
         _point(3, 2, "Filter Alarm", "Dirty filter switch", 1, flags=[1, 0, 0, 0]),
         _point(3, 3, "Freeze Stat", "Low limit freeze protection", 0),

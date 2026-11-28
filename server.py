@@ -23,7 +23,7 @@ import inventory as inv
 import settings
 
 APP_NAME = "bacpro"
-APP_VERSION = "1.6.0"
+APP_VERSION = "1.7.1"
 
 
 def _data_dir() -> str:
@@ -2061,6 +2061,16 @@ def api_status():
 @app.route("/api/simulator/start", methods=["POST"])
 def api_simulator_start():
     try:
+        # Optional: stand in for a BACnet router as well, so the demo network
+        # shows the same architecture view a real site with ARCNET / MS-TP
+        # downstream devices produces.
+        body = request.get_json(silent=True) or {}
+        net = body.get("router_net")
+        if net:
+            simulator.router_net = int(net)
+            simulator.devices = dict(simulator.devices)
+            from bacnet.simulator import _build_routed_devices
+            simulator.devices.update(_build_routed_devices(int(net)))
         simulator.start()
         # Only now does a scan include the simulated building.
         ip_client.demo_target = True

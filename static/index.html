@@ -5,7 +5,7 @@
 <meta name="viewport" content="width=device-width, initial-scale=1">
 <title>bacpro — BACnet Commissioning</title>
 <link rel="icon" href="favicon.svg">
-<link rel="stylesheet" href="styles.css?v=40">
+<link rel="stylesheet" href="styles.css?v=52">
 </head>
 <body>
 <svg width="0" height="0" style="position:absolute" aria-hidden="true">
@@ -26,6 +26,8 @@
   <symbol id="i-check" viewBox="0 0 24 24"><path d="m4.5 12.5 5 5 10-11" fill="none" stroke="currentColor" stroke-width="2.2" stroke-linecap="round" stroke-linejoin="round"/></symbol>
   <symbol id="i-sliders" viewBox="0 0 24 24"><path d="M4 7h9M17 7h3M4 17h3M11 17h9" fill="none" stroke="currentColor" stroke-width="1.8" stroke-linecap="round"/><circle cx="15" cy="7" r="2.2" fill="none" stroke="currentColor" stroke-width="1.8"/><circle cx="9" cy="17" r="2.2" fill="none" stroke="currentColor" stroke-width="1.8"/></symbol>
   <symbol id="i-collapse" viewBox="0 0 24 24"><path d="M14 6 8 12l6 6M20 4v16" fill="none" stroke="currentColor" stroke-width="1.9" stroke-linecap="round" stroke-linejoin="round"/></symbol>
+  <symbol id="i-back" viewBox="0 0 24 24"><path d="M14 6l-6 6 6 6" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round"/></symbol>
+  <symbol id="i-info" viewBox="0 0 24 24"><circle cx="12" cy="12" r="9" fill="none" stroke="currentColor" stroke-width="1.7"/><path d="M12 11v6" stroke="currentColor" stroke-width="1.9" stroke-linecap="round"/><circle cx="12" cy="7.6" r="1.15" fill="currentColor"/></symbol>
   <symbol id="i-expand" viewBox="0 0 24 24"><path d="M10 6l6 6-6 6M4 4v16" fill="none" stroke="currentColor" stroke-width="1.9" stroke-linecap="round" stroke-linejoin="round"/></symbol>
   <symbol id="i-gear" viewBox="0 0 24 24"><circle cx="12" cy="12" r="3.2" fill="none" stroke="currentColor" stroke-width="1.7"/><path d="M12 2.8v2.4M12 18.8v2.4M4.5 12H2.1M21.9 12h-2.4M6.7 6.7 5 5M19 19l-1.7-1.7M17.3 6.7 19 5M5 19l1.7-1.7" fill="none" stroke="currentColor" stroke-width="1.7" stroke-linecap="round"/></symbol>
 </svg>
@@ -52,18 +54,18 @@
 
 <div class="shell">
   <nav class="rail">
-    <button class="rail-btn active" data-view="devices" title="Devices">
-      <svg class="ico"><use href="#i-building"></use></svg><span>Devices</span>
+    <button class="rail-btn active" data-view="devices" title="BACnet discovery">
+      <svg class="ico"><use href="#i-building"></use></svg><span>BacNet</span>
+    </button>
+    <button class="rail-btn" data-view="modbus" title="Modbus master">
+      <svg class="ico"><use href="#i-bolt"></use></svg><span>Modbus</span>
     </button>
     <button class="rail-btn" data-view="alarms" title="Alarms">
       <svg class="ico"><use href="#i-bell"></use></svg><span>Alarms</span>
       <b class="rail-badge" id="railAlarmCount" hidden>0</b>
     </button>
-    <button class="rail-btn" data-view="commissioning" title="Commissioning">
-      <svg class="ico"><use href="#i-clipboard"></use></svg><span>Command</span>
-    </button>
-    <button class="rail-btn" data-view="modbus" title="Modbus master">
-      <svg class="ico"><use href="#i-bolt"></use></svg><span>Modbus</span>
+    <button class="rail-btn" data-view="commissioning" title="Commands and audit log">
+      <svg class="ico"><use href="#i-clipboard"></use></svg><span>Commands</span>
     </button>
     <button class="rail-btn" data-view="network" title="Network">
       <svg class="ico"><use href="#i-network"></use></svg><span>Network</span>
@@ -72,7 +74,7 @@
       <svg class="ico"><use href="#i-gear"></use></svg><span>Settings</span>
     </button>
     <div class="rail-spacer"></div>
-    <div class="rail-foot">v1.6.0</div>
+    <div class="rail-foot">v1.7.1</div>
   </nav>
 
   <aside class="sidebar" id="sidebar" aria-label="Connection panel">
@@ -215,6 +217,15 @@
           <div class="scan-log" id="scanLog" hidden></div>
         </div>
 
+        <div class="sb-field sb-field-switch" id="sbSwitch" data-field="devices" hidden>
+          <div class="panel-head devices-head">
+            <h2>Jump to controller</h2>
+            <span class="count-chip" id="sbSwitchCount">0</span>
+          </div>
+          <select id="sbSwitchSelect" class="sb-switch-select" aria-label="Jump to controller"></select>
+          <p class="sb-switch-note">The architecture view in the main pane is the full map.</p>
+        </div>
+
         <div class="sb-field sb-field-devices" data-field="devices">
           <div class="panel-head devices-head">
             <h2>Devices</h2>
@@ -229,10 +240,32 @@
         </div>
       </div>
 
+      <details class="sb-guide" id="bacnetGuide">
+        <summary>
+          <svg class="ico"><use href="#i-clipboard"></use></svg>
+          <span>Connection guide</span>
+          <em>how to fill this in</em>
+        </summary>
+        <div class="sb-guide-body">
+          <p><b>1. Network adapter.</b> Pick the card that faces the controllers. <i>All adapters</i>
+             broadcasts on every local subnet, which is the safe default on a laptop that moves
+             between jobs.</p>
+          <p><b>2. Device ID.</b> Leave blank to find everything. Type <code>1001</code> for one
+             controller or <code>1001-1050</code> for a range.</p>
+          <p><b>3. ARCNET / MS-TP behind a router.</b> Leave <i>Routed networks</i> blank &mdash; the
+             global broadcast already reaches every downstream network. Name the numbers
+             (<code>100, 200</code>) only if the site router hides the global broadcast.</p>
+          <p><b>4. Who-Is timeout.</b> 3&nbsp;s suits most sites. Raise it for a large routed
+             network or a slow link.</p>
+          <p class="sb-guide-warn"><b>Nothing found?</b> Check UDP 47808 is allowed through the
+             Windows firewall, that the PC and the controllers share a VLAN, and that no other
+             tool holds the port.</p>
+        </div>
+      </details>
+
       <div class="sidebar-foot">
-        UDP 47808 · MS/TP RS-485 · ARCNET via router<br>
-        Who-Is / I-Am / ReadProperty / WriteProperty<br>
-        <span class="muted">bacpro — independent BACnet / Modbus commissioning console.</span>
+        UDP 47808 &middot; MS/TP RS-485 &middot; ARCNET via router<br>
+        <span class="muted">bacpro &mdash; independent BACnet / Modbus commissioning console.</span>
       </div>
     </section>
 
@@ -244,6 +277,29 @@
         </button>
       </div>
       <div class="sb-body" id="sbModbusBody"></div>
+
+      <details class="sb-guide" id="modbusGuide">
+        <summary>
+          <svg class="ico"><use href="#i-clipboard"></use></svg>
+          <span>Connection guide</span>
+          <em>how to fill this in</em>
+        </summary>
+        <div class="sb-guide-body">
+          <p><b>Modbus TCP.</b> <i>Host</i> is the IP of the gateway, PLC or slave. <i>Port</i> is
+             almost always <code>502</code>. <i>Unit ID</i> is the slave address behind the
+             gateway &mdash; use <code>1</code> for a direct PLC, or the DIP-configured address for
+             a device on the far side of a gateway.</p>
+          <p><b>Modbus RTU.</b> Pick the COM port your USB&nbsp;RS-485 adapter landed on,
+             <code>9600 8N1</code> is the usual default, and the <i>Unit ID</i> must match the
+             slave's address. If you are unsure of the address, use the unit scan in the main
+             pane.</p>
+          <p><b>Wiring.</b> A to A, B to B. If nothing answers, swap A and B &mdash; polarity is
+             the single most common fault. Fit 120&nbsp;&Omega; termination at both ends of a long
+             bus.</p>
+          <p class="sb-guide-warn"><b>Timeouts?</b> Make sure no other master owns the bus, and
+             that only one application holds the COM port.</p>
+        </div>
+      </details>
     </section>
   </aside>
 
@@ -265,6 +321,6 @@
   <span id="statusUpdated">Not scanned yet</span>
 </footer>
 
-<script src="app.js?v=47"></script>
+<script src="app.js?v=59"></script>
 </body>
 </html>
