@@ -150,10 +150,11 @@ signing the binary resolves this.
    and `255.255.255.255` only reaches whichever one owns the default route. If that is
    the Wi-Fi card, the BACnet devices never see the broadcast and you get zero results
    on a network that is perfectly healthy. Pick the adapter whose subnet matches the
-   site, and bacpro binds its socket to that IP and sends to that subnet's *directed*
-   broadcast (the line underneath shows it, e.g. `Sending from 10.20.30.5 · directed
-   broadcast 10.20.31.255`). Left on **All adapters**, bacpro sends to every local
-   subnet's directed broadcast, which is the right default on a single-homed laptop.
+   site, and bacpro sends from a socket pinned to that IP, out to that subnet's
+   *directed* broadcast (the line underneath shows it, e.g. `Sending from 10.20.30.5 ·
+   directed broadcast 10.20.31.255`). Left on **All adapters**, bacpro sends to every
+   local subnet's directed broadcast, which is the right default on a single-homed
+   laptop.
 5. Leave **Directed targets** blank for a normal broadcast Who-Is, or enter specific
    addresses for routed networks:
    - `192.168.1.10` — a single device
@@ -172,6 +173,48 @@ of a name (`vav`), a vendor, or an address (`192.168.1.10`). The counter switche
 > **UDP port:** bacpro binds to UDP **47808** (the standard BACnet port) for its client
 > socket. If another BACnet tool is already running on your laptop, close it first, or
 > expect discovery to be one-sided.
+
+### How the Who-Is actually leaves the laptop
+
+Discovery is a two-socket job, and getting this wrong is the single most common reason
+a tool finds nothing on a healthy network. A socket bound to a *specific* adapter
+address (`10.20.30.5:47808`) **cannot receive broadcast datagrams at all** — the
+kernel only delivers a broadcast to a wildcard-bound socket. Conversely, a socket bound
+to `0.0.0.0` receives everything but lets the kernel choose the egress interface, so on
+a multi-homed laptop the Who-Is can leave by Wi-Fi instead of the plant NIC.
+
+bacpro therefore splits the roles, exactly as YABE and CAS BACnet Explorer do:
+
+* **One receiver** on `0.0.0.0:47808`. This is what hears the I-Am replies, because
+  devices send them back to the source port of the Who-Is or to 47808 itself.
+* **One sender per adapter**, bound to `(adapter_ip, 0)`. A socket pinned to a local
+  address always egresses that interface, so the broadcast lands on the right VLAN.
+  Each sender uses an ephemeral port and is also read from, so a device that answers
+  the ephemeral source port is still heard.
+
+Every socket is read by its own thread, so a reply is picked up whichever port it
+arrives on. `SO_REUSEADDR` is deliberately **not** set: on UDP it lets a second process
+bind the same port and the kernel then splits datagrams between them at random, which
+looks like intermittent discovery.
+
+A scan also repeats the Who-Is. UDP broadcast is lossy and a cold controller can take a
+second or two to answer, so bacpro sends three bursts spread across the timeout window
+rather than one datagram and a long wait. That is why a 2-second scan finds devices a
+single-shot tool misses.
+
+> **UDP port ownership matters.** A BACnet/IP client has to own 47808 to receive
+> broadcast I-Am. If another tool already holds it, bacpro says so in the status bar and
+> falls back to an ephemeral port rather than pretending the network is empty — but in
+> that state only directed/unicast targets will answer.
+
+### Windows Firewall
+
+On Windows the first bind to UDP 47808 usually raises a prompt. If it was dismissed, or
+the machine is on a domain policy, inbound UDP 47808 is dropped silently and the symptom
+is indistinguishable from "there are no devices" — ping still works. bacpro handles this
+at both ends: the installer adds an inbound and outbound rule for UDP 47808 on all
+profiles, and at run time `bacnet/firewall.py` checks for the rule and reports it in
+`/api/status` so the condition is visible instead of mysterious.
 
 ### Why a scan can come back empty
 
@@ -207,6 +250,26 @@ Broadcast Who-Is does not cross IP routers. On a routed job you must either:
 
 bacpro sends a unicast Who-Is to each target, so devices behind a router will answer
 directly.
+
+### How bacpro reads a device
+
+A device load is three stages: the object list, the metadata for each object, and the
+live values. Every stage uses **ReadPropertyMultiple** (Clause 15.7) first, because one
+request that carries three properties costs the same round trip as one request that
+carries one. On a 3,000-point controller that is the difference between a few hundred
+datagrams and roughly twenty thousand.
+
+RPM is not mandatory for B-ASC devices, so bacpro treats it as an optimisation rather
+than an assumption. If a device answers with Reject, Abort or an error, that device is
+demoted to single ReadProperty reads for the rest of the session and the load still
+completes — just more slowly. A timeout is *not* treated as a rejection, because a lost
+datagram is far more common than a missing service.
+
+Large responses can also arrive **segmented**: the device splits one ComplexACK across
+several APDUs and waits for a SegmentACK between them. bacpro reassembles those, which
+matters for devices that report a long object list in a single response. Over MS/TP the
+frame limit is 501 octets, so a response that would need segmentation is refused and the
+caller falls back to smaller reads rather than returning half an answer.
 
 ---
 
@@ -530,12 +593,12 @@ static/
 
 tools/make_icon.py      Generates assets/icon.png + icon.ico
 installer/bacpro.iss    Inno Setup script (optional Windows installer)
-test_protocol.py        15 assertions: IP discover/read/write/relinquish
-test_mstp.py            23 assertions: MS/TP frame codec + loopback discover/read/write
+test_protocol.py        31 assertions: IP discover/read/write/relinquish
+test_mstp.py            24 assertions: MS/TP frame codec + loopback discover/read/write
 test_bbmd.py            13 assertions: foreign-device registration, BDT/FDT, large device
-test_modbus.py          51 assertions: codec, CRC, TCP/RTU master-slave, live pymodbus server
-test_modbus_api.py      33 assertions: Modbus HTTP API end to end
-test_discovery.py       32 assertions: device-instance ranges (parser, encoding, live scan)
+test_modbus.py          54 assertions: codec, CRC, TCP/RTU master-slave, live pymodbus server
+test_modbus_api.py      43 assertions: Modbus HTTP API end to end
+test_discovery.py       51 assertions: device-instance ranges, socket layout, live scan
 ```
 
 Every API route is transport-agnostic. The server resolves a device reference to either an
@@ -546,15 +609,15 @@ touching the UI.
 ### Tests
 
 ```bash
-python test_protocol.py     # 15 passed, 0 failed
-python test_mstp.py         # 23 passed, 0 failed
+python test_protocol.py     # 31 passed, 0 failed
+python test_mstp.py         # 24 passed, 0 failed
 python test_bbmd.py         # 13 passed, 0 failed
-python test_modbus.py       # 51 passed, 0 failed
+python test_modbus.py       # 54 passed, 0 failed
 python test_modbus_api.py   # 43 passed, 0 failed
-python test_discovery.py    # 40 passed, 0 failed
+python test_discovery.py    # 51 passed, 0 failed
 ```
 
-185 checks in total. The MS/TP test runs against an in-process loopback slave, so it needs
+216 checks in total. The MS/TP test runs against an in-process loopback slave, so it needs
 no serial hardware: real frame encoding, CRC validation, token passing, Who-Is,
 ReadProperty, WriteProperty, priority-array readback, and relinquish.
 

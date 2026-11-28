@@ -527,3 +527,4 @@ table.reg.traffic td.err { color: var(--red-dark); font-weight: 600; font-family
   padding-left: 2px;
 }
 .iface-note.pinned { color: var(--teal); font-weight: 500; }
+

@@ -104,6 +104,12 @@ class RtuTransport(ModbusTransport):
             timeout=timeout, write_timeout=timeout,
         )
         self._lock = threading.Lock()
+        # Modbus RTU defines a frame boundary as 3.5 character times of silence.
+        # A slave that has only just finished its reply is still parsing; writing
+        # into that gap makes it treat our request as a continuation and the CRC
+        # fails.  At 9600 baud 3.5 chars is ~4 ms, at 115200 it is ~0.3 ms -- so
+        # compute it rather than guessing a fixed sleep.
+        self._frame_gap = max(0.0015, (3.5 * 11) / float(self.baudrate))
         time.sleep(0.05)
         try:
             self._serial.reset_input_buffer()
@@ -112,6 +118,8 @@ class RtuTransport(ModbusTransport):
 
     def exchange(self, adu: bytes) -> bytes:
         with self._lock:
+            # Honour the silent interval before starting a new frame.
+            time.sleep(getattr(self, "_frame_gap", 0.004))
             self._serial.reset_input_buffer()
             self._serial.write(adu)
             self._serial.flush()

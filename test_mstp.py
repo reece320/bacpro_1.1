@@ -82,6 +82,13 @@ def test_loopback():
         pv = client.read_property(2, 1, 101, PROPERTIES["present-value"])
         check("ReadProperty present-value over MS/TP", isinstance(pv, (int, float)), pv)
 
+        rpm = client.read_property_multiple(
+            2, [(8, iam["device_instance"],
+                 [PROPERTIES["object-name"], PROPERTIES["vendor-name"]])])
+        entry = rpm.get((8, iam["device_instance"]), {})
+        check("ReadPropertyMultiple over MS/TP",
+              entry.get("properties", {}).get(PROPERTIES["object-name"]) == name, entry)
+
         ok = client.write_property(2, 1, 101, PROPERTIES["present-value"], 42.5, priority=8)
         check("WriteProperty over MS/TP acknowledged", ok is True, ok)
         pv2 = client.read_property(2, 1, 101, PROPERTIES["present-value"])

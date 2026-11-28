@@ -154,11 +154,86 @@ def test_netinfo():
           netinfo.find_adapter(adapters[0]["ip"]) is not None)
 
 
+def test_socket_layout():
+    """The receiver/sender split is what makes discovery work on a multi-NIC PC."""
+    print("\nSocket layout")
+    import socket as _socket
+    import struct
+    import time
+    from bacnet import BacnetClient
+
+    # A free port chosen at run time, so the test never fights a running
+    # bacpro or another BACnet tool for 47808 on the build machine.
+    probe = _socket.socket(_socket.AF_INET, _socket.SOCK_DGRAM)
+    probe.bind(("", 0))
+    free_port = probe.getsockname()[1]
+    probe.close()
+    client = BacnetClient(port=free_port, demo_target=False, timeout=1.0)
+    try:
+        roles = [entry["role"] for entry in client.socks]
+        check("a wildcard receiver exists", "recv" in roles, roles)
+        receiver = next(e for e in client.socks if e["role"] == "recv")
+        check("receiver is bound to the wildcard address", receiver["ip"] == "",
+              receiver["ip"])
+        check("every socket is read from",
+              len(client._threads) == len(client.socks), len(client._threads))
+
+        senders = [e for e in client.socks if e["role"] == "send"]
+        check("senders are pinned to an adapter",
+              all(e["ip"] for e in senders), [e["ip"] for e in senders])
+        check("senders use an ephemeral port",
+              all(e["port"] != 47808 for e in senders),
+              [e["port"] for e in senders])
+
+        # A real controller broadcasts its I-Am.  Prove the receiver hears one
+        # even though the request went out of a different socket.
+        dev = _socket.socket(_socket.AF_INET, _socket.SOCK_DGRAM)
+        dev.setsockopt(_socket.SOL_SOCKET, _socket.SO_BROADCAST, 1)
+        try:
+            apdu = (bytes([0x10, 0x00]) + struct.pack(">I", (8 << 22) | 4242)
+                    + bytes([0x05, 0x00]) + struct.pack(">H", 999))
+            npdu = bytes([0x01, 0x00]) + apdu
+            frame = bytes([0x81, 0x0B]) + struct.pack(">H", len(npdu) + 4) + npdu
+            dev.sendto(frame, ("255.255.255.255", receiver["port"]))
+            time.sleep(0.5)
+            instances = [r["device_instance"] for r in client.iams()]
+            check("broadcast I-Am reaches the receiver", 4242 in instances, instances)
+        finally:
+            dev.close()
+
+        # Switching adapters must not lose the receiver.  Re-binding while the
+        # old receiver still held the port used to fall back to an ephemeral
+        # port, which silently kills broadcast discovery for the rest of the
+        # session.
+        before_port = next(e["port"] for e in client.socks if e["role"] == "recv")
+        check("receiver took the requested port", before_port == free_port,
+              (before_port, free_port))
+        pinned = senders[0]["ip"] if senders else ""
+        if pinned:
+            client.set_local_ip(pinned)
+            check("adapter switch keeps the receiver",
+                  any(e["role"] == "recv" for e in client.socks),
+                  [e["role"] for e in client.socks])
+            after_port = next(e["port"] for e in client.socks if e["role"] == "recv")
+            check("adapter switch keeps the receiver port",
+                  after_port == before_port, (before_port, after_port))
+            check("adapter switch restarts one thread per socket",
+                  len(client._threads) == len(client.socks),
+                  (len(client._threads), len(client.socks)))
+            client.set_local_ip("")
+            check("switching back keeps the receiver port",
+                  next(e["port"] for e in client.socks if e["role"] == "recv")
+                  == before_port, before_port)
+    finally:
+        client.close()
+
+
 def main():
     test_parser()
     test_encoding()
     test_live_scan()
     test_netinfo()
+    test_socket_layout()
     print(f"\n{PASS} passed, {FAIL} failed")
     return 1 if FAIL else 0
 

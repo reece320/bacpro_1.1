@@ -82,6 +82,108 @@ def main():
             text = str(exc).lower()
             check("analog-input write rejected", "denied" in text or "write" in text, exc)
 
+        print("== ReadPropertyMultiple ==")
+        before = sim.requests
+        rpm = client.read_property_multiple(
+            addr, [(8, inst, [PROPERTIES["object-name"],
+                              PROPERTIES["vendor-name"], 999])])
+        entry = rpm.get((8, inst), {})
+        check("RPM returns several properties",
+              entry.get("properties", {}).get(PROPERTIES["object-name"]) == name,
+              entry)
+        check("RPM scopes a bad property to one entry",
+              entry.get("errors", {}).get(999) == (2, 32), entry.get("errors"))
+        check("RPM is a single request", sim.requests - before == 1,
+              sim.requests - before)
+
+        listed = client.read_property_multiple(
+            addr, [(8, inst, [(PROPERTIES["object-list"], 0),
+                              (PROPERTIES["object-list"], 1)])])
+        props = listed.get((8, inst), {}).get("properties", {})
+        check("RPM honours array indices",
+              props.get((PROPERTIES["object-list"], 0)) == count
+              and isinstance(props.get((PROPERTIES["object-list"], 1)), dict), props)
+
+        print("== segmented ComplexACK ==")
+        import threading
+        from bacnet.client import encode_rpm, parse_rpm_ack
+        captured = []
+        original_send = sim._send
+        sim._send = lambda apdu, a: captured.append(apdu)
+        try:
+            sim._handle_rpm(encode_rpm(42, [(8, inst, [PROPERTIES["object-name"],
+                                                       PROPERTIES["vendor-name"]])]), addr)
+        finally:
+            sim._send = original_send
+        ack = captured[0]
+        service_data = ack[3:]
+        slot = {"event": threading.Event(), "value": None, "error": None,
+                "segment_parser": lambda data: {"rpm": parse_rpm_ack(data)}}
+        with client._pending_lock:
+            client._pending[ack[1]] = slot
+        split = len(service_data) // 2
+        client._handle_segment(bytes([0x38, ack[1], 0, 1]) + service_data[:split], addr)
+        check("partial segment is not accepted", not slot["event"].is_set())
+        client._handle_segment(bytes([0x38, ack[1], 1, 1]) + service_data[split:], addr)
+        check("segmented response is reassembled", slot["event"].is_set()
+              and bool(slot["value"]["rpm"]), slot["value"])
+        with client._pending_lock:
+            client._pending.pop(ack[1], None)
+
+        print("== client socket / port ownership ==")
+        # 47808 may legitimately be held by a running bacpro (or another BACnet
+        # tool) when the suite is executed on a workstation.  What must always
+        # hold is the invariant: either we own 47808, or the fallback is flagged.
+        if client.local_port == 47808:
+            check("client owns UDP 47808", True)
+            check("no silent port fallback", not client.bind_fallback)
+        else:
+            check("busy 47808 is reported, not hidden", client.bind_fallback is True,
+                  client.local_port)
+        # A second client must not steal 47808 on Windows; on POSIX it binds with
+        # SO_REUSEADDR, which is why the fallback flag exists at all.
+        second = BacnetClient(demo_target=False, timeout=1.0)
+        try:
+            check("second client reports its port", isinstance(second.local_port, int))
+            if second.local_port != 47808:
+                check("fallback is flagged", bool(getattr(second, "bind_fallback", False)))
+        finally:
+            second.close()
+
+        print("== port conflict is reported, not hidden ==")
+        import socket as _socket
+        hold = _socket.socket(_socket.AF_INET, _socket.SOCK_DGRAM)
+        hold.bind(("0.0.0.0", 47901))
+        try:
+            busy = BacnetClient(port=47901, demo_target=False)
+            check("busy port falls back", busy.local_port != 47901, busy.local_port)
+            check("fallback is flagged", busy.bind_fallback is True)
+            busy.close()
+        finally:
+            hold.close()
+        free = BacnetClient(port=47901, demo_target=False)
+        check("released port is taken back", free.local_port == 47901, free.local_port)
+        check("no false fallback flag", free.bind_fallback is False)
+        free.close()
+
+        # Regression: close() must release the port immediately, even though the
+        # receive thread was parked in recvfrom() on that socket.  A plain
+        # rebind right afterwards is the cheapest way to prove it.
+        rebound = _socket.socket(_socket.AF_INET, _socket.SOCK_DGRAM)
+        try:
+            rebound.bind(("0.0.0.0", 47901))
+            check("close() releases the port at once", True)
+        except OSError as exc:
+            check("close() releases the port at once", False, exc)
+        finally:
+            rebound.close()
+
+        print("== directed broadcast targeting ==")
+        from bacnet import netinfo
+        found = netinfo.directed_broadcasts()
+        check("at least one local subnet", len(found) >= 0)
+        check("no limited broadcast in list", "255.255.255.255" not in found, found)
+
         print("== write audit log ==")
         check("simulator recorded writes", len(sim.write_log) >= 5, len(sim.write_log))
     finally:

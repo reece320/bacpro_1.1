@@ -6,6 +6,7 @@ pool without racing on recvfrom().
 """
 from __future__ import annotations
 
+import os
 import queue
 import random
 import socket
@@ -83,6 +84,146 @@ def parse_complex_ack(apdu: bytes) -> dict:
     }
 
 
+RPM_SERVICE = 0x0E
+
+
+def encode_rpm(invoke: int, specs) -> bytes:
+    """Build a ReadPropertyMultiple Confirmed-Request.
+
+    ``specs`` is ``[(obj_type, instance, [prop_id | (prop_id, index), ...]), ...]``.
+    Every property listed for one object travels in a single request, which is
+    the whole point: a B-BC with 3,000 points otherwise costs three round trips
+    per point instead of one.
+    """
+    apdu = bytes([0x00, 0x05, invoke, RPM_SERVICE])
+    apdu += enc.ctx_opening(0)
+    for obj_type, instance, props in specs:
+        apdu += enc.ctx_objid(0, obj_type, instance)
+        apdu += enc.ctx_opening(1)
+        for prop in props:
+            if isinstance(prop, (tuple, list)):
+                prop_id, index = prop[0], prop[1]
+            else:
+                prop_id, index = prop, None
+            apdu += enc.ctx_uint(0, prop_id)
+            if index is not None:
+                apdu += enc.ctx_uint(1, index)
+        apdu += enc.ctx_closing(1)
+    apdu += enc.ctx_closing(0)
+    return apdu
+
+
+def _tag_at(data: bytes, pos: int):
+    """Return ``(tag, is_context, length, value_offset, next_offset)``."""
+    tag, context, length, voff = enc.read_tag(data, pos)
+    if context and length in (6, 7):      # opening / closing carry no payload
+        return tag, context, length, voff, voff
+    return tag, context, length, voff, voff + length
+
+
+def _decode_value_at(data: bytes, pos: int):
+    """Decode one encoded value starting at *pos*; return ``(value, next_pos)``."""
+    tag, context, length, voff, nxt = _tag_at(data, pos)
+    value = enc.decode_property_value(data, pos)
+    if not (context and length == 6):        # primitive: length is known
+        return value, nxt
+    depth = 1
+    p = voff
+    while p < len(data):
+        t, c, l, v, n = _tag_at(data, p)
+        if c and l == 6:
+            depth += 1
+        elif c and l == 7:
+            depth -= 1
+            if depth == 0:
+                return value, n
+        p = n
+    raise ValueError("unterminated constructed value")
+
+
+def parse_rpm_ack(payload: bytes) -> list[dict]:
+    """Decode the service data of a ReadPropertyMultiple-ACK.
+
+    Returns ``[{object_type, object_instance, properties: {pid: value}}]`` plus a
+    parallel ``errors`` map, so one bad property (a device that does not
+    implement ``description``, say) never discards the rest of the response.
+    Raises ``ValueError`` when the buffer is incomplete, which is how a
+    segmented response knows it still needs more octets.
+    """
+    results: list[dict] = []
+    pos = 0
+    tag, context, length, voff, pos = _tag_at(payload, pos)
+    if not (context and length == 6):
+        raise ValueError("RPM-ACK does not start with an opening tag")
+
+    while True:
+        if pos >= len(payload):
+            raise ValueError("truncated RPM-ACK")
+        tag, context, length, voff, nxt = _tag_at(payload, pos)
+        if context and length == 7:            # closing tag 0 -> done
+            pos = nxt
+            break
+        if not (context and tag == 0 and length == 4):
+            raise ValueError(f"unexpected tag {tag} in RPM-ACK")
+        obj_raw = struct.unpack(">I", payload[voff:voff + 4])[0]
+        pos = nxt
+        entry = {"object_type": obj_raw >> 22, "object_instance": obj_raw & 0x3FFFFF,
+                 "properties": {}, "errors": {}}
+
+        tag, context, length, voff, pos = _tag_at(payload, pos)   # opening 1
+        if not (context and length == 6):
+            raise ValueError("RPM-ACK missing list-of-results")
+        while True:
+            if pos >= len(payload):
+                raise ValueError("truncated RPM-ACK result list")
+            tag, context, length, voff, nxt = _tag_at(payload, pos)
+            if context and length == 7:        # closing 1
+                pos = nxt
+                break
+            if not (context and tag == 2 and length == 6):
+                raise ValueError(f"unexpected tag {tag} in result list")
+            pos = nxt
+            tag, context, length, voff, nxt = _tag_at(payload, pos)  # property id
+            if not (context and tag == 0):
+                raise ValueError("result is missing a property identifier")
+            prop_id = int.from_bytes(payload[voff:voff + length], "big")
+            pos = nxt
+            index = None
+            tag, context, length, voff, nxt = _tag_at(payload, pos)
+            if context and tag == 1 and length != 7:
+                index = int.from_bytes(payload[voff:voff + length], "big")
+                pos = nxt
+                tag, context, length, voff, nxt = _tag_at(payload, pos)
+
+            key = prop_id if index is None else (prop_id, index)
+            if context and tag == 4:                       # property value
+                value, pos = _decode_value_at(payload, pos)
+                entry["properties"][key] = value
+            elif context and tag == 5:                     # property error
+                pos = nxt
+                error_class = error_code = None
+                while True:
+                    tag, context, length, voff, nxt = _tag_at(payload, pos)
+                    if context and length == 7:
+                        pos = nxt
+                        break
+                    if context and tag == 0:
+                        error_class = int.from_bytes(payload[voff:voff + length], "big")
+                    elif context and tag == 1:
+                        error_code = int.from_bytes(payload[voff:voff + length], "big")
+                    pos = nxt
+                entry["errors"][key] = (error_class, error_code)
+            else:
+                raise ValueError(f"unexpected tag {tag} in property result")
+
+            tag, context, length, voff, nxt = _tag_at(payload, pos)  # closing 2
+            if not (context and length == 7):
+                raise ValueError("unterminated property result")
+            pos = nxt
+        results.append(entry)
+    return results
+
+
 class BacnetError(Exception):
     def __init__(self, message: str, error_class: Optional[int] = None,
                  error_code: Optional[int] = None):
@@ -101,71 +242,193 @@ class BacnetClient:
         self.timeout = timeout
         self.demo_target = demo_target
         self.local_ip = local_ip or ""
-        self.sock = self._make_socket(self.local_ip, port)
+        self.port = port
+        # Discovery needs two different kinds of socket, and conflating them is
+        # why a scan can come back empty on a multi-homed laptop: one wildcard
+        # receiver on 47808 (a specific-address socket cannot receive broadcast
+        # at all) plus one sender per adapter pinned to that adapter's address
+        # (a wildcard sender lets the kernel pick the default-route NIC).  See
+        # _open_sockets for the full reasoning.  This is how YABE and CAS
+        # Explorer behave.
+        self.socks: list[dict] = []
+        self.sock = None
+        self._open_sockets(self.local_ip, port)
 
         self._pending: dict[int, dict] = {}
         self._pending_lock = threading.Lock()
         self._iams: list[dict] = []
         self._iam_lock = threading.Lock()
+        # Counts every BVLC frame the socket receives, whether or not it is a
+        # reply to anything.  This is what separates "the network is silent"
+        # from "the network is busy but nobody answers Who-Is".
+        self.rx_frames = 0
+        # Frames that are not our own Who-Is echoing back to us.  A broadcast is
+        # delivered to the sender's own socket on every OS, so rx_frames alone
+        # would always look like "the network is alive".
+        self.rx_other = 0
         self._invoke = random.randint(1, 200)
         self._bvlc_inbox: "queue.Queue" = queue.Queue(maxsize=64)
         self._foreign = None
         self._foreign_thread = None
         self._foreign_stop = None
         self._running = True
-        self._thread = threading.Thread(target=self._recv_loop, daemon=True)
-        self._thread.start()
+        self._threads = []
+        for entry in self.socks:
+            thread = threading.Thread(target=self._recv_loop, args=(entry["sock"],),
+                                      daemon=True)
+            thread.start()
+            self._threads.append(thread)
 
     # ------------------------------------------------------------------
     # Lifecycle
     # ------------------------------------------------------------------
-    def _make_socket(self, local_ip: str, port: int):
-        """Bind a UDP socket to one adapter (or all of them when local_ip is '').
+    def _open_sockets(self, local_ip: str, port: int) -> None:
+        """Open one wildcard receiver plus one sender per adapter.
 
-        Binding to a specific adapter matters: an unbound socket sends
-        255.255.255.255 out of whichever NIC owns the default route, which on a
-        site laptop is frequently the Wi-Fi card or a VPN, not the BACnet VLAN.
+        The split matters, and getting it wrong is why a scan can come back
+        empty on a laptop with more than one NIC:
+
+        * A socket bound to a *specific* adapter address does not receive
+          broadcast datagrams at all -- the kernel only delivers those to a
+          socket bound to the wildcard address.  So the receiver must be
+          ``0.0.0.0:47808``.
+        * A socket bound to the wildcard address sends a broadcast out of
+          whichever NIC owns the default route, which on a site laptop is often
+          Wi-Fi or a VPN rather than the BACnet port.  So each *sender* is bound
+          to one adapter's own address on an ephemeral port, which forces the
+          datagram out of that interface.
+
+        YABE and CAS Explorer both work this way.  Every socket is also read
+        from, so a device that answers the ephemeral source port directly is
+        still heard.
         """
+        self.socks = []
+        self.bind_fallback = False
+
+        receiver = self._bind_receiver(port)
+        if receiver:
+            self.socks.append(receiver)
+
+        adapters = netinfo.list_adapters()
+        if local_ip:
+            adapters = [a for a in adapters if a.get("ip") == local_ip] or [
+                {"ip": local_ip, "broadcast": None, "name": local_ip, "up": True}]
+        else:
+            adapters = [a for a in adapters
+                        if not a.get("loopback") and a.get("up") and a.get("ip")]
+
+        for adapter in adapters:
+            entry = self._bind_sender(adapter)
+            if entry:
+                self.socks.append(entry)
+
+        if not self.socks:                        # never leave ourselves socketless
+            fallback = self._bind_receiver(0)
+            if fallback:
+                self.socks.append(fallback)
+
+        self.sock = self.socks[0]["sock"]
+        self.local_port = self.socks[0]["port"]
+        self.local_ports = [entry["port"] for entry in self.socks]
+
+    def _bind_receiver(self, port: int):
+        """Wildcard socket that actually receives broadcast I-Am replies."""
         sock = socket.socket(socket.AF_INET, socket.SOCK_DGRAM)
-        sock.setsockopt(socket.SOL_SOCKET, socket.SO_REUSEADDR, 1)
+        # Deliberately NO SO_REUSEADDR.  On UDP it does not mean "recover from
+        # TIME_WAIT" the way it does for TCP -- it means "let a second process
+        # bind a port that is already in use", after which the kernel hands the
+        # incoming datagrams to one socket or the other at random.  Two BACnet
+        # tools on one laptop would then each see half the replies, or none, and
+        # both would look broken.  A clean EADDRINUSE is far more useful: we fall
+        # back to an ephemeral port and tell the operator why discovery is quiet.
         sock.setsockopt(socket.SOL_SOCKET, socket.SO_BROADCAST, 1)
-        bind_ip = local_ip or "0.0.0.0"
+        bound = port
         try:
-            sock.bind((bind_ip, port))
+            sock.bind(("0.0.0.0", port))
         except OSError:
-            if bind_ip != "0.0.0.0":
-                # The chosen adapter cannot own 47808 -- fall back to any.
-                try:
-                    sock.bind(("0.0.0.0", port))
-                except OSError:
-                    sock.bind(("0.0.0.0", 0))
-            else:
-                # Port already taken (another BACnet tool?) fall back to ephemeral.
+            try:
                 sock.bind(("0.0.0.0", 0))
+                bound = sock.getsockname()[1]
+                self.bind_fallback = True
+            except OSError:
+                try:
+                    sock.close()
+                except OSError:
+                    pass
+                return None
         sock.settimeout(0.25)
-        self.local_port = sock.getsockname()[1]
-        return sock
+        return {"sock": sock, "ip": "", "port": bound, "broadcast": None,
+                "name": "all", "role": "recv"}
+
+    def _bind_sender(self, adapter: dict):
+        """Per-adapter socket used only for sending, so egress is predictable."""
+        ip = adapter.get("ip") or ""
+        if not ip:
+            return None
+        sock = socket.socket(socket.AF_INET, socket.SOCK_DGRAM)
+        sock.setsockopt(socket.SOL_SOCKET, socket.SO_BROADCAST, 1)
+        try:
+            sock.bind((ip, 0))
+        except OSError:
+            try:
+                sock.close()
+            except OSError:
+                pass
+            return None
+        sock.settimeout(0.25)
+        return {"sock": sock, "ip": ip, "port": sock.getsockname()[1],
+                "broadcast": adapter.get("broadcast"),
+                "name": adapter.get("name") or ip, "role": "send"}
 
     def set_local_ip(self, local_ip: str) -> int:
-        """Re-bind the client to a different adapter.  Returns the bound port."""
+        """Re-bind to a different adapter (or back to all of them)."""
         local_ip = local_ip or ""
         if local_ip == self.local_ip:
             return self.local_port
-        old = self.sock
+        old = list(self.socks)
+        # Release before re-binding: the receiver owns 47808, and a new
+        # receiver cannot claim it while the old socket is still open.  Doing
+        # this the other way round makes every adapter switch fall back to an
+        # ephemeral port, which silently loses broadcast I-Am.
+        for entry in old:
+            self._release(entry["sock"])
         self.local_ip = local_ip
-        self.sock = self._make_socket(local_ip, DEFAULT_PORT)
+        self._open_sockets(local_ip, self.port)
+        self._threads = []
+        for entry in self.socks:
+            thread = threading.Thread(target=self._recv_loop, args=(entry["sock"],),
+                                      daemon=True)
+            thread.start()
+            self._threads.append(thread)
+        return self.local_port
+
+    @staticmethod
+    def _release(sock) -> None:
+        """Fully release a socket that a background thread may be blocked on.
+
+        close() alone is not enough on POSIX: a thread parked in recvfrom() holds
+        a reference to the file description, so the descriptor is closed but the
+        port stays bound until that call returns -- up to one poll timeout later.
+        shutdown() wakes the blocked reader first, which lets the bind disappear
+        immediately.  Without this a re-bind to the same port intermittently
+        fails with EADDRINUSE.
+        """
         try:
-            old.close()
+            sock.shutdown(socket.SHUT_RDWR)
         except OSError:
             pass
-        return self.local_port
+        try:
+            sock.close()
+        except OSError:
+            pass
 
     def close(self):
         self._running = False
-        try:
-            self.sock.close()
-        except OSError:
-            pass
+        for entry in list(getattr(self, "socks", [])):
+            self._release(entry["sock"])
+        for thread in list(getattr(self, "_threads", [])):
+            if thread.is_alive() and thread is not threading.current_thread():
+                thread.join(timeout=1.0)
 
     # ------------------------------------------------------------------
     # Frame helpers
@@ -205,9 +468,9 @@ class BacnetClient:
     # ------------------------------------------------------------------
     # Receive loop
     # ------------------------------------------------------------------
-    def _recv_loop(self):
+    def _recv_loop(self, sock=None):
         while self._running:
-            sock = self.sock
+            sock = sock or self.sock
             try:
                 data, addr = sock.recvfrom(8192)
             except socket.timeout:
@@ -227,6 +490,7 @@ class BacnetClient:
     def _handle_frame(self, data: bytes, addr):
         if len(data) < 4 or data[0] != BVLC_TYPE:
             return
+        self.rx_frames += 1
         function = data[1]
         length = struct.unpack(">H", data[2:4])[0]
         payload = data[4:4 + max(0, length - 4)]
@@ -256,9 +520,17 @@ class BacnetClient:
         if not apdu:
             return
         pdu_type = apdu[0] & 0xF0
+        if not (pdu_type == 0x10 and len(apdu) >= 2 and apdu[1] == 0x08):
+            self.rx_other += 1
 
         if pdu_type == 0x10 and len(apdu) >= 2 and apdu[1] == 0x00:
             self._handle_iam(apdu, addr)
+            return
+
+        if pdu_type == 0x30 and (apdu[0] & 0x08) and len(apdu) >= 4:
+            # Segmented ComplexACK: the service choice is replaced by a sequence
+            # number and window size, and the payload arrives over several APDUs.
+            self._handle_segment(apdu, addr)
             return
 
         if pdu_type in (0x20, 0x30, 0x50, 0x60, 0x70) and len(apdu) >= 2:
@@ -271,7 +543,10 @@ class BacnetClient:
                 slot["value"] = {"ok": True}
             elif pdu_type == 0x30:
                 try:
-                    slot["value"] = parse_complex_ack(apdu)
+                    if len(apdu) >= 3 and apdu[2] == RPM_SERVICE:
+                        slot["value"] = {"rpm": parse_rpm_ack(apdu[3:])}
+                    else:
+                        slot["value"] = parse_complex_ack(apdu)
                 except Exception as exc:  # noqa: BLE001
                     slot["error"] = BacnetError(f"Malformed ComplexACK: {exc}")
             elif pdu_type == 0x50:
@@ -281,6 +556,52 @@ class BacnetClient:
             else:
                 slot["error"] = BacnetError("Request aborted by device")
             slot["event"].set()
+
+    def _handle_segment(self, apdu: bytes, addr):
+        """Accumulate one segment of a segmented ComplexACK and acknowledge it.
+
+        The last segment is recognised by asking the request's own parser whether
+        the buffer is now a complete APDU.  BACnet has no explicit "final
+        segment" flag -- the receiver is expected to know the shape of what it
+        asked for -- and for RPM the closing tags make that unambiguous.
+        """
+        invoke, seq, window = apdu[1], apdu[2], apdu[3]
+        payload = apdu[4:]
+        with self._pending_lock:
+            slot = self._pending.get(invoke)
+            if slot is None:
+                return
+            buf = slot.get("segments")
+            if buf is None:
+                buf = slot["segments"] = {"next": 0, "data": b""}
+        if seq == buf["next"]:
+            buf["data"] += payload
+            buf["next"] = seq + 1
+        elif seq > buf["next"]:
+            # Out of order: re-acknowledge the last good segment and wait.
+            self._send_segment_ack(addr, invoke, buf["next"] - 1, 1)
+            return
+
+        self._send_segment_ack(addr, invoke, seq, 1)
+
+        parser = slot.get("segment_parser")
+        if parser is None:
+            return
+        try:
+            result = parser(buf["data"])
+        except Exception:  # noqa: BLE001 - incomplete buffer, keep waiting
+            return
+        slot["value"] = result
+        slot["event"].set()
+
+    def _send_segment_ack(self, addr, invoke: int, seq: int, window: int):
+        # SegmentACK: PDU type 4, server bit clear (we are the client),
+        # negative-ack clear, then invoke-id / sequence-number / window-size.
+        ack = bytes([0x40, invoke & 0xFF, seq & 0xFF, window & 0xFF])
+        try:
+            self.sock.sendto(self._bvlc(BVLC_UNICAST, self._npdu(ack)), addr)
+        except OSError:
+            pass
 
     def iams(self) -> list[dict]:
         """Snapshot of the I-Am records seen since the last Who-Is."""
@@ -470,46 +791,81 @@ class BacnetClient:
         else:
             npdus.append(self._npdu(bytes([0x10, 0x08])))
 
-        destinations: list[tuple] = []
-        if targets:
-            destinations.extend(targets)
+        # Which socket sends what.  A directed broadcast must leave the adapter
+        # that owns that subnet, otherwise the kernel routes it out of whichever
+        # NIC has the default gateway -- the original reason a site scan came
+        # back empty.
+        plan: list[tuple] = []          # (socket, destination)
+        sockets = list(self.socks) or [{"sock": self.sock, "ip": self.local_ip,
+                                        "broadcast": None, "role": "recv"}]
+        senders = [entry for entry in sockets if entry.get("role") == "send"]
+        if not senders:
+            senders = [sockets[0]]
+        explicit = list(targets or [])
         if self.demo_target:
-            destinations.append(("127.0.0.1", DEMO_PORT))
-        destinations.append(("255.255.255.255", DEFAULT_PORT))
-        # Directed (subnet) broadcasts.  A limited broadcast is dropped by most
-        # routers and by plenty of managed switches, so every adapter's own
-        # broadcast address gets its own copy of the Who-Is.
-        auto = netinfo.directed_broadcasts() if auto_broadcast else []
-        for addr in list(broadcasts or []) + auto:
-            if not addr:
-                continue
-            destination = (addr, DEFAULT_PORT)
-            if destination not in destinations:
-                destinations.append(destination)
+            explicit.append(("127.0.0.1", DEMO_PORT))
+
+        for entry in senders:
+            sock = entry["sock"]
+            # Limited broadcast still helps on a flat, single-subnet job, and
+            # sending it from every adapter means a multi-homed laptop reaches
+            # all of its subnets rather than only the default-route one.
+            plan.append((sock, ("255.255.255.255", DEFAULT_PORT)))
+            own = entry.get("broadcast")
+            if own and own != "255.255.255.255":
+                plan.append((sock, (own, DEFAULT_PORT)))
+
+        # Extra broadcasts the operator typed, plus anything the caller passed.
+        extra = []
+        for addr in list(broadcasts or []):
+            if addr:
+                extra.append((addr, DEFAULT_PORT))
+        for addr in (netinfo.directed_broadcasts() if auto_broadcast else []):
+            candidate = (addr, DEFAULT_PORT)
+            if candidate not in extra:
+                extra.append(candidate)
+        for dest in extra:
+            if dest not in [d for _, d in plan]:
+                plan.append((senders[0]["sock"], dest))
+
+        for dest in explicit:
+            plan.append((senders[0]["sock"], dest))
 
         with self._iam_lock:
             self._iams.clear()
 
         foreign = getattr(self, "_foreign", None)
-        for npdu in npdus:
-            if foreign:
-                # A foreign device cannot broadcast on the BBMD's subnet; it asks
-                # the BBMD to distribute the Who-Is on its behalf.
-                try:
-                    self.distribute_broadcast(foreign["bbmd"], npdu)
-                except OSError:
-                    pass
 
-            for dest in destinations:
-                function = BVLC_BROADCAST if dest[0].endswith(".255") else BVLC_UNICAST
-                try:
-                    self.sock.sendto(self._bvlc(function, npdu), dest)
-                except OSError:
-                    continue
+        def burst():
+            for npdu in npdus:
+                if foreign:
+                    # A foreign device cannot broadcast on the BBMD's subnet; it
+                    # asks the BBMD to distribute the Who-Is on its behalf.
+                    try:
+                        self.distribute_broadcast(foreign["bbmd"], npdu)
+                    except OSError:
+                        pass
+                for sock, dest in plan:
+                    host = dest[0]
+                    function = (BVLC_BROADCAST
+                                if host == "255.255.255.255" or host.endswith(".255")
+                                else BVLC_UNICAST)
+                    try:
+                        sock.sendto(self._bvlc(function, npdu), dest)
+                    except OSError:
+                        continue
 
+        # UDP broadcast is lossy and devices are slow to answer a cold Who-Is.
+        # Every mainstream tool repeats the request; three bursts over the
+        # timeout window is what turns "found 0" into "found 12" on a busy VLAN.
+        burst()
         deadline = time.time() + timeout
+        next_burst = time.time() + max(0.4, timeout / 3.0)
         while time.time() < deadline:
             time.sleep(0.05)
+            if time.time() >= next_burst and time.time() < deadline - 0.15:
+                burst()
+                next_burst = time.time() + max(0.4, timeout / 3.0)
 
         with self._iam_lock:
             records = list(self._iams)
@@ -576,6 +932,60 @@ class BacnetClient:
             )
 
         raise last_error or BacnetTimeout("Read timed out")
+
+    def read_property_multiple(self, address: tuple, specs,
+                               timeout: Optional[float] = None, retries: int = 0):
+        """Read many properties in one request (Clause 15.7 ReadPropertyMultiple).
+
+        ``specs`` is ``[(obj_type, instance, [prop_id | (prop_id, index), ...])]``.
+        Returns ``{(obj_type, instance): {"properties": {...}, "errors": {...}}}``.
+        Raises if the device rejects, aborts or ignores the request -- callers are
+        expected to fall back to ReadProperty, because B-ASC-only devices are not
+        required to implement RPM.
+        """
+        timeout = self.timeout if timeout is None else timeout
+        last_error: Optional[Exception] = None
+
+        for _attempt in range(retries + 1):
+            invoke = self._next_invoke()
+            slot = {
+                "event": threading.Event(), "value": None, "error": None,
+                # Used only if the device answers with a segmented ComplexACK.
+                "segment_parser": lambda data: {"rpm": parse_rpm_ack(data)},
+            }
+            with self._pending_lock:
+                self._pending[invoke] = slot
+
+            apdu = encode_rpm(invoke, specs)
+            frame = self._bvlc(BVLC_UNICAST, self._npdu(apdu, expecting_reply=True))
+            try:
+                self.sock.sendto(frame, address)
+            except OSError as exc:
+                with self._pending_lock:
+                    self._pending.pop(invoke, None)
+                last_error = BacnetError(f"Send failed: {exc}")
+                continue
+
+            if slot["event"].wait(timeout):
+                with self._pending_lock:
+                    self._pending.pop(invoke, None)
+                if slot["error"]:
+                    last_error = slot["error"]
+                    continue
+                result = slot["value"] or {}
+                entries = result.get("rpm") if isinstance(result, dict) else None
+                if entries is None:
+                    last_error = BacnetError("Malformed ReadPropertyMultiple-ACK")
+                    continue
+                return {(e["object_type"], e["object_instance"]): e for e in entries}
+
+            with self._pending_lock:
+                self._pending.pop(invoke, None)
+            last_error = BacnetTimeout(
+                f"No reply from {address[0]}:{address[1]} for ReadPropertyMultiple"
+            )
+
+        raise last_error or BacnetTimeout("ReadPropertyMultiple timed out")
 
     def read_array(self, address: tuple, obj_type: int, instance: int,
                    prop_id: int, max_items: int = 512) -> list:

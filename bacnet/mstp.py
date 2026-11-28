@@ -519,6 +519,46 @@ class MstpClient:
             last_error = BacnetError(f"unexpected APDU type 0x{pdu_type:02X}")
         raise last_error or BacnetTimeout("MS/TP read timed out")
 
+    def read_property_multiple(self, mac: int, specs, timeout: float = 4.0,
+                               retries: int = 0):
+        """ReadPropertyMultiple over MS/TP.
+
+        MS/TP frames are capped at 501 octets, so a large response would have to
+        be segmented and this client does not implement segmentation.  Rather
+        than return a half-parsed answer it raises, and the caller falls back to
+        ReadProperty -- which is exactly what a commissioning tool should do on
+        a bus that cannot carry the big response.
+        """
+        from .client import (BacnetError, BacnetTimeout, encode_rpm,
+                             parse_rpm_ack)
+
+        last_error = None
+        for _ in range(retries + 1):
+            invoke = self._next_invoke()
+            apdu = encode_rpm(invoke, specs)
+            try:
+                response = self.transport.request(apdu, mac, True, timeout)
+            except MstpError as exc:
+                last_error = BacnetTimeout(str(exc))
+                continue
+            if not response:
+                last_error = BacnetTimeout("empty MS/TP response")
+                continue
+            if response[0] & 0x08:
+                raise BacnetError("segmented MS/TP response is not supported")
+            pdu_type = response[0] & 0xF0
+            if pdu_type == 0x30:
+                if len(response) >= 3 and response[2] == 0x0E:
+                    entries = parse_rpm_ack(response[3:])
+                    return {(e["object_type"], e["object_instance"]): e
+                            for e in entries}
+                last_error = BacnetError("unexpected service in MS/TP ComplexACK")
+                continue
+            if pdu_type in (0x50, 0x60, 0x70):
+                raise BacnetError("device refused ReadPropertyMultiple over MS/TP")
+            last_error = BacnetError(f"unexpected APDU type 0x{pdu_type:02X}")
+        raise last_error or BacnetTimeout("MS/TP ReadPropertyMultiple timed out")
+
     def read_array(self, mac: int, obj_type: int, instance: int,
                    prop_id: int, max_items: int = 512) -> list:
         count = self.read_property(mac, obj_type, instance, prop_id, array_index=0)

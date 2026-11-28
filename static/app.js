@@ -85,7 +85,7 @@
 
   /* ---------------------------------------------------------------- toasts */
   let toastHost = null;
-  function toast(message, kind) {
+  function toast(message, kind, ms) {
     if (!toastHost) {
       toastHost = el("div", "toasts");
       document.body.appendChild(toastHost);
@@ -97,7 +97,7 @@
       node.style.transform = "translateY(6px)";
       node.style.transition = "all .18s";
       setTimeout(() => node.remove(), 200);
-    }, kind === "error" ? 5200 : 3200);
+    }, ms || (kind === "error" ? 5200 : 3200));
   }
 
   /* ----------------------------------------------------------------- clock */
@@ -2345,6 +2345,13 @@
       if (state.transport === "ip" && !mstp.connected) {
         setConnPill("ok", "Ready");
       }
+      // A client that does not own 47808 can send but cannot hear a broadcast
+      // I-Am.  That looks exactly like "no devices on the network", so it gets
+      // a persistent, dismissible warning rather than a silent fallback.
+      if (data.client_port_warning && !state.portWarned) {
+        state.portWarned = true;
+        toast(data.client_port_warning, "error", 12000);
+      }
       if (state.view === "network") renderNetworkView();
     } catch (err) {
       setConnPill("bad", "Service offline");
@@ -2413,6 +2420,10 @@
     loadPorts();
     loadInterfaces();
     setInterval(() => {
+      // Never stack polls.  A device with thousands of objects can take longer
+      // than the interval to answer, and queueing a second sweep on top of the
+      // first is what makes older controllers stop responding altogether.
+      if (state.loading) return;
       if (state.live && state.selected && state.view === "devices") loadDevice(false);
     }, POLL_MS);
     setInterval(refreshStatus, 6000);

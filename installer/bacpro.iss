@@ -14,7 +14,7 @@
 ; ===========================================================================
 
 #define AppName        "bacpro"
-#define AppVersion     "1.1.1"
+#define AppVersion     "1.2.1"
 #define AppPublisher   "bacpro"
 #define AppExe         "bacpro.exe"
 #define AppId          "{{8F2A6C41-5B7E-4E2A-9C1D-3B7A0F5E6D21}"
@@ -43,7 +43,10 @@ ArchitecturesInstallIn64BitMode=x64compatible
 MinVersion=10.0
 CloseApplications=yes
 RestartApplications=no
-; The app only listens on 127.0.0.1, so no firewall rule is needed.
+; The web UI listens on 127.0.0.1, but BACnet/IP needs inbound UDP 47808 on
+; every adapter.  Without this rule Windows silently drops the I-Am replies and
+; discovery finds nothing while ping still works -- the single most common
+; "the tool is broken" report for any BACnet client on Windows.
 
 [Languages]
 Name: "english"; MessagesFile: "compiler:Default.isl"
@@ -56,6 +59,16 @@ Name: "quicklaunchicon"; Description: "Create a &Quick Launch shortcut"; GroupDe
 Source: "..\dist\{#AppExe}"; DestDir: "{app}"; Flags: ignoreversion
 Source: "..\README.md";      DestDir: "{app}"; Flags: ignoreversion
 Source: "..\BUILD.md";       DestDir: "{app}"; Flags: ignoreversion
+
+[Run]
+; Best effort: needs elevation, so it is skipped on a per-user install.
+Filename: "{sys}\netsh.exe"; Parameters: "advfirewall firewall delete rule name=""bacpro BACnet/IP"""; Flags: runhidden; StatusMsg: "Cleaning old firewall rule..."
+Filename: "{sys}\netsh.exe"; Parameters: "advfirewall firewall add rule name=""bacpro BACnet/IP"" dir=in action=allow protocol=UDP localport=47808 profile=any"; Flags: runhidden; StatusMsg: "Allowing inbound BACnet/IP (UDP 47808)..."
+Filename: "{sys}\netsh.exe"; Parameters: "advfirewall firewall add rule name=""bacpro BACnet/IP out"" dir=out action=allow protocol=UDP remoteport=47808 profile=any"; Flags: runhidden; StatusMsg: "Allowing outbound BACnet/IP (UDP 47808)..."
+
+[UninstallRun]
+Filename: "{sys}\netsh.exe"; Parameters: "advfirewall firewall delete rule name=""bacpro BACnet/IP"""; Flags: runhidden
+Filename: "{sys}\netsh.exe"; Parameters: "advfirewall firewall delete rule name=""bacpro BACnet/IP out"""; Flags: runhidden
 
 [Icons]
 Name: "{group}\{#AppName}";              Filename: "{app}\{#AppExe}"

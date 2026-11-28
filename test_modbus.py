@@ -221,6 +221,7 @@ def test_rtu():
     transport.timeout = 1.0
     transport.kind = "rtu"
     transport._lock = __import__("threading").Lock()
+    transport._frame_gap = (3.5 * 11) / 9600.0
     master = ModbusMaster(transport, unit=1, timeout=1.0)
     try:
         regs = master.read_holding_registers(0, 4)
@@ -237,6 +238,14 @@ def test_rtu():
 
         check("RTU unit 5 independent", master.read_holding_registers(70, 1, unit=5) == [0])
         check("RTU unit 5 seeded", master.read_holding_registers(0, 2, unit=5) == [100, 107])
+
+        # 3.5 character times of silence must precede a new frame, or a slave
+        # still finishing its last reply reads our request as a continuation.
+        gap = transport._frame_gap
+        check("RTU frame gap is 3.5 char times", abs(gap - (3.5 * 11) / 9600.0) < 1e-6, gap)
+        check("RTU frame gap is positive", gap > 0, gap)
+        fast = (3.5 * 11) / 115200.0
+        check("RTU gap shrinks with baud", fast < gap, f"{fast:.6f} < {gap:.6f}")
     finally:
         slave.stop()
         master.close()

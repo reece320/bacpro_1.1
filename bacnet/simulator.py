@@ -381,6 +381,9 @@ class BacnetSimulator:
         elif pdu_type == 0x00 and len(apdu) >= 4 and apdu[3] == 0x0F:
             self.requests += 1
             self._handle_write_property(apdu, addr)
+        elif pdu_type == 0x00 and len(apdu) >= 4 and apdu[3] == 0x0E:
+            self.requests += 1
+            self._handle_rpm(apdu, addr)
 
     def _handle_who_is(self, apdu: bytes, addr):
         # Optional device-instance-range: [0] low limit, [1] high limit, both
@@ -436,28 +439,7 @@ class BacnetSimulator:
         except Exception:
             return
 
-        if obj_type != 8:
-            device = None
-            point = None
-            for candidate_device in self.devices.values():
-                for candidate in candidate_device["points"]:
-                    if candidate["type"] == obj_type and candidate["instance"] == obj_instance:
-                        device = candidate_device
-                        point = candidate
-                        break
-                if point:
-                    break
-            if device is None or point is None:
-                self._send_error(invoke, obj_type, obj_instance, prop_id, addr)
-                return
-            value, kind = self._point_property(point, prop_id, index)
-        else:
-            device = self.devices.get(obj_instance)
-            if device is None:
-                self._send_error(invoke, obj_type, obj_instance, prop_id, addr)
-                return
-            value, kind = self._device_property(device, prop_id, index)
-
+        value, kind = self._lookup(obj_type, obj_instance, prop_id, index)
         if value is None and kind is None:
             self._send_error(invoke, obj_type, obj_instance, prop_id, addr)
             return
@@ -471,6 +453,74 @@ class BacnetSimulator:
         if index is not None:
             out += enc.ctx_uint(2, index)
         out += body
+        self._send(out, addr)
+
+    def _lookup(self, obj_type: int, obj_instance: int, prop_id: int, index):
+        """Resolve one property to ``(value, kind)``; ``(None, None)`` if unknown."""
+        if obj_type != 8:
+            for candidate_device in self.devices.values():
+                for candidate in candidate_device["points"]:
+                    if candidate["type"] == obj_type and candidate["instance"] == obj_instance:
+                        return self._point_property(candidate, prop_id, index)
+            return None, None
+        device = self.devices.get(obj_instance)
+        if device is None:
+            return None, None
+        return self._device_property(device, prop_id, index)
+
+    def _handle_rpm(self, apdu: bytes, addr):
+        """ReadPropertyMultiple: answer every requested property in one ACK."""
+        invoke = apdu[2]
+        pos = 4
+        specs = []
+        try:
+            tag, ctx, length, pos = enc.read_tag(apdu, pos)      # opening tag 0
+            while pos < len(apdu):
+                tag, ctx, length, pos = enc.read_tag(apdu, pos)
+                if ctx and length == 7:                          # closing tag 0
+                    break
+                raw = struct.unpack(">I", apdu[pos:pos + 4])[0]
+                pos += 4
+                otype, oinst = raw >> 22, raw & 0x3FFFFF
+                tag, ctx, length, pos = enc.read_tag(apdu, pos)  # opening tag 1
+                props = []
+                while pos < len(apdu):
+                    tag, ctx, length, pos = enc.read_tag(apdu, pos)
+                    if ctx and length == 7:                      # closing tag 1
+                        break
+                    pid = int.from_bytes(apdu[pos:pos + length], "big")
+                    pos += length
+                    index = None
+                    save = pos
+                    tag, ctx, length, pos = enc.read_tag(apdu, pos)
+                    if ctx and tag == 1 and length != 7:
+                        index = int.from_bytes(apdu[pos:pos + length], "big")
+                        pos += length
+                    else:
+                        pos = save
+                    props.append((pid, index))
+                specs.append((otype, oinst, props))
+        except Exception:
+            return
+
+        out = bytes([0x30, invoke, 0x0E]) + enc.ctx_opening(0)
+        for otype, oinst, props in specs:
+            out += enc.ctx_objid(0, otype, oinst) + enc.ctx_opening(1)
+            for pid, index in props:
+                value, kind = self._lookup(otype, oinst, pid, index)
+                out += enc.ctx_opening(2) + enc.ctx_uint(0, pid)
+                if index is not None:
+                    out += enc.ctx_uint(1, index)
+                if value is None and kind is None:
+                    # unknown-property (class 2, code 32), scoped to this entry
+                    out += (enc.ctx_opening(5) + enc.ctx_uint(0, 2)
+                            + enc.ctx_uint(1, 32) + enc.ctx_closing(5))
+                else:
+                    out += (enc.ctx_opening(4) + self._encode_value(value, kind)
+                            + enc.ctx_closing(4))
+                out += enc.ctx_closing(2)
+            out += enc.ctx_closing(1)
+        out += enc.ctx_closing(0)
         self._send(out, addr)
 
     # ------------------------------------------------------------------

@@ -10,15 +10,15 @@ from typing import Optional
 from flask import Flask, jsonify, request, send_from_directory
 
 from bacnet import BacnetClient, BacnetSimulator, MstpClient, MstpTransport
-from bacnet import netinfo
-from bacnet.client import DEMO_PORT
+from bacnet import firewall, netinfo
+from bacnet.client import DEMO_PORT, BacnetTimeout
 from bacnet.constants import (
     OBJECT_SHORT, OBJECT_TYPES, PROPERTIES, SEGMENTATION, SYSTEM_STATUS, UNITS,
     VENDORS,
 )
 
 APP_NAME = "bacpro"
-APP_VERSION = "1.1.1"
+APP_VERSION = "1.2.1"
 
 
 def _static_dir() -> str:
@@ -191,6 +191,52 @@ def parse_targets(raw: str) -> list[tuple[str, int]]:
     return targets
 
 
+RPM_UNSUPPORTED: set = set()      # devices that answered "no such service"
+
+
+def link_rpm(address, specs, timeout=4.0):
+    kind, addr = resolve_address(address)
+    if kind == "mstp":
+        if not mstp_connected():
+            raise RuntimeError("MS/TP is not connected")
+        return MSTP["client"].read_property_multiple(addr, specs, timeout=timeout)
+    return ip_client.read_property_multiple(addr, specs, timeout=timeout)
+
+
+def read_props(address, obj_type, obj_instance, props, timeout=3.0) -> dict:
+    """Read several properties of one object, RPM first and ReadProperty second.
+
+    ReadPropertyMultiple is the difference between a 3,000-point controller
+    taking minutes and taking seconds: one request instead of three per point.
+    It is not mandatory for B-ASC devices, though, so a Reject/Abort from a
+    given device permanently demotes that device to single reads.  A timeout is
+    not treated as "unsupported" -- it is far more often congestion or a lost
+    datagram, and demoting on it would slow every later read.
+    """
+    key = f"{resolve_address(address)[0]}:{resolve_address(address)[1]}"
+    wanted = [p if isinstance(p, (tuple, list)) else (p, None) for p in props]
+
+    if key not in RPM_UNSUPPORTED:
+        try:
+            result = link_rpm(address, [(obj_type, obj_instance, wanted)], timeout=timeout)
+            entry = result.get((obj_type, obj_instance))
+            if entry is not None:
+                values = {}
+                for prop_id, index in wanted:
+                    prop_key = prop_id if index is None else (prop_id, index)
+                    values[prop_key] = entry["properties"].get(prop_key)
+                return values
+        except BacnetTimeout:
+            pass                      # fall through to single reads, keep RPM on
+        except Exception:             # noqa: BLE001 - Reject/Abort/Error
+            RPM_UNSUPPORTED.add(key)
+
+    return {
+        prop_key: safe_read(address, obj_type, obj_instance, prop_key[0], prop_key[1])
+        for prop_key in wanted
+    }
+
+
 def link_read(address, obj_type, instance, prop, index=None, timeout=2.0):
     kind, addr = resolve_address(address)
     if kind == "mstp":
@@ -290,13 +336,8 @@ def read_device_summary(address, iam: dict) -> dict:
         "database_revision": PROPERTIES["database-revision"],
     }
 
-    values = {}
-    futures = {
-        EXECUTOR.submit(safe_read, address, 8, inst, prop): key
-        for key, prop in props.items()
-    }
-    for future in as_completed(futures):
-        values[futures[future]] = future.result()
+    read = read_props(address, 8, inst, list(props.values()), timeout=4.0)
+    values = {key: read.get(prop) for key, prop in props.items()}
 
     vendor_id = values.get("vendor_id")
     if vendor_id is None:
@@ -332,16 +373,20 @@ def read_device_summary(address, iam: dict) -> dict:
 
 
 def read_object_metadata(address, inst: int, obj_type: int, obj_instance: int) -> dict:
-    name = safe_read(address, obj_type, obj_instance, PROPERTIES["object-name"])
-    description = safe_read(address, obj_type, obj_instance, PROPERTIES["description"])
+    wanted = [PROPERTIES["object-name"], PROPERTIES["description"]]
+    if obj_type == 19:
+        wanted.append(PROPERTIES["number-of-states"])
+    values = read_props(address, obj_type, obj_instance, wanted)
+
+    name = values.get(PROPERTIES["object-name"])
+    description = values.get(PROPERTIES["description"])
     state_text = None
     if obj_type == 19:
-        count = safe_read(address, obj_type, obj_instance, PROPERTIES["number-of-states"])
+        count = values.get(PROPERTIES["number-of-states"])
         if isinstance(count, int) and 0 < count <= 64:
-            state_text = [
-                safe_read(address, obj_type, obj_instance, PROPERTIES["state-text"], i)
-                for i in range(1, count + 1)
-            ]
+            indices = [(PROPERTIES["state-text"], i) for i in range(1, count + 1)]
+            texts = read_props(address, obj_type, obj_instance, indices)
+            state_text = [texts.get(item) for item in indices]
     return {
         "type": obj_type,
         "type_name": OBJECT_TYPES.get(obj_type, f"Object {obj_type}"),
@@ -357,11 +402,14 @@ def read_object_metadata(address, inst: int, obj_type: int, obj_instance: int) -
 def read_live(address, obj: dict) -> dict:
     obj_type = obj["type"]
     obj_instance = obj["instance"]
-    present = safe_read(address, obj_type, obj_instance, PROPERTIES["present-value"])
-    flags = safe_read(address, obj_type, obj_instance, PROPERTIES["status-flags"])
-    units_id = None
+    wanted = [PROPERTIES["present-value"], PROPERTIES["status-flags"]]
     if obj_type in (0, 1, 2):
-        units_id = safe_read(address, obj_type, obj_instance, PROPERTIES["units"])
+        wanted.append(PROPERTIES["units"])
+    values = read_props(address, obj_type, obj_instance, wanted)
+
+    present = values.get(PROPERTIES["present-value"])
+    flags = values.get(PROPERTIES["status-flags"])
+    units_id = values.get(PROPERTIES["units"]) if obj_type in (0, 1, 2) else None
     obj = dict(obj)
     obj["present_value"] = json_safe(present)
     obj["present_value_display"] = format_value(present, obj_type, obj.get("state_text"))
@@ -398,17 +446,31 @@ def load_device(address, inst: int, refresh: bool = False) -> dict:
         count = max(0, min(count, MAX_OBJECTS))
         truncated = reported > count
 
+        # The object list is the single biggest cost on a large controller.
+        # RPM carries ~32 array indices per request, so 3,000 objects need ~94
+        # round trips instead of 3,000.  Devices that reject RPM keep the old
+        # parallel single-read path, which is what makes that path tolerable.
+        kind_key = f"{kind}:{addr}"
         object_ids = []
-        for batch in _batches(range(1, count + 1), 64):
-            futures = {
-                EXECUTOR.submit(safe_read, address, 8, inst,
-                                PROPERTIES["object-list"], i): i
-                for i in batch
-            }
-            for future in as_completed(futures):
-                value = future.result()
-                if isinstance(value, dict) and "type" in value:
-                    object_ids.append((value["type"], value["instance"]))
+        if kind_key not in RPM_UNSUPPORTED:
+            for batch in _batches(range(1, count + 1), 32):
+                indices = [(PROPERTIES["object-list"], i) for i in batch]
+                values = read_props(address, 8, inst, indices, timeout=6.0)
+                for item in indices:
+                    value = values.get(item)
+                    if isinstance(value, dict) and "type" in value:
+                        object_ids.append((value["type"], value["instance"]))
+        else:
+            for batch in _batches(range(1, count + 1), 64):
+                futures = {
+                    EXECUTOR.submit(safe_read, address, 8, inst,
+                                    PROPERTIES["object-list"], i): i
+                    for i in batch
+                }
+                for future in as_completed(futures):
+                    value = future.result()
+                    if isinstance(value, dict) and "type" in value:
+                        object_ids.append((value["type"], value["instance"]))
         object_ids.sort(key=lambda item: (item[0], item[1]))
 
         objects = []
@@ -487,6 +549,18 @@ def api_status():
             "requests": simulator.requests,
         },
         "client_port": ip_client.local_port,
+        # A BACnet/IP client must own UDP 47808 to receive broadcast I-Am
+        # replies.  If it fell back to an ephemeral port, unicast still works
+        # but discovery will look dead -- say so instead of failing silently.
+        "firewall": firewall.ensure_rule(),
+        "firewall_warning": firewall.warning(),
+        "client_port_ok": ip_client.local_port == 47808,
+        "client_port_warning": None if ip_client.local_port == 47808 else (
+            "UDP 47808 is already in use, so bacpro is listening on port "
+            f"{ip_client.local_port}. Broadcast I-Am replies go to 47808 and "
+            "will not reach this window. Close the other BACnet tool (or the "
+            "other bacpro instance) and restart, or use Directed targets."
+        ),
         "transport": "mstp" if mstp_connected() else "ip",
         "mstp": {
             "connected": MSTP["connected"],

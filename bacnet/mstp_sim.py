@@ -150,6 +150,9 @@ class MstpSlaveSim(BacnetSimulator):
         elif pdu_type == 0x00 and len(apdu) >= 4 and apdu[3] == 0x0F:
             self.requests += 1
             self._handle_write_property(apdu, None)
+        elif pdu_type == 0x00 and len(apdu) >= 4 and apdu[3] == 0x0E:
+            self.requests += 1
+            self._handle_rpm(apdu, None)
 
 
 def build_loopback(mac: int = 1, slave_mac: int = 2, max_master: int = 127):
