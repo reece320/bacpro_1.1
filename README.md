@@ -445,6 +445,91 @@ single-shot tool misses.
 > falls back to an ephemeral port rather than pretending the network is empty — but in
 > that state only directed/unicast targets will answer.
 
+### Faster on every controller, and a scan that stays out of the way (1.8.0)
+
+This release is mostly about time. A first load of a controller is now several times quicker,
+a controller that does not implement ReadPropertyMultiple is *thirty* times quicker, and a scan
+no longer drops you inside a controller you did not choose.
+
+#### A scan always lands on Discovered devices
+
+Opening the first controller automatically was a convenience on a three-device demo and a
+nuisance on a real site: the first device to answer is rarely the one you want, and reading its
+points costs real time before you have even seen the network. The behaviour is now fixed rather
+than optional — a scan finishes on the architecture view, nothing is read from any controller,
+and the **Jump to controller** list is there when you want to move. The old
+"open the first controller after a scan" setting has been retired.
+
+#### A way back, right where you need it
+
+With a controller open, the sidebar now carries an **All devices** button above the device
+filter, with a count of everything the scan found. It returns to the architecture view the same
+way the breadcrumb does, and it disappears on the summary page itself, because there is nowhere
+to go back to.
+
+#### Device ID is a column, not a subtitle
+
+The controller inventory table gained a dedicated **Device ID** column. Sorting a site by
+instance number, or reading one off to quote in a commissioning sheet, no longer means
+squinting at the small grey number under the controller name.
+
+#### The measurements
+
+Cold loads against the demo controllers, 40 ms simulated wire latency, disk cache cleared before
+each run:
+
+| Scenario | 1.7.1 | 1.8.0 | |
+|---|---|---|---|
+| Site controller, 135 points | 0.58 s | 0.26 s | 2.2× |
+| Same, 150 ms wire | 2.12 s | 0.92 s | 2.3× |
+| Same, no ReadPropertyMultiple (B-ASC) | 37.6 s | 1.15 s | **33×** |
+| Large controller, 1,000 points | 3.50 s | 0.65 s | 5.4× |
+| Large controller, 3,000 points | 11.07 s | 1.90 s | 5.8× |
+
+Every figure is a cold load with the disk cache cleared, so the walk happens for real. A poll of
+3,000 points takes 0.77 s. Where the time went:
+
+**The simulator was lying about latency.** Its receive loop slept for the simulated wire delay
+before handling each datagram, so latency behaved like serialisation: a client firing 32
+requests in parallel saw them answered one at a time, and every benchmark measured the fake
+device rather than the console. Latency is now a dispatch delay — datagrams wait in a due-time
+queue and are answered in arrival order — so the delays overlap the way they do on a real
+network. This also makes the built-in demo network feel like a real site.
+
+**A Reject no longer costs three round trips.** When a device answered with a Reject or Abort,
+the client used to try the next route strategy anyway, waiting out a 250 ms rung each time before
+giving up. A Reject is the device answering the service itself, so the ladder now stops there.
+A plain Error PDU still walks the ladder, because on a routed segment it can mean "wrong DNET on
+this rung", which the next rung fixes.
+
+**"I do not implement this service" is now recognised as final.** The Reject-PDU reason code is
+parsed and carried into the error, so reason 9 (*unrecognized-service*) demotes a device to
+single reads immediately instead of after two strikes and two timeouts. Reason 7
+(*too-many-arguments*) still halves the batch and retries, because that one is recoverable and
+demoting a device over it would be a big loss.
+
+**Live values are no longer read twice on a first load.** A walk already carries present-value,
+status-flags and units in the same ReadPropertyMultiple request as the names. The load then
+swept every point again, which was a third of all requests on a fresh controller and pure waste
+on a device without RPM, where every read is a round trip. A walk that just finished is now
+trusted; an explicit Refresh still sweeps, and a load from the disk cache still sweeps.
+
+**Sixteen device summaries in flight, not eight.** Phase two of a scan reads one small Device
+object per controller, so a wider pool costs nothing on the wire and halves the tail on a site
+with dozens of controllers.
+
+Accuracy was checked after every change, not just speed: 135 points across AI, AO, AV, BI, BO,
+BV, MSI, MSO and MSV, in five controller personalities — normal, no RPM, RPM with a two-property
+limit, silent unknown properties, and no whole-array object list. Every one returns 135 objects,
+zero missing names, zero missing values, zero missing units, and correct multi-state text.
+
+**The Modbus traffic panel now shows unit sweeps.** A scan opens a short connection per probe so
+the probes can run in parallel, and those frames used to be thrown away with the connection — the
+panel looked dead immediately after a scan. Probe frames are now folded back into the session log
+and re-sorted on a wall-clock key, so a sweep reads as real traffic in the order it happened.
+Verified end to end: read, write and read-back on holding registers and coils, input registers,
+a six-unit sweep in 0.26 s, and a traffic log carrying every frame.
+
 ### Gutters, honest obscure points, and a quieter sidebar (1.7.1)
 
 Three small things that add up to a console you can leave open all day.
@@ -461,16 +546,16 @@ controller will hand back objects with a cryptic name and no description at all.
 not invent one. The table row shows only the real name; open the drawer and the subtitle reads
 *no description on device* in italic grey, with a small `i` line giving the object type's
 generic purpose ("Analogue setpoint or calculated value"). The point detail adds a
-**Description** field that says *Not reported by this controller*. Everything else \u2014 present
-value, status, priority array, command form \u2014 is exactly as for any other point. Nothing is
+**Description** field that says *Not reported by this controller*. Everything else — present
+value, status, priority array, command form — is exactly as for any other point. Nothing is
 hidden, nothing is fabricated, and the layout does not grow a single extra row. The demo
 network now ships two such objects (`AV_17_XDCR` and `Spare AV 3`) so you can see it without a
 site visit.
 
 **The sidebar gets out of the way on the summary page.** With the architecture map in the main
 pane, the full filter-and-cards device list on the left was redundant clutter. While you are on
-**Discovered devices** the list collapses to a single **Jump to controller** dropdown \u2014 every
-controller with its address or network number \u2014 plus one line of context. Open a controller
+**Discovered devices** the list collapses to a single **Jump to controller** dropdown — every
+controller with its address or network number — plus one line of context. Open a controller
 and the full list comes straight back. You keep a fast way to jump between controllers without
 the panel fighting the map for attention.
 
@@ -491,11 +576,11 @@ an engineer actually has: *what is here*, and *how is it wired*.
 The architecture block groups devices by the IP address and port they answered from. Devices
 that answered for themselves sit at the root of the segment; devices that arrived with a
 network number and a remote MAC (`via_router`) are nested underneath in a labelled
-`Network 100 \u00b7 ARCNET / MS-TP` branch, with their MAC shown next to the name. If a
+`Network 100 · ARCNET / MS-TP` branch, with their MAC shown next to the name. If a
 segment reports children but the router itself never answered, a ghost *Router at this
 address* node is drawn so the tree still makes sense. MS/TP devices found on the local RS-485
 bus form their own segment. Each segment header carries the controller count, and each node
-carries a state dot \u2014 operational, reading, refused, silent \u2014 so a dead controller is
+carries a state dot — operational, reading, refused, silent — so a dead controller is
 obvious before you click it.
 
 Below that is the controller inventory: controller, model, vendor, firmware, address, network,
@@ -512,7 +597,7 @@ so the page fills in live during the scan rather than appearing at the end.
 #### Forwards and backwards, like a browser
 
 Selecting a controller pushes a history entry (`#device-1001`), and the breadcrumb grows an
-**\u2039 All devices** button. The browser's back and forward buttons walk between the summary
+**‹ All devices** button. The browser's back and forward buttons walk between the summary
 and the controllers you were reading, `Escape` steps back one level (closing the point drawer
 first if it is open), and a deep link to `#device-<instance>` reopens that controller after a
 reload. Nothing is a dead end.
@@ -524,7 +609,7 @@ reload. Nothing is a dead end.
 * The Modbus panel is rebuilt to match the BACnet panel exactly: the same segmented transport
   control, the same paired field rows, the same full-width primary button, and the same
   connection-guide disclosure pinned at the bottom.
-* Both connection panels now carry a **Connection guide** \u2014 a short numbered walkthrough of
+* Both connection panels now carry a **Connection guide** — a short numbered walkthrough of
   what each field is for, what to leave blank, and what to check when nothing answers.
 * The point drawer has a drag handle on its left edge. Drag it, or focus it and use the arrow
   keys, to widen the panel for long descriptions; double-click (or `Home`) restores the stock

@@ -35,6 +35,38 @@ BVLC_DISTRIBUTE_BROADCAST = 0x09
 BVLC_UNICAST = 0x0A
 BVLC_BROADCAST = 0x0B
 
+# Reject-PDU reason codes (ASHRAE 135 Table 18-9).  The two that matter to a
+# commissioning console are 7 (the request was too big -- halve and retry) and
+# 9 (the device does not implement the service -- stop asking).
+REJECT_REASONS = {
+    0: "other",
+    1: "buffer-overflow",
+    2: "incoherent-parameters",
+    3: "invalid-parameter-data-type",
+    4: "invalid-tag",
+    5: "missing-required-parameter",
+    6: "parameter-out-of-range",
+    7: "too-many-arguments",
+    8: "undefined-enumeration",
+    9: "unrecognized-service",
+    10: "non-segmented-response-not-supported",
+    11: "secure-transport-not-supported",
+    12: "security-error",
+    13: "addressing-error",
+    14: "write-bdt-failed",
+    15: "read-bdt-failed",
+    16: "register-foreign-device-failed",
+    17: "abort-buffer-overflow",
+    18: "abort-invalid-apdu-in-this-state",
+    19: "abort-preempted-by-higher-priority-task",
+    20: "abort-segmentation-not-supported",
+    21: "abort-window-size-out-of-range",
+    22: "abort-application-exceeded-reply-time",
+    23: "abort-out-of-resources",
+    24: "abort-tsm-timeout",
+    25: "abort-apdu-too-long",
+}
+
 # BVLC-Result codes (ASHRAE 135 Table 5-1)
 BVLC_RESULT_CODES = {
     0x0000: "successful completion",
@@ -782,7 +814,15 @@ class BacnetClient:
             elif pdu_type == 0x50:
                 slot["error"] = self._parse_error(apdu)
             elif pdu_type == 0x60:
-                slot["error"] = BacnetError("Request rejected by device")
+                # The Reject-PDU carries a reason code in the octet after the
+                # PDU type.  Keeping it in the message lets the caller tell a
+                # definitive "I do not implement this service" (reason 9) from
+                # a recoverable "that request was too big" (reason 7), instead
+                # of retrying both the same way.
+                reason = apdu[1] if len(apdu) > 1 else None
+                label = REJECT_REASONS.get(reason, "unknown")
+                slot["error"] = BacnetError(
+                    f"Request rejected by device (reason {reason}: {label})")
             else:
                 slot["error"] = BacnetError("Request aborted by device")
             slot["event"].set()
@@ -1121,6 +1161,15 @@ class BacnetClient:
                                          (time.time() - started) * 1000)
                     if slot["error"]:
                         last_error = slot["error"]
+                        # A Reject or Abort is the device answering the service
+                        # itself -- definitive for this address, so do not spend
+                        # another rung (and another 250 ms) asking the same
+                        # question a different way.  A plain Error PDU is left
+                        # to walk the ladder: on a routed segment it can mean
+                        # "wrong DNET on this rung", which the next rung fixes.
+                        message = str(slot["error"]).lower()
+                        if "reject" in message or "abort" in message:
+                            break
                         continue
                     self._pin_route(address, sock, dest, kwargs, device)
                     result = slot["value"]

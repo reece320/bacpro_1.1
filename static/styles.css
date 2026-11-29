@@ -174,6 +174,24 @@ button { cursor: pointer; }
 .mstp-status .ok { color: var(--green); font-weight: 600; }
 .mstp-status .bad { color: var(--red-dark); font-weight: 600; }
 
+.sb-back {
+  display: flex; align-items: center; gap: 6px; width: 100%;
+  margin: 0 0 6px; padding: 5px 8px; font: inherit; font-size: 11.5px;
+  font-weight: 600; color: var(--blue); background: #f2f8fd;
+  border: 1px solid #d3e6f5; border-radius: 6px; cursor: pointer;
+  transition: background .12s, border-color .12s;
+}
+.sb-back[hidden] { display: none; }
+.sb-back:hover { background: #e6f2fb; border-color: #b9d9ef; }
+.sb-back:active { background: #dcecf9; }
+.sb-back .ico { width: 13px; height: 13px; flex: 0 0 auto; }
+.sb-back span { flex: 1 1 auto; text-align: left; }
+.sb-back em {
+  font-style: normal; font-weight: 500; font-size: 10px; color: var(--ink-3);
+  background: #fff; border: 1px solid #d3e6f5; border-radius: 999px;
+  padding: 0 6px; line-height: 15px;
+}
+
 .device-filter { padding: 0 0 6px; }
 .device-filter input {
   width: 100%; border: 1px solid var(--line-2); border-radius: 6px;

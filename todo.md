@@ -1,26 +1,30 @@
-# ROUND K — v1.7.1
+# ROUND L — v1.8.0
 
-## 1. Sidebar perimeter gutters
-- [x] Move all horizontal padding into a single `.sb-body` gutter (14 px)
-- [x] Strip per-widget margins so segmented control, adapter, device-ID, routing, timeout, Scan, chips, log toggle, filter and cards all align
-- [x] One scroller only (`.sb-body`); device list no longer clipped
+## 1. Scan always lands on Discovered devices
+- [x] Remove auto-select of the first controller from the scan flow
+- [x] Retire the disc_auto_select setting (default = summary, always)
+- [x] Verify a scan never opens a controller
 
-## 2. Obscure / undescribed points
-- [x] Add two deliberately obscure AVs to the simulator (AV_17_XDCR, Spare AV 3)
-- [x] Row shows only the real name — never an invented description
-- [x] Drawer subtitle: "no description on device" in italic grey + object-type legend
-- [x] POINT DETAIL Description reads "Not reported by this controller"
-- [x] Verified live: no clutter, no invention
+## 2. Back-to-summary button in the sidebar
+- [x] "All devices" button above the device filter
+- [x] Only visible when a controller is open
+- [x] Wired to backToSummary with history push
 
-## 3. Sidebar clutter on the summary page
-- [x] Hide the filter + device-card list while on the discovered-devices summary
-- [x] Replace with a "Jump to controller" select (name · instance — address/network)
-- [x] Restore the full list when a controller is opened
-- [x] Verified live
+## 3. Device ID column in the inventory table
+- [x] Dedicated Device ID column, sortable-looking mono cell
+- [x] Drop the duplicate #id from the name cell
 
-## 4. Release
-- [x] Version 1.7.1 in server, installer, rail footer
-- [x] Cache-bust styles.css?v=52, app.js?v=59
-- [x] Full test suite green
-- [x] Source zip and one-file build rebuilt, smoke test green
-- [x] Screenshots refreshed and committed
+## 4. Discovery + point-load performance round
+- [x] Measure baseline with the benchmark harness
+- [x] Audit and improve Who-Is / device-object read concurrency
+- [x] Audit and improve point loading (batching, negative caches, circuit breaker)
+- [x] Verify accuracy: names, units, values, status for AI/AO/AV/BI/BO/BV/MSI/MSO/MSV
+- [x] Verify MS/TP and routed (ARCNET) architectures still work
+- [x] Modbus master + slave end-to-end re-check
+- [x] Fix: Modbus traffic panel now logs unit-sweep frames
+
+## 5. Release
+- [x] Version 1.8.0 everywhere
+- [x] Full test suite green (529 checks, 0 failed)
+- [ ] Source zip + one-file build + smoke test
+- [ ] Screenshots refreshed

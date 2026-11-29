@@ -120,7 +120,14 @@ def main():
     check("traffic endpoint answers", r.status_code == 200, r.data[:200])
     check("traffic has entries", len(traffic) > 0, str(len(traffic)))
     last = traffic[-1]
-    check("traffic records a unit", last["unit"] == 1, str(last))
+    # The sweep runs after the reads, so its probe frames are the newest
+    # entries in the log.  That is the point of logging them: the panel shows
+    # what actually went on the wire, in wire order.
+    units_seen = {item["unit"] for item in traffic}
+    check("traffic records the swept units", {1, 2}.issubset(units_seen), str(sorted(units_seen)))
+    stamps = [item.get("t") for item in traffic]
+    check("traffic is in wire order", stamps == sorted(stamps), str(stamps[:5]))
+    check("traffic records a unit", last["unit"] in units_seen, str(last))
     check("traffic records a function code", last["function"] in (1, 2, 3, 4, 5, 6, 15, 16), str(last))
     check("traffic keeps request hex", " " in last["request"] and len(last["request"]) >= 11, last["request"])
     check("traffic keeps response hex", len(last["response"]) >= 11, last["response"])

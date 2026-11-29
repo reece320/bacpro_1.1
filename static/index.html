@@ -5,7 +5,7 @@
 <meta name="viewport" content="width=device-width, initial-scale=1">
 <title>bacpro — BACnet Commissioning</title>
 <link rel="icon" href="favicon.svg">
-<link rel="stylesheet" href="styles.css?v=52">
+<link rel="stylesheet" href="styles.css?v=53">
 </head>
 <body>
 <svg width="0" height="0" style="position:absolute" aria-hidden="true">
@@ -74,7 +74,7 @@
       <svg class="ico"><use href="#i-gear"></use></svg><span>Settings</span>
     </button>
     <div class="rail-spacer"></div>
-    <div class="rail-foot">v1.7.1</div>
+    <div class="rail-foot">v1.8.0</div>
   </nav>
 
   <aside class="sidebar" id="sidebar" aria-label="Connection panel">
@@ -233,6 +233,11 @@
               <svg class="ico"><use href="#i-refresh"></use></svg>
             </button>
           </div>
+          <button class="sb-back" id="sbBack" hidden>
+            <svg class="ico"><use href="#i-back"></use></svg>
+            <span>All devices</span>
+            <em id="sbBackCount"></em>
+          </button>
           <div class="device-filter">
             <input id="deviceFilter" placeholder="Filter devices by ID, name or address" autocomplete="off">
           </div>
@@ -321,6 +326,6 @@
   <span id="statusUpdated">Not scanned yet</span>
 </footer>
 
-<script src="app.js?v=59"></script>
+<script src="app.js?v=60"></script>
 </body>
 </html>

@@ -266,6 +266,11 @@ class ModbusMaster:
                 pdu: bytes, started: float, error) -> None:
         try:
             self.traffic.append({
+                # Wall-clock stamp plus a fractional sort key.  A unit sweep
+                # answers out of order because the probes run in parallel, so
+                # the panel needs a key it can re-sort on when the frames from
+                # those probes are folded back into this master's log.
+                "t": time.time(),
                 "time": time.strftime("%H:%M:%S"),
                 "unit": unit,
                 "function": pdu[0] if pdu else None,
@@ -283,6 +288,22 @@ class ModbusMaster:
 
     def clear_traffic(self) -> None:
         self.traffic.clear()
+
+    def _merge_traffic(self, entries) -> None:
+        """Fold frames from a throwaway probe connection into this log.
+
+        A unit sweep opens one short connection per probe so the probes can run
+        in parallel.  Those frames are real traffic and belong in the panel,
+        but they arrive interleaved, so the log is re-sorted on the wall-clock
+        key rather than left in completion order.
+        """
+        if not entries:
+            return
+        merged = list(self.traffic) + list(entries)
+        merged.sort(key=lambda item: item.get("t", 0.0))
+        self.traffic.clear()
+        for item in merged[-self.TRAFFIC_MAX:]:
+            self.traffic.append(item)
 
     # ------------------------------------------------------------------
     # Reads
@@ -383,7 +404,11 @@ class ModbusMaster:
                 result["ms"] = round((time.perf_counter() - started) * 1000)
                 return result
             first_error = None
-            for (name, pdu), raw in zip(pdus, raws):
+            for index, ((name, pdu), raw) in enumerate(zip(pdus, raws)):
+                # Log the probe like any other transaction, so a sweep shows up
+                # in the Traffic panel instead of the panel looking dead.
+                self._record(adus[index], raw or b"", unit, pdu, started,
+                             None if raw else "timeout")
                 if raw is None:
                     continue
                 try:
@@ -495,6 +520,10 @@ class ModbusMaster:
         try:
             return master.probe_unit(unit, timeout)
         finally:
+            # Carry the probe's frames back to the master the panel is bound
+            # to; the throwaway connection is about to be closed and its log
+            # would go with it.
+            self._merge_traffic(master.recent_traffic(self.TRAFFIC_MAX))
             master.close()
 
     def scan(self, units=None, function: int = mc.FC_READ_HOLDING_REGISTERS,

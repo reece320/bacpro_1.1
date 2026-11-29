@@ -23,7 +23,7 @@ import inventory as inv
 import settings
 
 APP_NAME = "bacpro"
-APP_VERSION = "1.7.1"
+APP_VERSION = "1.8.0"
 
 
 def _data_dir() -> str:
@@ -447,10 +447,31 @@ def _rpm_rejected(exc: Exception) -> bool:
                 "no such service", "service not supported"))
 
 
+def _rpm_service_missing(exc: Exception) -> bool:
+    """Is this a definitive "I do not implement RPM" rather than "too big"?
+
+    A Reject with *unrecognized-service* (or an Abort saying the service is not
+    implemented) is final: the device will never answer RPM, so waiting for a
+    second strike just burns two timeouts on every load.  A Reject for
+    *too-many-arguments* or an oversized APDU is different -- halving the batch
+    usually recovers it, and demoting the device would be a big loss.
+    """
+    msg = str(exc).lower()
+    if "reason 9" in msg or "unrecognized-service" in msg:
+        return True
+    return any(word in msg for word in
+               ("unrecognized", "not implemented", "no such service",
+                "service not supported", "unsupported service"))
+
+
 def _rpm_failed(key: str, exc: Exception) -> bool:
     """Record a failure; return True if the device should be demoted."""
     if not _rpm_rejected(exc):
         return False
+    if _rpm_service_missing(exc):
+        # Definitive.  Demote now instead of paying another timeout.
+        RPM_STRIKES[key] = RPM_STRIKE_LIMIT
+        return True
     strikes = RPM_STRIKES.get(key, 0) + 1
     RPM_STRIKES[key] = strikes
     return strikes >= RPM_STRIKE_LIMIT
@@ -1423,6 +1444,7 @@ def load_device(address, inst: int, refresh: bool = False,
         return entry
 
     meta = cached(False)
+    walked_now = False
     if meta is None:
         # Serialise the walk per device.  A poll that arrives while the first
         # walk is still running waits here instead of launching a competing
@@ -1447,6 +1469,7 @@ def load_device(address, inst: int, refresh: bool = False,
                     if meta is None:
                         meta = _walk_device(address, kind, addr, inst)
                         _save_device_cache(key, meta, inst)
+                        walked_now = True
                 except Exception as exc:
                     inv.breaker_fail(breaker_key, str(exc))
                     raise
@@ -1471,7 +1494,13 @@ def load_device(address, inst: int, refresh: bool = False,
     # gain.  A device that has never been walked still gets a full walk above.
     has_live = any(o.get("present_value") is not None
                    for o in meta["objects"] if o["type"] != 8)
-    if not refresh and time.time() - meta.get("loaded_at", 0) <= fresh_window and has_live:
+    # A walk that just finished already carried the live values in the same
+    # request, so sweeping again would read present-value and status-flags a
+    # second time for every point -- a third of the requests on a first load,
+    # and pure waste on a device without RPM where each read is a round trip.
+    if walked_now and has_live:
+        live_objects = [dict(o) for o in meta["objects"]]
+    elif not refresh and time.time() - meta.get("loaded_at", 0) <= fresh_window and has_live:
         live_objects = [dict(o) for o in meta["objects"]]
     elif only_types:
         # Refresh just the point types the operator is looking at.  The rest of
@@ -1540,7 +1569,7 @@ import uuid
 
 SCANS: dict[str, dict] = {}
 _SCAN_GUARD = threading.Lock()
-SCAN_POOL = ThreadPoolExecutor(max_workers=8, thread_name_prefix="scan")
+SCAN_POOL = ThreadPoolExecutor(max_workers=16, thread_name_prefix="scan")
 SCAN_KEEP = 8
 SCAN_TTL = 1800.0
 

@@ -6,6 +6,7 @@ building network attached, and is handy for testing clients.
 """
 from __future__ import annotations
 
+import heapq
 import math
 import random
 import socket
@@ -394,18 +395,46 @@ class BacnetSimulator:
 
     # ------------------------------------------------------------------
     def _loop(self):
+        """Receive, delay, answer.
+
+        A real controller answers several requests at once: the wire latency
+        and the device's own processing overlap.  Sleeping inside the receive
+        loop modelled latency as *serialisation* instead, so a client that
+        fired 32 requests in parallel saw them answered one after another and
+        a benchmark measured the simulator rather than the console.  Latency is
+        now a dispatch delay: datagrams are parked in a small due-time queue
+        and answered in arrival order once their delay has elapsed, so the
+        handler stays single-threaded (no races on the point tables) while the
+        delays overlap.
+        """
+        pending: list = []
+        seq = 0
         while self._running and self.sock:
+            now = time.monotonic()
+            while pending and pending[0][0] <= now:
+                _, _, data, addr = heapq.heappop(pending)
+                try:
+                    self._handle(data, addr)
+                except Exception:  # noqa: BLE001 - one bad frame must not stop the loop
+                    continue
+            wait = 0.25
+            if pending:
+                wait = max(0.001, min(0.25, pending[0][0] - time.monotonic()))
             try:
+                self.sock.settimeout(wait)
                 data, addr = self.sock.recvfrom(65535)
             except socket.timeout:
                 continue
             except OSError:
                 break
             if self.latency:
-                time.sleep(self.latency)
+                seq += 1
+                heapq.heappush(pending, (time.monotonic() + self.latency, seq,
+                                         data, addr))
+                continue
             try:
                 self._handle(data, addr)
-            except Exception:
+            except Exception:  # noqa: BLE001
                 continue
 
     # ------------------------------------------------------------------

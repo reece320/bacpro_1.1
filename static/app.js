@@ -38,7 +38,6 @@
     disc_timeout: 3,
     disc_global: true,
     disc_networks: "",
-    disc_auto_select: false,
     disc_reverify: false,
     disc_report_missing: true,
     write_priority: 8,
@@ -472,13 +471,10 @@
           );
         }
         refreshStatus();
-        // Opening the first device automatically is what an operator expects
-        // after a scan on a small site; on a large one it is a nuisance, so it
-        // is a setting.  Only ever fires when nothing is selected yet.
-        if (!state.selected && cfg("disc_auto_select") && state.devices.length
-            && payload.phase !== "failed" && !payload.cancelled) {
-          selectDevice(state.devices[0]);
-        } else if (state.view === "devices" && !state.selected) {
+        // A scan always lands on Discovered devices.  Opening a controller is
+        // the operator's decision -- on a large site the first device to answer
+        // is rarely the one you want, and reading its points costs real time.
+        if (state.view === "devices" && !state.selected) {
           renderMain();
         }
       }
@@ -515,15 +511,8 @@
       } else {
         state.scanTimer = setInterval(() => pollScan(payload.id), SCAN_POLL_MS);
       }
-      // The summary is the landing page.  Only open a controller directly when
-      // the operator has asked for that, and then prefer one we can read — a
-      // silent row would drop them on a failure page for no reason.
-      if (cfg("disc_auto_select")) {
-        const firstReadable =
-          state.devices.find((d) => d.status === "identified") ||
-          state.devices.find((d) => d.status === "probing");
-        if (firstReadable) selectDevice(firstReadable);
-      }
+      // The summary is the landing page, always.  Nothing is read from a
+      // controller until the operator clicks one.
     } catch (err) {
       setScanBusy(false);
       setConnPill("bad", "Scan failed");
@@ -591,6 +580,16 @@
     const summary = state.view === "devices" && !state.selected && state.devices.length > 0;
     slim.hidden = !summary;
     full.hidden = summary;
+    // A way back to the map, but only while you are inside a controller.
+    // On the summary itself there is nowhere to go back to, so it stays out
+    // of the way rather than sitting there greyed out.
+    const back = $("#sbBack");
+    if (back) {
+      const show = !!state.selected && state.devices.length > 0;
+      back.hidden = !show;
+      const count = $("#sbBackCount");
+      if (count) count.textContent = show ? `${state.devices.length}` : "";
+    }
   }
 
   function renderSwitch() {
@@ -1231,7 +1230,8 @@ async function loadDevice(refresh) {
     return (
       `<tr class="sum-row" data-inst="${esc(device.instance)}" tabindex="0">` +
       `<td class="sum-dev"><span class="arch-dot ${tone}"></span>` +
-      `<span><b>${esc(device.name)}</b><i>#${esc(device.instance)}</i></span></td>` +
+      `<span><b>${esc(device.name)}</b></span></td>` +
+      `<td class="mono sum-id">${esc(device.instance)}</td>` +
       `<td>${esc(device.model || "\u2014")}</td>` +
       `<td>${esc(device.vendor || "\u2014")}</td>` +
       `<td class="mono">${esc(device.firmware || "\u2014")}</td>` +
@@ -1292,7 +1292,7 @@ async function loadDevice(refresh) {
       '<div class="sum-block-head"><h2>Controller inventory</h2>' +
       `<span class="sum-block-sub">${state.devices.length} devices \u00b7 every field read from the device object</span></div>` +
       '<div class="sum-table-wrap"><table class="sum-table"><thead><tr>' +
-      "<th>Controller</th><th>Model</th><th>Vendor</th><th>Firmware</th>" +
+      "<th>Controller</th><th>Device ID</th><th>Model</th><th>Vendor</th><th>Firmware</th>" +
       "<th>Address</th><th>Network</th><th>MAC</th><th>Max APDU</th>" +
       "<th>Segmentation</th><th>Status</th><th>RTT</th>" +
       "</tr></thead><tbody>" +
@@ -3434,7 +3434,6 @@ async function loadDevice(refresh) {
           hint: "Reaches routers downstream." },
         { key: "disc_networks", label: "Routed networks", type: "text",
           placeholder: "100, 200", hint: "ARCNET / MS-TP numbers." },
-        { key: "disc_auto_select", label: "Open the first controller after a scan", type: "toggle" },
         { key: "disc_reverify", label: "Re-verify known devices", type: "toggle",
           hint: "Re-read devices already known." },
         { key: "disc_report_missing", label: "Report devices that stopped answering", type: "toggle" },
@@ -4150,6 +4149,12 @@ async function loadDevice(refresh) {
       switcher.addEventListener("change", () => {
         const device = state.devices.find((d) => String(d.instance) === switcher.value);
         if (device) selectDevice(device);
+      });
+    }
+    const back = $("#sbBack");
+    if (back) {
+      back.addEventListener("click", () => {
+        if (state.selected) backToSummary(true);
       });
     }
     $("#simBtn").addEventListener("click", toggleSimulator);
