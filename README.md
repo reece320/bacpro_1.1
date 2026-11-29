@@ -161,12 +161,15 @@ signing the binary resolves this.
    directed broadcast 10.20.31.255`). Left on **All adapters**, bacpro sends to every
    local subnet's directed broadcast, which is the right default on a single-homed
    laptop.
-5. Leave **Directed targets** blank for a normal broadcast Who-Is, or enter specific
-   addresses for routed networks:
+5. Leave **Device IP** blank for a normal broadcast Who-Is, or type the controller's
+   address to scan only that device (and anything routed behind it):
    - `192.168.1.10` — a single device
-   - `192.168.1.255` — a subnet broadcast
-   - `10.0.5.20:47808` — a specific address and port
-   - Multiple entries separated by commas or spaces.
+   - `192.168.1.10-20` or `192.168.1.10-192.168.1.20` — a range
+   - `192.168.1.0/24` — every host in a subnet (capped at 1,024 addresses)
+   - `10.0.5.20:47809` — a specific address and non-standard port
+   - `192.168.1.255` — a directed broadcast, which finds everything on that subnet
+   - Multiple entries separated by commas or spaces. Combine with **Device ID** to
+     narrow further.
 6. Pick a **Who-Is timeout** (2 s is fine on a flat LAN; 5–8 s for large or routed
    networks) and press **Scan**.
 
@@ -444,6 +447,33 @@ single-shot tool misses.
 > broadcast I-Am. If another tool already holds it, bacpro says so in the status bar and
 > falls back to an ephemeral port rather than pretending the network is empty — but in
 > that state only directed/unicast targets will answer.
+
+### Scan a controller by its IP address, back in the main bar (1.8.1)
+
+The directed-target box had been tucked inside the *Advanced routing* disclosure, so on a
+fresh install it was effectively gone. It is back as **Device IP**, directly under Device ID
+in the discovery bar, and it does more than it used to.
+
+**It now means "only this controller".** Typing an address used to *add* it to the normal
+broadcast scan, so you still got every device on the VLAN. Now a host address, range or
+subnet switches the scan to unicast only: the Who-Is goes to those addresses and nowhere
+else, the re-verify sweep of previously known devices is skipped, and only replies from the
+named addresses are kept. A router at that IP still forwards the request downstream, so its
+ARCNET and MS/TP controllers are found too. A directed broadcast such as `10.0.5.255` keeps
+its old meaning and finds the whole subnet.
+
+**Ranges and subnets.** `192.168.1.10-20`, `192.168.1.10-192.168.1.20` and
+`192.168.1.0/24` all work, with an optional `:port`. Expansion is capped at 1,024 addresses
+so a typo cannot become a sweep of a /8.
+
+**Typos are caught, not broadcast.** A live hint under the box says what the scan is about to
+do ("Asks only this address, plus anything routed behind it"). An invalid entry turns the box
+red, the Scan button refuses with a clear message, and the server rejects it as well — a
+mistyped IP never silently turns into a full-site broadcast.
+
+Covered by 16 new checks, including live scans against a plain controller and a router with
+an ARCNET segment behind it, IP combined with Device ID, and an address where nothing
+answers.
 
 ### Faster on every controller, and a scan that stays out of the way (1.8.0)
 

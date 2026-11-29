@@ -589,6 +589,8 @@ table.reg.traffic td.err { color: var(--red-dark); font-weight: 600; font-family
   padding-left: 2px;
 }
 .iface-note.pinned { color: var(--teal); font-weight: 500; }
+.iface-note.bad { color: var(--red, #c62828); font-weight: 500; }
+.field input.invalid { border-color: #e0a3a3; background: #fff7f7; }
 
 
 /* ---------------------------------------------------------------- scan strip */

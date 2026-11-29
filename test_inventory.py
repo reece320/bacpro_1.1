@@ -164,7 +164,7 @@ def test_scan_engine():
     original_summary = server.read_device_summary
 
     def fake_who_is(targets=None, ranges=None, timeout=3, broadcasts=None,
-                    networks=None, global_broadcast=True):
+                    networks=None, global_broadcast=True, unicast_only=False):
         return [dict(iam) for iam in fake_iams]
 
     def fake_summary(address, iam):

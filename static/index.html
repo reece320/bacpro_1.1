@@ -5,7 +5,7 @@
 <meta name="viewport" content="width=device-width, initial-scale=1">
 <title>bacpro — BACnet Commissioning</title>
 <link rel="icon" href="favicon.svg">
-<link rel="stylesheet" href="styles.css?v=53">
+<link rel="stylesheet" href="styles.css?v=54">
 </head>
 <body>
 <svg width="0" height="0" style="position:absolute" aria-hidden="true">
@@ -74,7 +74,7 @@
       <svg class="ico"><use href="#i-gear"></use></svg><span>Settings</span>
     </button>
     <div class="rail-spacer"></div>
-    <div class="rail-foot">v1.8.0</div>
+    <div class="rail-foot">v1.8.1</div>
   </nav>
 
   <aside class="sidebar" id="sidebar" aria-label="Connection panel">
@@ -114,6 +114,13 @@
               <input id="instanceInput" placeholder="1001  or  1001-1050" autocomplete="off">
             </label>
           </div>
+          <div class="sb-field" data-field="targets">
+            <label class="field">
+              <span>Device IP <em>single, range or subnet</em></span>
+              <input id="targetsInput" placeholder="192.168.1.10  or  192.168.1.10-20" autocomplete="off" spellcheck="false">
+            </label>
+            <div class="iface-note" id="targetsNote">Leave blank to broadcast to the whole network.</div>
+          </div>
           <details class="sb-adv" id="sbAdv">
             <summary>
               <svg class="ico"><use href="#i-sliders"></use></svg>
@@ -127,12 +134,6 @@
                   <input id="networksInput" placeholder="100, 200  (optional)" autocomplete="off">
                 </label>
                 <div class="iface-note">Leave blank to rely on the global broadcast, which reaches every network.</div>
-              </div>
-              <div class="sb-field" data-field="targets">
-                <label class="field">
-                  <span>Directed targets <em>optional</em></span>
-                  <input id="targetsInput" placeholder="192.168.1.10, 10.0.5.255:47808" autocomplete="off">
-                </label>
               </div>
             </div>
           </details>
@@ -257,10 +258,15 @@
              between jobs.</p>
           <p><b>2. Device ID.</b> Leave blank to find everything. Type <code>1001</code> for one
              controller or <code>1001-1050</code> for a range.</p>
-          <p><b>3. ARCNET / MS-TP behind a router.</b> Leave <i>Routed networks</i> blank &mdash; the
+          <p><b>3. Device IP.</b> Know the controller's address? Type it &mdash;
+             <code>192.168.1.10</code>, a range <code>192.168.1.10-20</code> or a subnet
+             <code>192.168.1.0/24</code> &mdash; and only those addresses are asked. Anything
+             behind a router at that IP (ARCNET, MS/TP) is found too. Add <code>:47809</code> for
+             a non-standard port. Can be combined with a Device ID.</p>
+          <p><b>4. ARCNET / MS-TP behind a router.</b> Leave <i>Routed networks</i> blank &mdash; the
              global broadcast already reaches every downstream network. Name the numbers
              (<code>100, 200</code>) only if the site router hides the global broadcast.</p>
-          <p><b>4. Who-Is timeout.</b> 3&nbsp;s suits most sites. Raise it for a large routed
+          <p><b>5. Who-Is timeout.</b> 3&nbsp;s suits most sites. Raise it for a large routed
              network or a slow link.</p>
           <p class="sb-guide-warn"><b>Nothing found?</b> Check UDP 47808 is allowed through the
              Windows firewall, that the PC and the controllers share a VLAN, and that no other
@@ -326,6 +332,6 @@
   <span id="statusUpdated">Not scanned yet</span>
 </footer>
 
-<script src="app.js?v=60"></script>
+<script src="app.js?v=61"></script>
 </body>
 </html>

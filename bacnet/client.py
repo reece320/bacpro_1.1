@@ -1448,8 +1448,15 @@ class BacnetClient:
                broadcasts: Optional[Iterable[str]] = None,
                auto_broadcast: bool = True,
                networks: Optional[Iterable[int]] = None,
-               global_broadcast: bool = True) -> list[dict]:
+               global_broadcast: bool = True,
+               unicast_only: bool = False) -> list[dict]:
         """Send Who-Is and collect I-Am replies.
+
+        ``unicast_only`` sends the Who-Is to ``targets`` and nowhere else: no
+        limited or directed broadcasts, no demo loopback.  That is the "scan
+        this IP" case -- a technician who knows the controller's address should
+        get an answer from that controller without the whole VLAN hearing the
+        request (and without waiting for a hundred other I-Ams).
 
         ``ranges`` is a list of inclusive (low, high) device-instance ranges.
         Each range is sent as its own Who-Is with the optional
@@ -1520,7 +1527,7 @@ class BacnetClient:
         if not senders:
             senders = [sockets[0]]
         explicit = list(targets or [])
-        if self.demo_target:
+        if self.demo_target and not unicast_only:
             explicit.append(("127.0.0.1", self.demo_port))
 
         def sender_for(host: str):
@@ -1529,7 +1536,7 @@ class BacnetClient:
                 return loop_sender["sock"]
             return senders[0]["sock"]
 
-        for entry in senders:
+        for entry in ([] if unicast_only else senders):
             sock = entry["sock"]
             # Limited broadcast still helps on a flat, single-subnet job, and
             # sending it from every adapter means a multi-homed laptop reaches
@@ -1541,10 +1548,11 @@ class BacnetClient:
 
         # Extra broadcasts the operator typed, plus anything the caller passed.
         extra = []
-        for addr in list(broadcasts or []):
+        for addr in ([] if unicast_only else list(broadcasts or [])):
             if addr:
                 extra.append((addr, DEFAULT_PORT))
-        for addr in (netinfo.directed_broadcasts() if auto_broadcast else []):
+        for addr in (netinfo.directed_broadcasts()
+                     if auto_broadcast and not unicast_only else []):
             candidate = (addr, DEFAULT_PORT)
             if candidate not in extra:
                 extra.append(candidate)
@@ -1577,7 +1585,7 @@ class BacnetClient:
 
         def burst():
             for npdu in npdus:
-                if foreign:
+                if foreign and not unicast_only:
                     # A foreign device cannot broadcast on the BBMD's subnet; it
                     # asks the BBMD to distribute the Who-Is on its behalf.
                     try:

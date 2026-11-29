@@ -331,6 +331,82 @@
     };
   }
 
+  /* Explain, under the Device IP box, what the scan is about to do.  A typed
+   * address changes the scan from "broadcast to the whole site" to "ask only
+   * these controllers", and that should never be a surprise. */
+  function ipv4ToInt(text) {
+    const parts = String(text).trim().split(".");
+    if (parts.length !== 4) return null;
+    let n = 0;
+    for (const part of parts) {
+      if (!/^\d{1,3}$/.test(part) || Number(part) > 255) return null;
+      n = n * 256 + Number(part);
+    }
+    return n;
+  }
+
+  function describeTargets(raw) {
+    const chunks = String(raw || "").split(/[\s,;]+/).filter(Boolean);
+    if (!chunks.length) return { ok: true, text: "Leave blank to broadcast to the whole network." };
+    let hosts = 0;
+    let broadcast = false;
+    for (const original of chunks) {
+      let chunk = original;
+      if ((chunk.match(/:/g) || []).length === 1 && !chunk.includes("/")) {
+        const port = chunk.split(":")[1];
+        if (!/^\d{1,5}$/.test(port) || Number(port) > 65535) {
+          return { ok: false, text: `'${original}' has an invalid port.` };
+        }
+        chunk = chunk.split(":")[0];
+      }
+      if (chunk.includes("/")) {
+        const [base, bits] = chunk.split("/");
+        const b = Number(bits);
+        if (ipv4ToInt(base) === null || !/^\d{1,2}$/.test(bits) || b > 32) {
+          return { ok: false, text: `'${original}' is not a valid subnet.` };
+        }
+        hosts += Math.min(1024, b >= 31 ? 2 ** (32 - b) : 2 ** (32 - b) - 2);
+      } else if (chunk.includes("-")) {
+        const [left, right] = chunk.split("-");
+        const lo = ipv4ToInt(left);
+        const hi = right.includes(".")
+          ? ipv4ToInt(right)
+          : ipv4ToInt(left.split(".").slice(0, 3).concat(right).join("."));
+        if (lo === null || hi === null) {
+          return { ok: false, text: `'${original}' is not a valid IP range.` };
+        }
+        hosts += Math.min(1024, Math.abs(hi - lo) + 1);
+      } else {
+        if (ipv4ToInt(chunk) === null) {
+          return { ok: false, text: `'${original}' is not an IP address.` };
+        }
+        if (chunk.endsWith(".255")) broadcast = true;
+        hosts += 1;
+      }
+    }
+    if (broadcast) {
+      return { ok: true, text: "Directed broadcast \u2014 finds everything on that subnet." };
+    }
+    return {
+      ok: true,
+      text: hosts === 1
+        ? "Asks only this address, plus anything routed behind it."
+        : `Asks only these ${Math.min(hosts, 1024)} addresses, plus anything routed behind them.`,
+    };
+  }
+
+  function updateTargetsNote() {
+    const input = $("#targetsInput");
+    const note = $("#targetsNote");
+    if (!input || !note) return true;
+    const result = describeTargets(input.value);
+    note.textContent = result.text;
+    note.classList.toggle("bad", !result.ok);
+    note.classList.toggle("pinned", result.ok && !!input.value.trim());
+    input.classList.toggle("invalid", !result.ok);
+    return result.ok;
+  }
+
   function setScanBusy(busy) {
     const btn = $("#scanBtn");
     if (!btn) return;
@@ -487,6 +563,12 @@
   }
 
   async function discover() {
+    if (!updateTargetsNote()) {
+      const input = $("#targetsInput");
+      if (input) input.focus();
+      toast($("#targetsNote").textContent, "error");
+      return;
+    }
     setScanBusy(true);
     setConnPill("warn", "Scanning");
     if (state.scanTimer) clearInterval(state.scanTimer);
@@ -3754,7 +3836,7 @@ async function loadDevice(refresh) {
     ["iface", "Network adapter"],
     ["instance", "Device ID / range"],
     ["networks", "Routed networks (ARCNET)"],
-    ["targets", "Directed targets"],
+    ["targets", "Device IP"],
     ["timeout", "Who-Is timeout"],
     ["demo", "Demo network"],
     ["serial", "Serial port"],
@@ -3823,12 +3905,11 @@ async function loadDevice(refresh) {
       node.classList.toggle("hide", key ? ui.fields[key] === false : false);
     });
 
-    // The Advanced routing disclosure is pointless once both of its fields are
-    // hidden by the customiser.
+    // The Advanced routing disclosure is pointless once its field is hidden by
+    // the customiser.
     const adv = $("#sbAdv");
     if (adv) {
-      const both = ui.fields.networks === false && ui.fields.targets === false;
-      adv.hidden = both;
+      adv.hidden = ui.fields.networks === false;
     }
 
     // The transport panels inside the BACnet view follow the protocol tabs.
@@ -4125,6 +4206,11 @@ async function loadDevice(refresh) {
       btn.addEventListener("click", () => setTransport(btn.dataset.transport))
     );
     $("#scanBtn").addEventListener("click", discover);
+    const targetsInput = $("#targetsInput");
+    if (targetsInput) {
+      targetsInput.addEventListener("input", updateTargetsNote);
+      updateTargetsNote();
+    }
     const cancelBtn = $("#scanCancel");
     if (cancelBtn) cancelBtn.addEventListener("click", cancelScan);
     const logToggle = $("#logToggle");

@@ -26,5 +26,5 @@
 ## 5. Release
 - [x] Version 1.8.0 everywhere
 - [x] Full test suite green (529 checks, 0 failed)
-- [ ] Source zip + one-file build + smoke test
-- [ ] Screenshots refreshed
+- [x] Source zip + one-file build + smoke test
+- [x] Screenshots refreshed

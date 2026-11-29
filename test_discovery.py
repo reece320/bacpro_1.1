@@ -676,6 +676,61 @@ def test_rpm_encoding():
           f"ours={ours[4:].hex()} oracle={oracle.hex()}")
 
 
+def test_scan_by_ip():
+    """Scanning a controller by its IP address (directed, unicast-only)."""
+    print("\nScan by device IP")
+    import server as S
+    from bacnet import BacnetSimulator
+
+    check("single IP parses", S.parse_targets("192.168.1.10") == [("192.168.1.10", 47808)])
+    check("IP with port parses", S.parse_targets("192.168.1.10:47809") == [("192.168.1.10", 47809)])
+    check("last-octet range expands", len(S.parse_targets("192.168.1.10-20")) == 11)
+    check("reversed full range expands", len(S.parse_targets("192.168.1.20-192.168.1.10")) == 11)
+    check("/24 expands to hosts", len(S.parse_targets("192.168.1.0/24")) == 254)
+    check("huge block is capped", len(S.parse_targets("10.0.0.0/8")) == S.MAX_TARGET_HOSTS)
+    check("duplicates collapse", len(S.parse_targets("10.0.0.1, 10.0.0.1 10.0.0.2")) == 2)
+    check("typos are reported", S.bad_targets("10.0.0.300, abc, 10.0.0.1") == ["10.0.0.300", "abc"])
+    check("host list is a directed scan", S.targeted_by_ip(S.parse_targets("10.0.0.1")))
+    check("directed broadcast is still a broadcast",
+          not S.targeted_by_ip(S.parse_targets("10.0.5.255")))
+    try:
+        S._scan_params({"targets": "10.0.0.999"})
+        check("typo refused instead of broadcasting", False)
+    except ValueError:
+        check("typo refused instead of broadcasting", True)
+
+    one = BacnetSimulator(port=47861); one.start()
+    router = BacnetSimulator(port=47862, router_net=100); router.start()
+    old_demo = S.ip_client.demo_target
+    S.ip_client.demo_target = False
+    time.sleep(0.4)
+
+    def run(**kw):
+        params = S._scan_params(dict(timeout=2, **kw))
+        params["report_missing"] = False
+        job = S.start_scan(params)
+        deadline = time.time() + 30
+        while job["finished"] is None and time.time() < deadline:
+            time.sleep(0.05)
+        return sorted((r["instance"], r["port"]) for r in job["rows"].values())
+
+    try:
+        a = run(targets="127.0.0.1:47861")
+        check("IP scan finds the controllers at that IP",
+              {i for i, _ in a} >= {1001, 2002, 3003}, str(a))
+        check("IP scan ignores every other address", all(p == 47861 for _, p in a), str(a))
+        b = run(targets="127.0.0.1:47862")
+        check("IP scan of a router finds ARCNET devices behind it",
+              {7001, 7002, 7003} <= {i for i, _ in b}, str(b))
+        c = run(targets="127.0.0.1:47862", instances="7002")
+        check("IP + Device ID narrows to one controller", c == [(7002, 47862)], str(c))
+        d = run(targets="127.0.0.1:47869")
+        check("nothing at that IP finds nothing", d == [], str(d))
+    finally:
+        S.ip_client.demo_target = old_demo
+        one.stop(); router.stop()
+
+
 def main():
     test_parser()
     test_encoding()
@@ -690,6 +745,7 @@ def main():
     test_host_machine_port_busy()
     test_demo_isolation()
     test_socket_layout()
+    test_scan_by_ip()
     print(f"\n{PASS} passed, {FAIL} failed")
     return 1 if FAIL else 0
 
