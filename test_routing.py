@@ -429,6 +429,10 @@ class FakeAlcRouter:
         self.peak = 0
         self.bare_for_vav = 0
         self.offline = set()        # instances that answer Who-Is but not reads
+        # Replies to this source port are "stolen": on a BMS host the server
+        # binds <IP>:47808 and Windows gives it every unicast reply addressed
+        # there.  Broadcast I-Am still reaches everyone.
+        self.stolen_port = None
         self.lock = threading.Lock()
         self._running = True
         threading.Thread(target=self._loop, daemon=True).start()
@@ -502,6 +506,8 @@ class FakeAlcRouter:
                 continue
             if not (apdu[0] == 0x00 and len(apdu) >= 4 and apdu[3] == 0x0C):
                 continue
+            if self.stolen_port is not None and addr[1] == self.stolen_port:
+                continue                  # the reply would land in the BMS server
             invoke = apdu[2]
             t, c, l, v = enc.read_tag(apdu, 4)
             instance = struct.unpack(">I", apdu[v:v + 4])[0] & 0x3FFFFF
@@ -608,6 +614,34 @@ def test_dead_vavs_do_not_starve_live_ones():
         router.close()
 
 
+def test_bms_host_replies_reach_bacpro():
+    print("\n-- bacpro on the BMS server: replies to 47808 go to the server --")
+    router = FakeAlcRouter(delay=0.05, buffers=4)
+    client = bc.BacnetClient(port=0, timeout=1.0, demo_target=False)
+    recv = next(e for e in client.socks if e["role"] == "recv")
+    router.stolen_port = recv["sock"].getsockname()[1]
+    addr = ("127.0.0.1", router.port)
+    try:
+        found = client.who_is(targets=[addr], timeout=1.0, unicast_only=True)
+        check("Who-Is still discovers the VAVs",
+              {d["device_instance"] for d in found} >= set(router.VAVS),
+              sorted(d["device_instance"] for d in found))
+        plan, _ = client._send_plan(addr, 240668)
+        check("reads leave from bacpro's own socket first",
+              plan and plan[0][0] is not recv["sock"],
+              [s.getsockname() for s, _d, _k in plan])
+        for inst in (240668, 240672, router.ROUTER_DEVICE):
+            try:
+                value = client.read_property(addr, 8, inst, 77, device=inst)
+            except Exception as exc:  # noqa: BLE001
+                value = exc
+            check(f"device {inst} is readable on a BMS host", value == f"device{inst}",
+                  value)
+    finally:
+        client.close()
+        router.close()
+
+
 def test_alc_router_locate_without_scan():
     print("\n-- ALC router: open a VAV that was never scanned --")
     router = FakeAlcRouter(delay=0.2, buffers=4)
@@ -706,6 +740,7 @@ if __name__ == "__main__":
     test_arcnet_simulator_router()
     test_alc_router_all_vavs_readable()
     test_dead_vavs_do_not_starve_live_ones()
+    test_bms_host_replies_reach_bacpro()
     test_alc_router_locate_without_scan()
     test_late_reply_is_accepted()
     print(f"\n{PASS} passed, {FAIL} failed")

@@ -543,7 +543,8 @@ class BacnetClient:
         for attempt in range(6):
             try:
                 sock.bind(("0.0.0.0", port))
-                bound = port
+                # The port actually bound (port 0 asks the OS to pick one).
+                bound = sock.getsockname()[1]
                 break
             except OSError:
                 if attempt < 5:
@@ -584,6 +585,7 @@ class BacnetClient:
         sock.settimeout(0.25)
         return {"sock": sock, "ip": ip, "port": sock.getsockname()[1],
                 "broadcast": adapter.get("broadcast"),
+                "netmask": adapter.get("netmask"),
                 "name": adapter.get("name") or ip, "role": "send"}
 
     def reclaim_port(self) -> bool:
@@ -1146,6 +1148,19 @@ class BacnetClient:
                     break
         recv = next((e for e in self.socks if e.get("role") == "recv"), None)
         base = preferred or (recv["sock"] if recv else self.sock)
+        # Requests go out of this adapter's own socket first.  Its address and
+        # port belong to bacpro alone, so the reply is guaranteed to reach us.
+        # The shared 47808 receiver is not: on a machine that also runs a BMS
+        # server (WebCTRL, Niagara, ...) that server binds <its IP>:47808, and
+        # Windows hands a unicast reply addressed to <IP>:47808 to the most
+        # specific binding -- the server -- so bacpro never saw it.  That is
+        # how a controller could answer Who-Is (a broadcast, which every
+        # listener receives) and then "not answer" every read.  The receiver
+        # stays as a later rung for devices that only talk to 47808.
+        own = self._sender_for(host)
+        sockets = [sock for sock in (own, base) if sock is not None]
+        if len(sockets) == 2 and sockets[0] is sockets[1]:
+            sockets = sockets[:1]
 
         snet, sadr = route.get("snet"), route.get("sadr")
         via = route.get("via")
@@ -1153,11 +1168,13 @@ class BacnetClient:
 
         if via:
             # Behind a BBMD: address the device, send to the BBMD.
-            add(base, tuple(via), {"dnet": snet, "dadr": sadr, "snet": 0})
+            for sock in sockets:
+                add(sock, tuple(via), {"dnet": snet, "dadr": sadr, "snet": 0})
         if routed:
             # Behind a router: the IP is the router, the DNET is where the
             # device lives.
-            add(base, (host, port), {"dnet": snet, "dadr": sadr, "snet": 0})
+            for sock in sockets:
+                add(sock, (host, port), {"dnet": snet, "dadr": sadr, "snet": 0})
             if not include_direct:
                 # A device that announced itself with SNET/SADR is *not* at the
                 # router's IP.  A bare unicast there is answered by the router's
@@ -1171,13 +1188,40 @@ class BacnetClient:
                 # operator can see the comparison.
                 return plan, pinned
 
-        add(base, (host, port), {})
+        for sock in sockets:
+            add(sock, (host, port), {})
         if port != DEFAULT_PORT:
             add(base, (host, DEFAULT_PORT), {})
         for entry in self.socks:
             if entry.get("role") == "send" and not entry.get("loopback"):
                 add(entry["sock"], (host, port), {})
         return plan, pinned
+
+    def _sender_for(self, host: str):
+        """This adapter's own sending socket for *host*, or None.
+
+        Loopback targets use the loopback sender; otherwise the adapter whose
+        subnet contains the host, else the first real adapter.
+        """
+        senders = [e for e in self.socks if e.get("role") == "send"]
+        if not senders:
+            return None
+        if host.startswith("127."):
+            loop = next((e for e in senders if e.get("loopback")), None)
+            return loop["sock"] if loop else None
+        real = [e for e in senders if not e.get("loopback")]
+        try:
+            import ipaddress
+            target = ipaddress.ip_address(host)
+            for entry in real:
+                mask = entry.get("netmask")
+                if entry.get("ip") and mask:
+                    net = ipaddress.ip_network(f"{entry['ip']}/{mask}", strict=False)
+                    if target in net:
+                        return entry["sock"]
+        except ValueError:
+            pass
+        return real[0]["sock"] if real else None
 
     def _record_attempt(self, address, strategy: str, ok: bool, ms: float) -> None:
         try:

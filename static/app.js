@@ -839,9 +839,10 @@ function diagAdvice(data) {
       "route back to this PC.";
   }
   if (route.snet !== undefined && route.snet !== null) {
-    return "This device is on BACnet network " + route.snet + " behind a router. " +
-      "The router answered for it but is not forwarding our unicast reply \u2014 " +
-      "check its routing table, or add the network number to the BBMD.";
+    return "This device is on BACnet network " + route.snet + " behind a router, " +
+      "and no routed read was answered. It answered Who-Is, so the route exists: " +
+      "the device is most likely offline, busy, or still booting. Check it in the " +
+      "BMS front end, then press Try again.";
   }
   const ports = [...new Set((data.results || []).map((r) => r.source_port))];
   return "The device answered the broadcast but ignored a read from port" +

@@ -448,6 +448,22 @@ single-shot tool misses.
 > falls back to an ephemeral port rather than pretending the network is empty — but in
 > that state only directed/unicast targets will answer.
 
+### Running bacpro on the BMS server itself (1.8.3)
+
+Field report: on a WebCTRL Premium Server (192.168.168.80), controllers on an ARCNET trunk
+behind an OFBBC router were discovered but every read timed out, and Diagnose showed the
+only answer coming back on bacpro's own adapter port.
+
+The cause was the shared port. WebCTRL binds `192.168.168.80:47808`; bacpro's receiver is
+`0.0.0.0:47808`. Windows delivers a *unicast* reply to the most specific binding, so every
+reply to a request bacpro had sent from 47808 went to WebCTRL. Who-Is still worked because
+an I-Am is broadcast, and every listener receives a broadcast.
+
+Requests now leave from the adapter's own socket (bacpro's IP and a port only bacpro owns),
+so the reply always comes back to bacpro, whatever else runs on the machine. The 47808
+receiver is still used to hear broadcasts, and stays as a fallback rung for the rare device
+that only answers requests sent from 47808.
+
 ### Controllers behind routers, MS/TP, and Modbus gateways that misbehave (1.8.2)
 
 Field report: on an ALC site, two of five ZN341A VAVs behind an OFBBC router came back
