@@ -102,6 +102,87 @@ simulator = BacnetSimulator(DEMO_PORT)
 # A commissioning tool must never invent a device.  The demo starts only when
 # the operator asks for it, and the client only targets loopback while it runs.
 ip_client = BacnetClient(demo_target=False, timeout=3.0)
+
+# ---------------------------------------------------------------------------
+# UDP 47808 ownership
+#
+# Only one program can own 47808, and only the owner hears an I-Am that a
+# controller *broadcasts* (many do), so a bacpro running on an ephemeral port
+# can miss controllers.  The watcher below resolves the common cases without
+# the operator doing anything:
+#   * it names the program that holds the port, so the warning is actionable;
+#   * if that program is an older copy of bacpro left running, it closes it;
+#   * the moment the port is free, bacpro moves onto it -- no restart.
+# It never touches any other program: stealing 47808 from a BMS server would
+# break the building, so a foreign owner is only ever reported.
+# ---------------------------------------------------------------------------
+PORT_STATE: dict = {"owners": [], "closed": [], "reclaimed_at": None,
+                    "checked_at": None}
+_PORT_WATCH = {"thread": None}
+
+
+def _check_port() -> None:
+    if not getattr(ip_client, "bind_fallback", False):
+        PORT_STATE["owners"] = []
+        return
+    if ip_client.reclaim_port():
+        PORT_STATE.update(owners=[], reclaimed_at=time.time())
+        return
+    owners = netinfo.udp_port_owners(ip_client.port)
+    PORT_STATE["owners"] = owners
+    PORT_STATE["checked_at"] = time.time()
+    closed_pids = {c["pid"] for c in PORT_STATE["closed"]}
+    stale = [o for o in owners
+             if netinfo.is_bacpro_process(o) and o["pid"] not in closed_pids]
+    if not stale or netinfo.psutil is None:
+        return
+    for owner in stale:
+        try:
+            proc = netinfo.psutil.Process(owner["pid"])
+            proc.terminate()
+            try:
+                proc.wait(timeout=4)
+            except Exception:  # noqa: BLE001 - still exiting; the next pass retries
+                pass
+            PORT_STATE["closed"].append(dict(owner, at=time.time()))
+            print(f"[bacpro] closed an older bacpro (pid {owner['pid']}) that "
+                  f"was holding UDP {ip_client.port}")
+        except Exception as exc:  # noqa: BLE001 - access denied / already gone
+            print(f"[bacpro] could not close pid {owner['pid']}: {exc}")
+    if ip_client.reclaim_port():
+        PORT_STATE.update(owners=[], reclaimed_at=time.time())
+
+
+def start_port_watch(interval: float = 3.0) -> None:
+    """Start the background 47808 watcher (called by the desktop launcher)."""
+    if _PORT_WATCH["thread"] is not None:
+        return
+
+    def loop():
+        while True:
+            try:
+                _check_port()
+            except Exception:  # noqa: BLE001 - the watcher must never die
+                pass
+            time.sleep(interval)
+
+    thread = threading.Thread(target=loop, name="bacpro-port-watch", daemon=True)
+    _PORT_WATCH["thread"] = thread
+    thread.start()
+
+
+def _port_warning():
+    if ip_client.local_port == ip_client.port:
+        return None
+    owners = PORT_STATE.get("owners") or []
+    names = ", ".join(sorted({o["name"] for o in owners}))
+    who = (f"{names} is using UDP {ip_client.port}" if names else
+           f"Another program on this PC is using UDP {ip_client.port}")
+    return (f"{who}, so bacpro is listening on port {ip_client.local_port}. "
+            "Controllers that reply directly are still found, but ones that "
+            "broadcast their I-Am can be missed. Close "
+            f"{names or 'that program'} and bacpro switches to "
+            f"{ip_client.port} by itself within a few seconds.")
 CACHE: dict[str, dict] = {}
 
 # Points the operator has written or overridden this session, keyed by
@@ -2334,14 +2415,12 @@ def api_status():
         "firewall": firewall.ensure_rule(),
         "firewall_warning": firewall.warning(),
         "client_port_ok": ip_client.local_port == 47808,
-        "client_port_warning": None if ip_client.local_port == 47808 else (
-            f"UDP 47808 is held by another BACnet application on this machine "
-            f"(normal when bacpro runs on the BMS host), so bacpro is using "
-            f"port {ip_client.local_port}. Discovery still works: devices that "
-            "reply to the request's source port are found normally, and "
-            "Directed targets always work. Only devices that broadcast their "
-            "I-Am to 47808 will be missed."
-        ),
+        "client_port_warning": _port_warning(),
+        "client_port_owners": PORT_STATE.get("owners") or [],
+        "client_port_closed": [
+            c for c in PORT_STATE.get("closed", [])
+            if time.time() - c.get("at", 0) < 60],
+        "client_port_reclaimed_at": PORT_STATE.get("reclaimed_at"),
         "transport": "mstp" if mstp_connected() else "ip",
         "mstp": {
             "connected": MSTP["connected"],

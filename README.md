@@ -482,6 +482,13 @@ late reply is never taken as the answer to the next request; Read Device Identif
 works over RTU; and a unit sweep against a gateway that allows only a few TCP clients asks
 again on fewer connections instead of reporting every unit absent.
 
+**UDP 47808 held by another program.** Only the owner of 47808 hears an I-Am that a
+controller broadcasts, so bacpro on a fallback port can miss controllers. bacpro now names
+the program holding the port in a sidebar banner, closes it automatically if it is an older
+copy of bacpro, and moves onto 47808 by itself within a few seconds of it becoming free, so
+no restart is needed. Other programs are never touched (on a BMS host that would take the
+building's server off the network); close them yourself and bacpro does the rest.
+
 **Discovered devices page.** An unreadable controller shows *why* under its name, and a
 **Retry unreadable** button re-reads just those controllers in a few seconds without a new
 scan.

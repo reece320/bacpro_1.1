@@ -400,6 +400,7 @@ class BacnetClient:
         # Explorer behave.
         self.socks: list[dict] = []
         self.sock = None
+        self._sock_lock = threading.RLock()
         self._open_sockets(self.local_ip, port)
 
         self._pending: dict[int, dict] = {}
@@ -585,11 +586,58 @@ class BacnetClient:
                 "broadcast": adapter.get("broadcast"),
                 "name": adapter.get("name") or ip, "role": "send"}
 
+    def reclaim_port(self) -> bool:
+        """Take the well-known port back once whoever held it has let go.
+
+        While another program owns 47808, bacpro listens on an ephemeral port
+        and cannot hear an I-Am that a controller *broadcasts* -- which many
+        do -- so a scan can miss controllers.  This is called periodically; as
+        soon as the port is free the receiver moves onto it without a restart.
+        The ephemeral socket is kept open (as an auxiliary receiver) so that
+        replies to requests already in flight from it still arrive.
+        """
+        if not getattr(self, "bind_fallback", False) or not self._running:
+            return False
+        with self._sock_lock:
+            if not self.bind_fallback:
+                return False
+            sock = socket.socket(socket.AF_INET, socket.SOCK_DGRAM)
+            sock.setsockopt(socket.SOL_SOCKET, socket.SO_BROADCAST, 1)
+            try:
+                sock.bind(("0.0.0.0", self.port))
+            except OSError:
+                try:
+                    sock.close()
+                except OSError:
+                    pass
+                return False
+            sock.settimeout(0.25)
+            for entry in self.socks:
+                if entry.get("role") == "recv":
+                    entry["role"] = "aux"
+            entry = {"sock": sock, "ip": "", "port": self.port, "broadcast": None,
+                     "name": "all", "role": "recv"}
+            self.socks.insert(0, entry)
+            self.sock = sock
+            self.local_port = self.port
+            self.local_ports = [e["port"] for e in self.socks]
+            self.bind_fallback = False
+            thread = threading.Thread(target=self._recv_loop, args=(sock,),
+                                      daemon=True)
+            thread.start()
+            self._threads.append(thread)
+        log.info("took UDP %s back; broadcast I-Am is heard again", self.port)
+        return True
+
     def set_local_ip(self, local_ip: str) -> int:
         """Re-bind to a different adapter (or back to all of them)."""
         local_ip = local_ip or ""
         if local_ip == self.local_ip:
             return self.local_port
+        with self._sock_lock:
+            return self._rebind(local_ip)
+
+    def _rebind(self, local_ip: str) -> int:
         old = list(self.socks)
         old_threads = list(self._threads)
         # Release before re-binding: the receiver owns 47808, and a new

@@ -234,6 +234,13 @@ def start_server(port: int):
     """Start the Flask app on a werkzeug server we can shut down cleanly."""
     from server import app as flask_app
     from werkzeug.serving import make_server
+    try:
+        # Keep an eye on UDP 47808: name whoever holds it, close a stale copy
+        # of bacpro, and take the port back as soon as it is free.
+        from server import start_port_watch
+        start_port_watch()
+    except Exception as exc:  # noqa: BLE001 - never block start-up on this
+        log.warning("port watcher not started: %s", exc)
 
     httpd = make_server(HOST, port, flask_app, threaded=True)
     thread = threading.Thread(target=httpd.serve_forever,

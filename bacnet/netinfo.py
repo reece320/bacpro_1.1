@@ -211,3 +211,45 @@ def find_adapter(ip: Optional[str]) -> Optional[dict]:
         if adapter["ip"] == ip:
             return adapter
     return None
+
+
+def udp_port_owners(port: int) -> list[dict]:
+    """Other processes on this machine bound to UDP *port*.
+
+    Returns ``[{"pid", "name", "address"}]``, excluding this process.  Used to
+    tell the operator *which* program holds 47808 instead of "another BACnet
+    application".  Best effort: an empty list means "could not tell", not "free".
+    """
+    if psutil is None:
+        return []
+    owners: list[dict] = []
+    seen: set = set()
+    me = os.getpid()
+    try:
+        connections = psutil.net_connections(kind="udp")
+    except Exception:  # noqa: BLE001 - access denied, unsupported platform
+        return []
+    for conn in connections:
+        try:
+            if not conn.laddr or int(conn.laddr.port) != int(port):
+                continue
+            pid = conn.pid
+        except Exception:  # noqa: BLE001
+            continue
+        if not pid or pid == me or pid in seen:
+            continue
+        seen.add(pid)
+        name = ""
+        try:
+            name = psutil.Process(pid).name()
+        except Exception:  # noqa: BLE001 - process exited or access denied
+            pass
+        owners.append({"pid": pid, "name": name or f"process {pid}",
+                       "address": f"{conn.laddr.ip}:{conn.laddr.port}"})
+    return owners
+
+
+def is_bacpro_process(owner: dict) -> bool:
+    """Is this port owner another copy of bacpro itself?"""
+    name = (owner.get("name") or "").lower()
+    return name.startswith("bacpro")

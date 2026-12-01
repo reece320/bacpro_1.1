@@ -4247,13 +4247,42 @@ async function loadDevice(refresh) {
       }
       // Informational, not an error: discovery still works from an ephemeral
       // port, and on a BMS host it is the normal state of affairs.
-      if (data.client_port_warning && !state.portWarned) {
-        state.portWarned = true;
-        toast(data.client_port_warning, "info", 9000);
-      }
+      renderPortBanner(data);
       if (state.view === "network") renderNetworkView();
     } catch (err) {
       setConnPill("bad", "Service offline");
+    }
+  }
+
+  // While another program holds UDP 47808 a banner explains who and what to
+  // do; the service takes the port back by itself once it is free, and the
+  // banner then clears with a short confirmation.
+  function renderPortBanner(data) {
+    const banner = $("#portBanner");
+    if (!banner) return;
+    const warning = data.client_port_warning;
+    (data.client_port_closed || []).forEach((c) => {
+      state.portClosedSeen = state.portClosedSeen || {};
+      if (state.portClosedSeen[c.pid]) return;
+      state.portClosedSeen[c.pid] = true;
+      toast(`Closed an older copy of bacpro (${c.name}, pid ${c.pid}) that was holding UDP 47808.`,
+        "info", 6000);
+    });
+    if (warning) {
+      const owners = data.client_port_owners || [];
+      const names = [...new Set(owners.map((o) => o.name))].join(", ");
+      $("#portBannerTitle").textContent = names
+        ? `UDP 47808 is in use by ${names}`
+        : "UDP 47808 is in use by another program";
+      $("#portBannerText").textContent = warning;
+      banner.hidden = false;
+      state.portWarned = true;
+    } else {
+      if (state.portWarned) {
+        toast("UDP 47808 is free again \u2014 bacpro is now listening on it, so broadcast I-Am replies are heard.", null, 5000);
+      }
+      state.portWarned = false;
+      banner.hidden = true;
     }
   }
 
