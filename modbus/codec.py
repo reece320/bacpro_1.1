@@ -263,6 +263,12 @@ def parse_device_id_response(pdu: bytes) -> dict:
 
     Returns ``{"conformity", "more", "next_object", "objects": {id: str}}``.
     """
+    if pdu and len(pdu) >= 2 and pdu[0] == (FC_READ_DEVICE_IDENTIFICATION | 0x80):
+        # Most PLCs, meters and drives do not implement FC 43 and answer
+        # "illegal function".  That is still an answer -- the unit is there --
+        # so it must surface as a Modbus exception, not as a framing error that
+        # the unit sweep silently discards.
+        raise ModbusException(FC_READ_DEVICE_IDENTIFICATION, pdu[1])
     if not pdu or pdu[0] != FC_READ_DEVICE_IDENTIFICATION:
         raise ModbusError("not a device identification response")
     if len(pdu) < 7:

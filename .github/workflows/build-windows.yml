@@ -40,6 +40,10 @@ jobs:
           python -m pip install -r requirements.txt
 
       - name: Run protocol tests
+        # bash stops at the first failing suite.  The default PowerShell shell
+        # ignored a non-zero exit from all but the last command, so a failing
+        # test could still produce a green build.
+        shell: bash
         run: |
           python test_protocol.py
           python test_mstp.py

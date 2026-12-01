@@ -480,7 +480,10 @@ console path rather than the client alone.
 **Modbus TCP.** A gateway that closes an idle connection is reconnected automatically; a
 late reply is never taken as the answer to the next request; Read Device Identification
 works over RTU; and a unit sweep against a gateway that allows only a few TCP clients asks
-again on fewer connections instead of reporting every unit absent.
+again on fewer connections instead of reporting every unit absent. The sweep also waits its
+full timeout for each unit (any unit slower than 250 ms, normal behind a TCP-to-RTU
+gateway, used to be reported absent), and a unit that answers "illegal function" to the
+identification probe now counts as online, which is how most PLCs, meters and drives reply.
 
 **UDP 47808 held by another program.** Only the owner of 47808 hears an I-Am that a
 controller broadcasts, so bacpro on a fallback port can miss controllers. bacpro now names

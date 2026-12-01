@@ -106,9 +106,10 @@ class TcpTransport(ModbusTransport):
             self._connect()
             try:
                 self._sock.sendall(b"".join(adus))
-            except OSError:
+            except OSError as exc:
+                # The connection is gone, which says nothing about the units.
                 self.close()
-                return [None] * len(adus)
+                raise ConnectionResetError(f"send failed ({exc})") from exc
             wanted = {}
             for adu in adus:
                 if len(adu) >= 2:
@@ -119,12 +120,23 @@ class TcpTransport(ModbusTransport):
                 if remaining <= 0:
                     break
                 try:
-                    self._sock.settimeout(min(remaining, 0.25))
+                    # Wait for the *whole* remaining budget.  The old 0.25 s
+                    # slices looked like a polling loop, but _recv_exact turns
+                    # a socket timeout into ModbusError, which escaped it -- so
+                    # any unit slower than 250 ms (typical behind a TCP-to-RTU
+                    # gateway) was reported absent.
+                    self._sock.settimeout(max(0.01, remaining))
                     header = self._recv_exact(7)
-                except (socket.timeout, OSError):
-                    if time.monotonic() >= deadline:
-                        break
-                    continue
+                except (mc.ModbusError, socket.timeout):
+                    break                       # the deadline passed
+                except OSError as exc:
+                    # Reset / aborted.  Windows reports a gateway that is out
+                    # of client slots this way (Linux sees a clean close).
+                    self.close()
+                    if not results:
+                        raise ConnectionResetError(
+                            f"connection closed by the slave ({exc})") from exc
+                    break
                 if len(header) < 7:
                     if not results and not header:
                         # The peer closed the connection without answering
@@ -135,7 +147,10 @@ class TcpTransport(ModbusTransport):
                         raise ConnectionResetError("connection closed by the slave")
                     break
                 txn, _proto, length, _unit = struct.unpack(">HHHB", header)
-                body = self._recv_exact(max(0, length - 1))
+                try:
+                    body = self._recv_exact(max(0, length - 1))
+                except (mc.ModbusError, OSError):
+                    break
                 if len(body) < max(0, length - 1):
                     break
                 if txn in wanted:
@@ -478,11 +493,16 @@ class ModbusMaster:
                 result["ms"] = round((time.perf_counter() - started) * 1000)
                 return result
             first_error = None
+            # A unit that answered nothing at all is not logged frame by frame:
+            # a 247-unit sweep would otherwise fill the Traffic panel with
+            # ~1,000 timeouts and push every real transaction out of it.
+            heard = any(raw is not None for raw in raws)
             for index, ((name, pdu), raw) in enumerate(zip(pdus, raws)):
                 # Log the probe like any other transaction, so a sweep shows up
                 # in the Traffic panel instead of the panel looking dead.
-                self._record(adus[index], raw or b"", unit, pdu, started,
-                             None if raw else "timeout")
+                if heard:
+                    self._record(adus[index], raw or b"", unit, pdu, started,
+                                 None if raw else "timeout")
                 if raw is None:
                     continue
                 try:

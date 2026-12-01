@@ -7,6 +7,7 @@ agreeing with our own slave.
 """
 from __future__ import annotations
 
+import socket
 import struct
 import sys
 import time
@@ -297,13 +298,16 @@ class _RawGateway:
     ``late_first`` delays the first reply past the master's timeout.
     """
 
-    def __init__(self, unit=7, max_clients=None, close_after=None, late_first=0.0):
+    def __init__(self, unit=7, max_clients=None, close_after=None, late_first=0.0,
+                 reset=False, delay=0.0):
         import socket
         import threading
         self.unit = unit
         self.max_clients = max_clients
         self.close_after = close_after
         self.late_first = late_first
+        self.reset = reset          # refuse with a TCP reset (what Windows reports)
+        self.delay = delay          # per-reply processing time
         self.active = 0
         self.lock = threading.Lock()
         self.sock = socket.socket()
@@ -324,6 +328,9 @@ class _RawGateway:
                 return
             with self.lock:
                 if self.max_clients is not None and self.active >= self.max_clients:
+                    if self.reset:
+                        conn.setsockopt(socket.SOL_SOCKET, socket.SO_LINGER,
+                                        struct.pack("ii", 1, 0))
                     conn.close()
                     continue
                 self.active += 1
@@ -356,6 +363,8 @@ class _RawGateway:
                     pdu = bytes([body[0] | 0x80, 0x01])
                 if self.late_first and self.served == 0:
                     time.sleep(self.late_first)
+                if self.delay:
+                    time.sleep(self.delay)
                 self.served += 1
                 conn.sendall(struct.pack(">HHHB", txn, 0, len(pdu) + 1, unit) + pdu)
                 handled += 1
@@ -420,6 +429,30 @@ def test_tcp_field_quirks():
                  if r["online"]]
         check("a one-client gateway still finds its unit in a sweep",
               found == [42], found)
+    finally:
+        master.close()
+        gw.stop()
+
+    gw = _RawGateway(unit=42, max_clients=1, reset=True)
+    master = ModbusMaster(TcpTransport("127.0.0.1", gw.port, timeout=0.5),
+                          unit=1, timeout=0.5, retries=0)
+    try:
+        master.read_holding_registers(0, 1, unit=42)
+        found = [r["unit"] for r in master.scan(units=range(30, 50), timeout=0.3)
+                 if r["online"]]
+        check("a gateway that refuses with a TCP reset still finds its unit",
+              found == [42], found)
+    finally:
+        master.close()
+        gw.stop()
+
+    gw = _RawGateway(unit=9, delay=0.4)
+    master = ModbusMaster(TcpTransport("127.0.0.1", gw.port, timeout=1.0),
+                          unit=1, timeout=1.0, retries=0)
+    try:
+        found = [r["unit"] for r in master.scan(units=range(8, 11), timeout=0.8)
+                 if r["online"]]
+        check("a unit slower than 250 ms is still found", found == [9], found)
     finally:
         master.close()
         gw.stop()
