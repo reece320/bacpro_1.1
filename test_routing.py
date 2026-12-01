@@ -150,8 +150,14 @@ def test_routed_discovery_and_read():
         first = plan[0][2]
         check("the first rung is the routed unicast",
               first.get("dnet") == 77, first)
-        check("a bare unicast is still available as a fallback",
-              any(not kw for _s, _d, kw in plan), plan)
+        # A routed device is not at the router's IP: a bare unicast there is
+        # answered (or ignored) by the router itself, never by the device, so
+        # it must not be in the read plan.  Diagnose still shows it.
+        check("no bare unicast rung for a routed device",
+              not any(not kw for _s, _d, kw in plan), plan)
+        diag_plan, _ = client._send_plan(address, include_direct=True)
+        check("diagnose plan still includes the bare unicast for comparison",
+              any(not kw for _s, _d, kw in diag_plan), diag_plan)
 
         # This is the whole point: the read must succeed where it used to time out.
         started = time.time()
@@ -395,6 +401,263 @@ def test_arcnet_simulator_router():
         sim.stop()
 
 
+class FakeAlcRouter:
+    """An ALC-style router: its own device at the IP, slow VAVs behind it.
+
+    Modelled on the field report (OFBBC router 240032 at the IP, five ZN341A
+    VAVs 240668-240672 on ARCNET network 2409, MACs 01-05):
+
+    * a bare unicast for a downstream instance is answered by the router's own
+      device with Error class 1 / code 31 (unknown-object);
+    * a routed request is answered after ``delay`` seconds (token passing);
+    * the router only has ``buffers`` slots for requests in flight and drops
+      anything beyond that without a reply.
+    """
+
+    NET = 2409
+    ROUTER_DEVICE = 240032
+    VAVS = {240668: 1, 240669: 2, 240670: 3, 240671: 4, 240672: 5}
+
+    def __init__(self, delay=0.6, buffers=2):
+        self.delay = delay
+        self.buffers = buffers
+        self.sock = socket.socket(socket.AF_INET, socket.SOCK_DGRAM)
+        self.sock.bind(("127.0.0.1", 0))
+        self.port = self.sock.getsockname()[1]
+        self.in_flight = 0
+        self.dropped = 0
+        self.peak = 0
+        self.bare_for_vav = 0
+        self.lock = threading.Lock()
+        self._running = True
+        threading.Thread(target=self._loop, daemon=True).start()
+
+    def _iam(self, instance, mac=None):
+        iam = bytes([0x10, 0x00]) + enc.ctx_objid(0, 8, instance)
+        iam += enc.ctx_uint(1, 480) + enc.ctx_uint(2, 3) + enc.ctx_uint(3, 24)
+        if mac is None:
+            return bytes([0x01, 0x00]) + iam
+        return bytes([0x01, 0x08]) + struct.pack(">HB", self.NET, 1) + bytes([mac]) + iam
+
+    def _name_ack(self, invoke, instance, mac=None):
+        ack = bytes([0x30, invoke, 0x0C]) + enc.ctx_objid(0, 8, instance)
+        ack += enc.ctx_uint(1, 77) + bytes([0x3E]) + enc.enc_string(f"device{instance}")
+        ack += bytes([0x3F])
+        if mac is None:
+            return bytes([0x01, 0x00]) + ack
+        return bytes([0x01, 0x08]) + struct.pack(">HB", self.NET, 1) + bytes([mac]) + ack
+
+    def _delayed(self, frame, addr):
+        time.sleep(self.delay)
+        try:
+            self.sock.sendto(bvlc(0x0A, frame), addr)
+        except OSError:
+            pass
+        with self.lock:
+            self.in_flight -= 1
+
+    def _loop(self):
+        self.sock.settimeout(0.2)
+        by_mac = {mac: inst for inst, mac in self.VAVS.items()}
+        while self._running:
+            try:
+                data, addr = self.sock.recvfrom(4096)
+            except socket.timeout:
+                continue
+            except OSError:
+                break
+            _function, payload = parse_bvlc(data)
+            info = npdu_info(payload)
+            if not info or not info["apdu"]:
+                continue
+            apdu = info["apdu"]
+            if apdu[0] == 0x10 and len(apdu) > 1 and apdu[1] == 0x08:
+                low = high = None
+                if len(apdu) > 2:
+                    t, c, l, v = enc.read_tag(apdu, 2)
+                    low = int.from_bytes(apdu[v:v + l], "big")
+                    t, c, l, v2 = enc.read_tag(apdu, v + l)
+                    high = int.from_bytes(apdu[v2:v2 + l], "big")
+
+                def wanted(i):
+                    return low is None or low <= i <= high
+                if wanted(self.ROUTER_DEVICE):
+                    self.sock.sendto(bvlc(0x0A, self._iam(self.ROUTER_DEVICE)), addr)
+                if info["dnet"] in (0xFFFF, self.NET):
+                    for inst, mac in self.VAVS.items():
+                        if wanted(inst):
+                            self.sock.sendto(bvlc(0x0A, self._iam(inst, mac)), addr)
+                continue
+            if apdu[0] == 0x00 and len(apdu) >= 4 and apdu[3] == 0x0E:
+                # No ReadPropertyMultiple here: Reject, unrecognized-service.
+                frame = bytes([0x01, 0x00]) + bytes([0x60, apdu[2], 9])
+                if info["dnet"] == self.NET and info["dadr"]:
+                    frame = (bytes([0x01, 0x08]) + struct.pack(">HB", self.NET, 1)
+                             + info["dadr"][:1] + bytes([0x60, apdu[2], 9]))
+                self.sock.sendto(bvlc(0x0A, frame), addr)
+                continue
+            if not (apdu[0] == 0x00 and len(apdu) >= 4 and apdu[3] == 0x0C):
+                continue
+            invoke = apdu[2]
+            t, c, l, v = enc.read_tag(apdu, 4)
+            instance = struct.unpack(">I", apdu[v:v + 4])[0] & 0x3FFFFF
+            if info["dnet"] is None:
+                if instance == self.ROUTER_DEVICE:
+                    self.sock.sendto(bvlc(0x0A, self._name_ack(invoke, instance)), addr)
+                else:
+                    self.bare_for_vav += 1
+                    err = bytes([0x50, invoke, 0x0C]) + enc.enc_enum(1) + enc.enc_enum(31)
+                    self.sock.sendto(bvlc(0x0A, bytes([0x01, 0x00]) + err), addr)
+                continue
+            if info["dnet"] != self.NET or not info["dadr"]:
+                continue
+            target = by_mac.get(info["dadr"][0])
+            if target is None or target != instance:
+                continue
+            with self.lock:
+                if self.in_flight >= self.buffers:
+                    self.dropped += 1
+                    continue
+                self.in_flight += 1
+                self.peak = max(self.peak, self.in_flight)
+            threading.Thread(target=self._delayed,
+                             args=(self._name_ack(invoke, instance, info["dadr"][0]), addr),
+                             daemon=True).start()
+
+    def close(self):
+        self._running = False
+        try:
+            self.sock.close()
+        except OSError:
+            pass
+
+
+def test_alc_router_all_vavs_readable():
+    print("\n-- ALC router: five slow VAVs behind one router, read concurrently --")
+    from concurrent.futures import ThreadPoolExecutor
+    router = FakeAlcRouter(delay=0.6, buffers=2)
+    client = bc.BacnetClient(port=0, timeout=1.0, demo_target=False)
+    addr = ("127.0.0.1", router.port)
+    try:
+        found = client.who_is(targets=[addr], timeout=1.0, unicast_only=True)
+        ids = sorted(d["device_instance"] for d in found)
+        check("router and all five VAVs answer Who-Is",
+              ids == sorted([router.ROUTER_DEVICE] + list(router.VAVS)), ids)
+
+        # Read every device the way a scan does: all at once, with a short,
+        # router-derived timeout.  Before the fix two or three VAVs came back
+        # "unreadable" here -- their slot was dropped by the router, the rung's
+        # share of the timeout expired, and the bare-unicast rung returned the
+        # router's own "unknown object" error.
+        def read(inst):
+            try:
+                return inst, client.read_property(addr, 8, inst, 77, timeout=0.3,
+                                                  retries=1, device=inst)
+            except Exception as exc:  # noqa: BLE001
+                return inst, exc
+        with ThreadPoolExecutor(max_workers=12) as pool:
+            results = dict(pool.map(read, [router.ROUTER_DEVICE] + list(router.VAVS)))
+        for inst in [router.ROUTER_DEVICE] + list(router.VAVS):
+            check(f"device {inst} is readable", results[inst] == f"device{inst}",
+                  results[inst])
+        check("no bare unicast was aimed at a VAV", router.bare_for_vav == 0,
+              router.bare_for_vav)
+        check("the router was never flooded past its buffers",
+              router.dropped == 0, f"dropped={router.dropped} peak={router.peak}")
+    finally:
+        client.close()
+        router.close()
+
+
+def test_alc_router_locate_without_scan():
+    print("\n-- ALC router: open a VAV that was never scanned --")
+    router = FakeAlcRouter(delay=0.2, buffers=4)
+    client = bc.BacnetClient(port=0, timeout=1.0, demo_target=False)
+    addr = ("127.0.0.1", router.port)
+    try:
+        # No Who-Is has run, so there is no route: the first unicast reaches
+        # the router, which answers "unknown object".  The client must find
+        # the VAV behind it and read it anyway.
+        value = client.read_property(addr, 8, 240671, 77, device=240671)
+        check("a never-scanned routed VAV is located and read",
+              value == "device240671", value)
+        check("its route is now known", client.is_routed(addr, 240671),
+              client.route_for(addr, 240671))
+        value = client.read_property(addr, 8, router.ROUTER_DEVICE, 77,
+                                     device=router.ROUTER_DEVICE)
+        check("the router's own device still reads directly",
+              value == f"device{router.ROUTER_DEVICE}", value)
+    finally:
+        client.close()
+        router.close()
+
+
+class SlowDevice:
+    """A plain BACnet/IP device that answers every read after ``delay``."""
+
+    def __init__(self, delay):
+        self.delay = delay
+        self.sock = socket.socket(socket.AF_INET, socket.SOCK_DGRAM)
+        self.sock.bind(("127.0.0.1", 0))
+        self.port = self.sock.getsockname()[1]
+        self.requests = 0
+        self._running = True
+        threading.Thread(target=self._loop, daemon=True).start()
+
+    def _loop(self):
+        self.sock.settimeout(0.2)
+        while self._running:
+            try:
+                data, addr = self.sock.recvfrom(4096)
+            except socket.timeout:
+                continue
+            except OSError:
+                break
+            info = npdu_info(parse_bvlc(data)[1])
+            if not info or not info["apdu"] or info["apdu"][0] != 0x00:
+                continue
+            self.requests += 1
+            invoke = info["apdu"][2]
+            ack = bytes([0x30, invoke, 0x0C]) + enc.ctx_objid(0, 8, 5)
+            ack += enc.ctx_uint(1, 77) + bytes([0x3E]) + enc.enc_string("Slow") + bytes([0x3F])
+
+            def later(frame=bvlc(0x0A, bytes([0x01, 0x00]) + ack), to=addr):
+                time.sleep(self.delay)
+                try:
+                    self.sock.sendto(frame, to)
+                except OSError:
+                    pass
+            threading.Thread(target=later, daemon=True).start()
+
+    def close(self):
+        self._running = False
+        try:
+            self.sock.close()
+        except OSError:
+            pass
+
+
+def test_late_reply_is_accepted():
+    print("\n-- a reply that arrives after its rung's share of the timeout --")
+    device = SlowDevice(delay=0.7)
+    client = bc.BacnetClient(port=0, timeout=1.0, demo_target=False)
+    try:
+        started = time.time()
+        value = client.read_property(("127.0.0.1", device.port), 8, 5, 77,
+                                     timeout=0.5, retries=1)
+        elapsed = time.time() - started
+        check("a late reply to an earlier attempt still completes the read",
+              value == "Slow", value)
+        check("it completes when that reply lands, not after every retry",
+              elapsed < 1.0, f"{elapsed:.2f}s")
+    except Exception as exc:  # noqa: BLE001
+        check("a late reply to an earlier attempt still completes the read",
+              False, exc)
+    finally:
+        client.close()
+        device.close()
+
+
 if __name__ == "__main__":
     test_npdu_roundtrip()
     test_routed_discovery_and_read()
@@ -402,5 +665,8 @@ if __name__ == "__main__":
     test_plain_device_unchanged()
     test_zero_length_dadr_encoding()
     test_arcnet_simulator_router()
+    test_alc_router_all_vavs_readable()
+    test_alc_router_locate_without_scan()
+    test_late_reply_is_accepted()
     print(f"\n{PASS} passed, {FAIL} failed")
     raise SystemExit(1 if FAIL else 0)

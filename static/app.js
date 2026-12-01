@@ -2040,6 +2040,7 @@ async function loadDevice(refresh) {
         address: state.selected.address,
         object_type: o.type,
         instance: o.instance,
+        device: state.selected.instance,
       });
       const data = await api("/api/priority?" + params.toString());
       state.priority = data.priority_array || null;

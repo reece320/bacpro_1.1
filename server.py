@@ -600,9 +600,29 @@ def _halve_and_retry(address, specs, timeout, out, key, size=None,
 MERGED_UNSUPPORTED: set = set()
 
 
-def _addr_key(address) -> str:
+def _dev_key(kind: str, addr, device=None) -> str:
+    """Key for per-device learned state (RTT, RPM support, batch sizes ...).
+
+    Usually the address *is* the device.  Behind a BACnet router it is not:
+    the router and every MS/TP or ARCNET controller behind it answer from the
+    router's IP.  Keying them all on that address let the router's 3 ms round
+    trip set the timeout for VAVs that take a second through the token bus,
+    and let one VAV's failure demote the whole trunk to single reads.  A
+    routed device therefore gets its own key.
+    """
+    base = f"{kind}:{addr}"
+    if kind == "ip" and device is not None:
+        try:
+            if ip_client.is_routed(addr, int(device)):
+                return f"{base}#{int(device)}"
+        except Exception:  # noqa: BLE001 - never let keying break a read
+            pass
+    return base
+
+
+def _addr_key(address, device=None) -> str:
     kind, addr = resolve_address(address)
-    return f"{kind}:{addr}"
+    return _dev_key(kind, addr, device)
 
 
 def link_rpm(address, specs, timeout=4.0, device=None):
@@ -633,7 +653,7 @@ def read_props(address, obj_type, obj_instance, props, timeout=None,
     on good networks and too short on bad ones.
     """
     kind, addr = resolve_address(address)
-    key = f"{kind}:{addr}"
+    key = _dev_key(kind, addr, device)
     if timeout is None:
         timeout = inv.timeout_for(key, 1.5)
     wanted = [p if isinstance(p, (tuple, list)) else (p, None) for p in props]
@@ -698,7 +718,7 @@ def read_many(address, specs, timeout=None, device=None) -> dict:
     if not specs:
         return out
     kind, addr = resolve_address(address)
-    key = f"{kind}:{addr}"
+    key = _dev_key(kind, addr, device)
     if timeout is None:
         timeout = inv.timeout_for(key, 1.5)
 
@@ -786,7 +806,7 @@ def link_write(address, obj_type, instance, prop, value, priority=None,
     # Use the same RTT-derived timeout the reads use, with a floor that leaves
     # room for a slow MS/TP hop.
     if timeout is None:
-        timeout = max(1.0, inv.timeout_for(f"{kind}:{addr}", 1.5))
+        timeout = max(1.0, inv.timeout_for(_dev_key(kind, addr, device), 1.5))
     if kind == "mstp":
         if not mstp_connected():
             raise RuntimeError("MS/TP is not connected")
@@ -812,7 +832,7 @@ def json_safe(value):
 def safe_read(address, obj_type, instance, prop, index=None, timeout=None,
               retries=1, device=None):
     kind, addr = resolve_address(address)
-    key = f"{kind}:{addr}"
+    key = _dev_key(kind, addr, device)
     if timeout is None:
         timeout = inv.timeout_for(key, 1.5)
     started = time.time()
@@ -946,9 +966,17 @@ def read_device_summary(address, iam: dict) -> dict:
     # "discovery takes forever" report.  Bound the whole read and fall back to
     # what the I-Am already told us.  The inner timeout is adaptive, so a
     # healthy controller answers in tens of milliseconds.
+    kind, addr = resolve_address(address)
+    # A controller behind a router (MS/TP, ARCNET) is reached through a token
+    # bus and a router that is throttled to a request or two at a time, so it
+    # gets a longer bound.  Four seconds is what wrote off healthy ALC VAVs as
+    # "unreadable" whenever the scan read the whole trunk at once.
+    routed = iam.get("snet") is not None or (
+        kind == "ip" and ip_client.is_routed(addr, inst))
+    bound = 15.0 if routed else 4.0
     try:
         read = EXECUTOR.submit(read_props, address, 8, inst,
-                               list(props.values()), None, device=inst).result(timeout=4.0)
+                               list(props.values()), None, device=inst).result(timeout=bound)
     except Exception:  # noqa: BLE001 - timeout or protocol failure
         read = {}
     values = {key: read.get(prop) for key, prop in props.items()}
@@ -1003,8 +1031,8 @@ def read_device_summary(address, iam: dict) -> dict:
         "via_router": iam.get("snet") is not None,
         "status": "identified" if readable else "unreadable",
         "detail": None if readable else _unreachable_detail(address),
-        "rtt_ms": round(inv.rtt(_addr_key(address)).last * 1000)
-        if inv.rtt(_addr_key(address)).last else None,
+        "rtt_ms": round(inv.rtt(_addr_key(address, inst)).last * 1000)
+        if inv.rtt(_addr_key(address, inst)).last else None,
     }
 
 
@@ -1074,7 +1102,7 @@ def read_metadata_batch(address, inst: int, object_ids, with_live: bool = False,
     if not object_ids:
         return []
     kind, addr = resolve_address(address)
-    key = f"{kind}:{addr}"
+    key = _dev_key(kind, addr, device if device is not None else inst)
     merged = with_live and key not in MERGED_UNSUPPORTED
 
     def build(live: bool):
@@ -1211,7 +1239,7 @@ def read_live_batch(address, objects, device=None) -> list[dict]:
     if not objects:
         return []
     kind, addr = resolve_address(address)
-    key = f"{kind}:{addr}"
+    key = _dev_key(kind, addr, device)
     # Size from the widest spec we will actually send (an analog object asks
     # for units as well as value and status).  Derive it from the objects
     # themselves: a synthetic sample that claims units for objects that do not
@@ -1357,7 +1385,7 @@ def _walk_device(address, kind: str, addr: str, inst: int) -> dict:
     count = max(0, min(count, MAX_OBJECTS))
     truncated = reported > count
 
-    kind_key = f"{kind}:{addr}"
+    kind_key = _dev_key(kind, addr, inst)
     if whole_list is not None:
         object_ids = whole_list[:count]
     else:
@@ -1548,7 +1576,7 @@ def load_device(address, inst: int, refresh: bool = False,
                 # is quarantined instead of being re-walked on every poll.  One
                 # dead controller must not cost the operator four seconds every
                 # four seconds for the rest of the session.
-                breaker_key = f"{kind}:{addr}"
+                breaker_key = _dev_key(kind, addr, inst)
                 if not inv.breaker_allows(breaker_key):
                     state = inv.breaker_state(breaker_key)
                     raise RuntimeError(
@@ -1901,12 +1929,7 @@ def _enrich(job: dict, params: dict) -> None:
         except Exception as exc:  # noqa: BLE001
             return row, None, str(exc)
 
-    futures = {SCAN_POOL.submit(work, row): row for row in pending}
-    for future in as_completed(futures):
-        row, summary, error = future.result()
-        done += 1
-        if error == "cancelled":
-            continue
+    def apply(row, summary, error) -> None:
         if summary:
             for field, value in summary.items():
                 if field in ("status", "detail"):
@@ -1925,8 +1948,36 @@ def _enrich(job: dict, params: dict) -> None:
             row["detail"] = error or "The device did not answer the summary read."
             _scan_log(job, "error", f"{row['instance']} \u2014 {row['status']}: {error}",
                       instance=row["instance"])
+
+    futures = {SCAN_POOL.submit(work, row): row for row in pending}
+    for future in as_completed(futures):
+        row, summary, error = future.result()
+        done += 1
+        if error == "cancelled":
+            continue
+        apply(row, summary, error)
         job["completed"] = done
         _recount(job)
+
+    # Second chance, one device at a time.  A controller that missed the
+    # concurrent pass is far more often a busy MS/TP or ARCNET trunk behind a
+    # router than a dead device: the first pass hits every VAV on the trunk at
+    # once.  Re-reading the misses on their own, with the routes now learned
+    # and the bus quiet, is what turns "2 could not be read" into "all read".
+    retry = [row for row in pending
+             if row.get("status") in ("unreadable", "refused")]
+    if retry and not job["cancelled"]:
+        _scan_log(job, "phase",
+                  f"Retrying {len(retry)} device(s) that did not answer the "
+                  "first pass, one at a time")
+        for row in retry:
+            if job["cancelled"]:
+                break
+            row, summary, error = work(row)
+            if error == "cancelled":
+                break
+            apply(row, summary, error)
+            _recount(job)
 
     job["completed"] = done
     _recount(job)
@@ -2557,13 +2608,18 @@ def api_priority():
         address = request.args.get("address", "")
         obj_type = int(request.args["object_type"])
         instance = int(request.args["instance"])
+        # The controller's instance.  Behind a router several controllers
+        # share one address, so without it the read could reach a neighbour.
+        device = request.args.get("device")
+        device = int(device) if device not in (None, "") else None
     except (ValueError, KeyError, TypeError) as exc:
         return jsonify({"error": f"bad request: {exc}"}), 400
     try:
         kind, addr = resolve_address(address)
-        timeout = max(0.75, inv.timeout_for(f"{kind}:{addr}", 1.5))
+        timeout = max(0.75, inv.timeout_for(_dev_key(kind, addr, device), 1.5))
         values = link_read(address, obj_type, instance,
-                           PROPERTIES["priority-array"], timeout=timeout)
+                           PROPERTIES["priority-array"], timeout=timeout,
+                           device=device)
         if not isinstance(values, list):
             values = []
         values = (values + [None] * 16)[:16]
@@ -2589,6 +2645,9 @@ def api_write():
         point_name = body.get("point_name", "")
         device_name = body.get("device_name", "")
         device_instance = int(body.get("device_instance") or 0)
+        # Behind a router several controllers share one address, so a write
+        # must name its controller or it can land on a neighbouring VAV.
+        device = device_instance or None
     except (ValueError, KeyError, TypeError) as exc:
         return jsonify({"error": f"bad request: {exc}"}), 400
 
@@ -2619,10 +2678,11 @@ def api_write():
             # by the control program at P16 and by an operator at P8 needs both
             # cleared before it returns to its own logic.
             kind, addr = resolve_address(address)
-            timeout = max(0.75, inv.timeout_for(f"{kind}:{addr}", 1.5))
+            timeout = max(0.75, inv.timeout_for(_dev_key(kind, addr, device), 1.5))
             try:
                 arr = link_read(address, obj_type, instance,
-                                PROPERTIES["priority-array"], timeout=timeout)
+                                PROPERTIES["priority-array"], timeout=timeout,
+                                device=device)
             except Exception:  # noqa: BLE001
                 arr = None
             if isinstance(arr, list) and arr:
@@ -2635,7 +2695,7 @@ def api_write():
             for slot in slots:
                 try:
                     link_write(address, obj_type, instance, prop, None,
-                               priority=slot)
+                               priority=slot, device=device)
                     cleared.append(slot)
                 except Exception:  # noqa: BLE001 - keep clearing the rest
                     pass
@@ -2643,7 +2703,8 @@ def api_write():
             if not cleared:
                 raise RuntimeError("No priority accepted a relinquish")
         else:
-            link_write(address, obj_type, instance, prop, value, priority=priority)
+            link_write(address, obj_type, instance, prop, value, priority=priority,
+                       device=device)
         entry["outcome"] = "ok"
     except Exception as exc:  # noqa: BLE001
         entry["outcome"] = "failed"
@@ -2672,10 +2733,11 @@ def api_write():
     # round trip instead of two sequential reads.
     try:
         kind, addr = resolve_address(address)
-        timeout = max(0.75, inv.timeout_for(f"{kind}:{addr}", 1.5))
+        timeout = max(0.75, inv.timeout_for(_dev_key(kind, addr, device), 1.5))
         values = read_props(address, obj_type, instance,
                             [PROPERTIES["present-value"],
-                             PROPERTIES["status-flags"]], timeout=timeout)
+                             PROPERTIES["status-flags"]], timeout=timeout,
+                            device=device)
         new_value = values.get(PROPERTIES["present-value"])
         flags = values.get(PROPERTIES["status-flags"])
     except Exception:

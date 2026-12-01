@@ -1069,7 +1069,7 @@ class BacnetSimulator:
         if prop_id != P_PRESENT_VALUE or obj_type not in COMMANDABLE:
             # write-access-denied
             self._send_error(invoke, obj_type, obj_instance, prop_id, addr,
-                             error_class=2, code=9, service=0x0F)
+                             error_class=2, code=40, service=0x0F)
             self._log_write(device, point, value, priority, "denied")
             return
 
