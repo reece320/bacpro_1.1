@@ -448,6 +448,44 @@ single-shot tool misses.
 > falls back to an ephemeral port rather than pretending the network is empty — but in
 > that state only directed/unicast targets will answer.
 
+### Controllers behind routers, MS/TP, and Modbus gateways that misbehave (1.8.2)
+
+Field report: on an ALC site, two of five ZN341A VAVs behind an OFBBC router came back
+*Unreadable* with "Device rejected request: code 31", while Diagnose could reach them.
+
+**Behind a router (ARCNET, MS/TP).**
+
+* A device that announced itself with a source network is never sent a bare unicast. That
+  reached the router's own device, which answered *unknown object* (error 31), and that
+  misleading error was what the console showed.
+* Replies that arrive late still count. On a token bus a reply routinely takes longer than
+  the first rung's share of the timeout; it used to be thrown away and the read retried.
+* Routed traffic is throttled: one request at a time per device, two per router, with a
+  2.5 s minimum timeout. A controller that has just timed out moves to a slot of its own,
+  so dead VAVs on a trunk can no longer starve the live ones beside them.
+* Timing, RPM support and batch sizes are learned per controller, not per router address,
+  and batches use the controller's own Max-APDU from its I-Am (480 for a ZN341A).
+* Opening a routed controller now loads *its* points. Several object-list reads did not say
+  which controller they were for, so they went to whichever VAV had answered Who-Is last.
+  Writes and priority-array reads name the controller for the same reason.
+* A controller opened from the saved inventory before any scan is found with a targeted
+  Who-Is and read over the route that comes back.
+* Error-PDUs read as errors ("Device returned error: unknown object ...") with correct code
+  names, and no longer count as "RPM not supported".
+
+**MS/TP.** Every console read, point load and write over MS/TP failed: the server passed a
+`device` argument the MS/TP client did not accept. Fixed, with a test that drives the
+console path rather than the client alone.
+
+**Modbus TCP.** A gateway that closes an idle connection is reconnected automatically; a
+late reply is never taken as the answer to the next request; Read Device Identification
+works over RTU; and a unit sweep against a gateway that allows only a few TCP clients asks
+again on fewer connections instead of reporting every unit absent.
+
+**Discovered devices page.** An unreadable controller shows *why* under its name, and a
+**Retry unreadable** button re-reads just those controllers in a few seconds without a new
+scan.
+
 ### Scan a controller by its IP address, back in the main bar (1.8.1)
 
 The directed-target box had been tucked inside the *Advanced routing* disclosure, so on a

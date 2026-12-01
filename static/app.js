@@ -1250,7 +1250,13 @@ async function loadDevice(refresh) {
       `<button type="button" class="arch-node ${role}" data-inst="${esc(device.instance)}">` +
       `<span class="arch-dot ${tone}"></span>` +
       `<span class="arch-node-main"><span class="arch-name">${esc(device.name)}</span>` +
-      `<span class="arch-sub">#${esc(device.instance)} \u00b7 ${esc(device.model || "\u2014")} \u00b7 ${sub}</span></span>` +
+      `<span class="arch-sub">#${esc(device.instance)} \u00b7 ${esc(device.model || "\u2014")} \u00b7 ${sub}</span>` +
+      // Say *why* a controller is not operational, right where the operator
+      // is looking, instead of a bare "Unreadable" badge.
+      (["unreadable", "refused", "conflict", "silent"].includes(device.status) && device.detail
+        ? `<span class="arch-why" title="${esc(device.detail)}">${esc(device.detail)}</span>`
+        : "") +
+      "</span>" +
       `<span class="arch-state ${tone}">${esc(STATUS_LABEL[device.status] || "Operational")}</span>` +
       `<span class="arch-open">Open \u203a</span>` +
       "</button>"
@@ -1349,6 +1355,10 @@ async function loadDevice(refresh) {
       `<span class="chip">${segs.length} segment${segs.length === 1 ? "" : "s"}</span>` +
       "</div></div>" +
       '<div class="header-actions">' +
+      (retryable().length
+        ? `<button class="btn primary" id="sumRetry" title="Read these controllers again without a full scan">` +
+          `${icon("refresh")} Retry ${retryable().length} unreadable</button>`
+        : "") +
       `<button class="btn" id="sumScan">${icon("radar")} Scan again</button>` +
       `<button class="btn" id="sumExport">${icon("download")} Export inventory</button>` +
       "</div>";
@@ -1399,8 +1409,54 @@ async function loadDevice(refresh) {
     });
     const scan = $("#sumScan");
     if (scan) scan.addEventListener("click", () => startScan());
+    const retry = $("#sumRetry");
+    if (retry) retry.addEventListener("click", () => retryUnreadable(retry));
     const exp = $("#sumExport");
     if (exp) exp.addEventListener("click", exportInventory);
+  }
+
+  // Controllers worth asking again: they answered Who-Is (or were known from a
+  // previous scan) but their Device object could not be read.
+  function retryable() {
+    return state.devices.filter((d) =>
+      ["unreadable", "refused", "silent"].includes(d.status));
+  }
+
+  async function retryUnreadable(button) {
+    const targets = retryable();
+    if (!targets.length) return;
+    button.disabled = true;
+    button.innerHTML = `${icon("refresh")} Retrying ${targets.length}\u2026`;
+    toast(`Reading ${targets.length} controller${targets.length === 1 ? "" : "s"} again\u2026`,
+      "info", 2000);
+    try {
+      const data = await postJson("/api/devices/recheck", { devices: targets });
+      (data.devices || []).forEach((row) => {
+        const index = state.devices.findIndex((d) =>
+          String(d.instance) === String(row.instance) && d.address === row.address);
+        if (index >= 0) state.devices[index] = Object.assign({}, state.devices[index], row);
+      });
+      const left = data.asked - data.recovered;
+      toast(data.recovered
+        ? `${data.recovered} of ${data.asked} now readable` +
+          (left ? ` \u2014 ${left} still not answering` : "")
+        : `Still no answer from ${data.asked} controller${data.asked === 1 ? "" : "s"}. ` +
+          "Open one and press Diagnose to see which route fails.",
+        data.recovered ? null : "error");
+    } catch (err) {
+      toast(`Retry failed: ${err.message}`, "error");
+    }
+    // Keep the sidebar's found / read / timeouts counters in step.
+    if (state.scan) {
+      const counts = Object.assign({}, state.scan.counts || {});
+      ["identified", "unreadable", "refused", "conflict", "silent"].forEach((k) => {
+        counts[k] = state.devices.filter((d) => d.status === k).length;
+      });
+      state.scan.counts = counts;
+      renderScanStrip(state.scan);
+    }
+    renderDevices();
+    if (!state.selected) renderMain();
   }
 
   function exportInventory() {

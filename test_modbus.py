@@ -288,6 +288,143 @@ def test_pymodbus_server():
         master.close()
 
 
+class _RawGateway:
+    """A minimal Modbus/TCP gateway with field quirks, for robustness tests.
+
+    ``unit`` answers FC 3 with register = address.  ``max_clients`` refuses
+    (closes) connections beyond that many; ``close_after`` closes a
+    connection after that many requests (an idle-timeout gateway);
+    ``late_first`` delays the first reply past the master's timeout.
+    """
+
+    def __init__(self, unit=7, max_clients=None, close_after=None, late_first=0.0):
+        import socket
+        import threading
+        self.unit = unit
+        self.max_clients = max_clients
+        self.close_after = close_after
+        self.late_first = late_first
+        self.active = 0
+        self.lock = threading.Lock()
+        self.sock = socket.socket()
+        self.sock.setsockopt(socket.SOL_SOCKET, socket.SO_REUSEADDR, 1)
+        self.sock.bind(("127.0.0.1", 0))
+        self.sock.listen(64)
+        self.port = self.sock.getsockname()[1]
+        self.running = True
+        self.served = 0
+        threading.Thread(target=self._accept, daemon=True).start()
+
+    def _accept(self):
+        import threading
+        while self.running:
+            try:
+                conn, _ = self.sock.accept()
+            except OSError:
+                return
+            with self.lock:
+                if self.max_clients is not None and self.active >= self.max_clients:
+                    conn.close()
+                    continue
+                self.active += 1
+            threading.Thread(target=self._serve, args=(conn,), daemon=True).start()
+
+    def _serve(self, conn):
+        handled = 0
+        try:
+            while self.running:
+                head = b""
+                while len(head) < 7:
+                    chunk = conn.recv(7 - len(head))
+                    if not chunk:
+                        return
+                    head += chunk
+                txn, _p, length, unit = struct.unpack(">HHHB", head)
+                body = b""
+                while len(body) < length - 1:
+                    chunk = conn.recv(length - 1 - len(body))
+                    if not chunk:
+                        return
+                    body += chunk
+                if unit != self.unit:
+                    pdu = bytes([body[0] | 0x80, 0x0B])
+                elif body[0] == 3:
+                    addr, count = struct.unpack(">HH", body[1:5])
+                    regs = b"".join(struct.pack(">H", addr + i) for i in range(count))
+                    pdu = bytes([3, len(regs)]) + regs
+                else:
+                    pdu = bytes([body[0] | 0x80, 0x01])
+                if self.late_first and self.served == 0:
+                    time.sleep(self.late_first)
+                self.served += 1
+                conn.sendall(struct.pack(">HHHB", txn, 0, len(pdu) + 1, unit) + pdu)
+                handled += 1
+                if self.close_after and handled >= self.close_after:
+                    return
+        except OSError:
+            return
+        finally:
+            with self.lock:
+                self.active -= 1
+            try:
+                conn.close()
+            except OSError:
+                pass
+
+    def stop(self):
+        self.running = False
+        self.sock.close()
+
+
+def test_tcp_field_quirks():
+    section("7. TCP gateways with field quirks")
+
+    gw = _RawGateway(close_after=1)
+    master = ModbusMaster(TcpTransport("127.0.0.1", gw.port, timeout=1.0),
+                          unit=7, timeout=1.0, retries=1)
+    try:
+        first = master.read_holding_registers(10, 2)
+        time.sleep(0.1)
+        second = master.read_holding_registers(20, 2)
+        check("a gateway that drops the connection is reconnected",
+              first == [10, 11] and second == [20, 21], (first, second))
+    except Exception as exc:  # noqa: BLE001
+        check("a gateway that drops the connection is reconnected", False, exc)
+    finally:
+        master.close()
+        gw.stop()
+
+    gw = _RawGateway(late_first=0.6)
+    master = ModbusMaster(TcpTransport("127.0.0.1", gw.port, timeout=0.3),
+                          unit=7, timeout=0.3, retries=0)
+    try:
+        try:
+            master.read_holding_registers(100, 1)
+        except Exception:  # noqa: BLE001 - expected: the first reply is late
+            pass
+        time.sleep(0.5)
+        value = master.read_holding_registers(200, 1)
+        check("a late reply is never taken as the next answer", value == [200], value)
+    except Exception as exc:  # noqa: BLE001
+        check("a late reply is never taken as the next answer", False, exc)
+    finally:
+        master.close()
+        gw.stop()
+
+    gw = _RawGateway(unit=42, max_clients=1)
+    master = ModbusMaster(TcpTransport("127.0.0.1", gw.port, timeout=0.5),
+                          unit=1, timeout=0.5, retries=0)
+    try:
+        master.read_holding_registers(0, 1, unit=42)   # hold the one slot
+        found = [r["unit"] for r in master.scan(units=range(30, 50), timeout=0.3)
+                 if r["online"]]
+        check("a one-client gateway still finds its unit in a sweep",
+              found == [42], found)
+    finally:
+        master.close()
+        gw.stop()
+
+
 def main():
     started = time.time()
     test_codec()
@@ -295,6 +432,7 @@ def main():
     test_tcp()
     test_rtu()
     test_pymodbus_server()
+    test_tcp_field_quirks()
     elapsed = time.time() - started
     print(f"\n{PASS} passed, {FAIL} failed  ({elapsed:.1f}s)")
     if FAILURES:

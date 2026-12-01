@@ -696,6 +696,50 @@ def test_batch_sizing_follows_the_apdu():
 
 
 
+def test_routed_controllers_load_their_own_points():
+    print("== controllers behind a router load their own points ==")
+    sim = BacnetSimulator(port=47864, router_net=100)
+    sim.start()
+    time.sleep(0.3)
+    server.ip_client.demo_target = False
+    addr = ("127.0.0.1", 47864)
+    try:
+        found = server.ip_client.who_is(targets=[addr], timeout=1.2,
+                                        unicast_only=True)
+        ids = {d["device_instance"] for d in found}
+        check("Who-Is through the router finds the ARCNET controllers",
+              {7001, 7002, 7003} <= ids, sorted(ids))
+        names = {}
+        for inst in (7001, 7002, 7003):
+            server.CACHE.clear()
+            data = server.load_device(addr, inst, refresh=True)
+            dev = [o for o in data["objects"] if o["type"] == 8]
+            points = [o for o in data["objects"] if o["type"] != 8]
+            names[inst] = dev[0]["name"] if dev else None
+            check(f"{inst}: points load through the router", len(points) > 0,
+                  len(points))
+            check(f"{inst}: its own device object is in its list",
+                  any(o["instance"] == inst for o in dev),
+                  [o["instance"] for o in dev])
+            check(f"{inst}: live values came back",
+                  any(o.get("present_value") is not None for o in points))
+        check("each routed controller reports its own name",
+              len(set(names.values())) == 3, names)
+
+        # A write to one routed controller must not reach a neighbour.
+        before = server.link_read(addr, 1, 1, 85, device=7001)
+        server.link_write(addr, 1, 1, 85, 42.0, priority=8, device=7002)
+        check("write lands on the addressed routed controller",
+              server.link_read(addr, 1, 1, 85, device=7002) == 42.0)
+        after = server.link_read(addr, 1, 1, 85, device=7001)
+        check("the neighbouring controller is untouched",
+              abs(after - before) < 3.0, (before, after))
+        server.link_write(addr, 1, 1, 85, None, priority=8, device=7002)
+    finally:
+        server.CACHE.clear()
+        sim.stop()
+
+
 def main():
     test_all_nine_types()
     test_writes_to_every_commandable_type()
@@ -715,6 +759,7 @@ def main():
     test_written_badge_tracks_operator_writes()
     test_disk_cache_round_trip()
     test_batch_sizing_follows_the_apdu()
+    test_routed_controllers_load_their_own_points()
     print(f"\n{PASS} passed, {FAIL} failed")
     return 1 if FAIL else 0
 

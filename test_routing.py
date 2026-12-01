@@ -428,6 +428,7 @@ class FakeAlcRouter:
         self.dropped = 0
         self.peak = 0
         self.bare_for_vav = 0
+        self.offline = set()        # instances that answer Who-Is but not reads
         self.lock = threading.Lock()
         self._running = True
         threading.Thread(target=self._loop, daemon=True).start()
@@ -488,6 +489,9 @@ class FakeAlcRouter:
                         if wanted(inst):
                             self.sock.sendto(bvlc(0x0A, self._iam(inst, mac)), addr)
                 continue
+            if (info["dnet"] == self.NET and info["dadr"]
+                    and by_mac.get(info["dadr"][0]) in self.offline):
+                continue                  # an offline VAV answers nothing
             if apdu[0] == 0x00 and len(apdu) >= 4 and apdu[3] == 0x0E:
                 # No ReadPropertyMultiple here: Reject, unrecognized-service.
                 frame = bytes([0x01, 0x00]) + bytes([0x60, apdu[2], 9])
@@ -512,7 +516,7 @@ class FakeAlcRouter:
             if info["dnet"] != self.NET or not info["dadr"]:
                 continue
             target = by_mac.get(info["dadr"][0])
-            if target is None or target != instance:
+            if target is None or target != instance or target in self.offline:
                 continue
             with self.lock:
                 if self.in_flight >= self.buffers:
@@ -564,6 +568,41 @@ def test_alc_router_all_vavs_readable():
               router.bare_for_vav)
         check("the router was never flooded past its buffers",
               router.dropped == 0, f"dropped={router.dropped} peak={router.peak}")
+    finally:
+        client.close()
+        router.close()
+
+
+def test_dead_vavs_do_not_starve_live_ones():
+    print("\n-- two dead VAVs on the trunk must not block the three live ones --")
+    from concurrent.futures import ThreadPoolExecutor
+    router = FakeAlcRouter(delay=0.2, buffers=2)
+    router.offline = {240671, 240672}
+    client = bc.BacnetClient(port=0, timeout=1.0, demo_target=False)
+    addr = ("127.0.0.1", router.port)
+    try:
+        client.who_is(targets=[addr], timeout=1.0, unicast_only=True)
+
+        def read(inst):
+            started = time.time()
+            try:
+                value = client.read_property(addr, 8, inst, 77, retries=1, device=inst)
+            except Exception as exc:  # noqa: BLE001
+                value = exc
+            return inst, value, time.time() - started
+
+        # Each dead VAV gets several reads queued, the way a scan's fallback
+        # would; the live VAVs' reads are issued alongside them.
+        work = [240671, 240672] * 4 + [240668, 240669, 240670]
+        with ThreadPoolExecutor(max_workers=len(work)) as pool:
+            results = list(pool.map(read, work))
+        live = [r for r in results if r[0] in (240668, 240669, 240670)]
+        check("every live VAV is read", all(r[1] == f"device{r[0]}" for r in live),
+              [(r[0], r[1]) for r in live])
+        slowest = max(r[2] for r in live)
+        print(f"    slowest live read {slowest:.2f}s")
+        check("live VAVs are not held up behind the dead ones",
+              slowest < 7.5, f"{slowest:.1f}s")
     finally:
         client.close()
         router.close()
@@ -666,6 +705,7 @@ if __name__ == "__main__":
     test_zero_length_dadr_encoding()
     test_arcnet_simulator_router()
     test_alc_router_all_vavs_readable()
+    test_dead_vavs_do_not_starve_live_ones()
     test_alc_router_locate_without_scan()
     test_late_reply_is_accepted()
     print(f"\n{PASS} passed, {FAIL} failed")

@@ -418,6 +418,7 @@ class BacnetClient:
         self._attempts: dict[tuple, list] = {}
         self._route_lock = threading.Lock()
         self._gates: dict = {}
+        self._suspects: dict = {}
         self._gate_lock = threading.Lock()
         # Counts every BVLC frame the socket receives, whether or not it is a
         # reply to anything.  This is what separates "the network is silent"
@@ -931,6 +932,8 @@ class BacnetClient:
             self._iams.append(record)
         route_info = dict(info or {})
         route_info["device_instance"] = instance
+        route_info["max_apdu"] = max_apdu
+        route_info["segmentation"] = segmentation
         self._learn_route(addr, route_info, via, local_port)
 
     # ------------------------------------------------------------------
@@ -958,7 +961,9 @@ class BacnetClient:
         key = (addr[0], int(addr[1]), int(info.get("device_instance") or 0))
         entry = {"snet": info.get("snet"), "sadr": info.get("sadr"),
                  "via": tuple(via) if via else None,
-                 "local_port": local_port, "seen": time.time()}
+                 "local_port": local_port, "seen": time.time(),
+                 "max_apdu": info.get("max_apdu"),
+                 "segmentation": info.get("segmentation")}
         with self._route_lock:
             previous = self._routes.get(key) or self._routes.get(key[:2])
             if previous and previous.get("local_port") and not local_port:
@@ -1024,7 +1029,23 @@ class BacnetClient:
             if entry is not None:
                 return dict(entry)
         matches = self._routes_for_address(address)
+        if device is None:
+            # No instance given means "whatever lives at this address".  Behind
+            # a router that is the router's own device, never whichever VAV
+            # happened to answer Who-Is last -- picking the newest route here
+            # sent unqualified reads (and writes) to a random device on the
+            # trunk.
+            local = [entry for _key, entry in matches
+                     if entry.get("snet") is None]
+            if local:
+                return dict(local[0])
         return dict(matches[0][1]) if matches else {}
+
+    def max_apdu_for(self, address, device=None):
+        """Max-APDU the device announced in its I-Am, or None if unknown."""
+        route = self.route_for(address, device)
+        value = route.get("max_apdu")
+        return int(value) if isinstance(value, int) and value > 0 else None
 
     def _send_plan(self, address, device=None, include_direct: bool = False) -> tuple:
         """Ordered list of ``(socket, destination, npdu_kwargs)`` to try.
@@ -1154,25 +1175,61 @@ class BacnetClient:
     ROUTED_DEVICE_CONCURRENCY = 1
     ROUTER_CONCURRENCY = 2
 
-    def _gates_for(self, address, route) -> list:
-        """Semaphores that throttle confirmed requests to one routed device."""
+    # A routed device that has just timed out is probably offline.  Its
+    # requests still go out (it may come back), but through a single slot of
+    # their own, so a handful of dead VAVs on a trunk can never occupy every
+    # router slot and starve the healthy controllers beside them.
+    SUSPECT_SECONDS = 60.0
+
+    def _device_key(self, address, route):
         try:
             base = (str(address[0]), int(address[1]))
         except (TypeError, IndexError, ValueError):
-            return []
-        device_key = base + (route.get("snet"), bytes(route.get("sadr") or b""))
+            return None
+        return base + (route.get("snet"), bytes(route.get("sadr") or b""))
+
+    def _mark_suspect(self, address, route, suspect: bool) -> None:
+        key = self._device_key(address, route)
+        if key is None:
+            return
         with self._gate_lock:
-            router = self._gates.get(base)
-            if router is None:
-                router = self._gates[base] = threading.BoundedSemaphore(
-                    self.ROUTER_CONCURRENCY)
-            device = self._gates.get(device_key)
-            if device is None:
-                device = self._gates[device_key] = threading.BoundedSemaphore(
+            if suspect:
+                self._suspects[key] = time.time() + self.SUSPECT_SECONDS
+            else:
+                self._suspects.pop(key, None)
+
+    def _device_gate(self, address, route):
+        """The per-device semaphore for a routed device (None if unknown)."""
+        device_key = self._device_key(address, route)
+        if device_key is None:
+            return None
+        with self._gate_lock:
+            gate = self._gates.get(device_key)
+            if gate is None:
+                gate = self._gates[device_key] = threading.BoundedSemaphore(
                     self.ROUTED_DEVICE_CONCURRENCY)
-        # Device first, then router: a request never holds a router slot while
-        # it queues behind another request to the same device.
-        return [device, router]
+            return gate
+
+    def _router_gate(self, address, route):
+        """The router slot this request should use, decided *now*.
+
+        Chosen only once the request is at the head of its device's queue: a
+        device that timed out while this request was waiting has become a
+        suspect in the meantime, and its request must go to the suspect slot,
+        not take a slot the healthy devices need.
+        """
+        device_key = self._device_key(address, route)
+        if device_key is None:
+            return None
+        base = device_key[:2]
+        with self._gate_lock:
+            suspect = self._suspects.get(device_key, 0) > time.time()
+            router_key = base + ("suspect",) if suspect else base
+            gate = self._gates.get(router_key)
+            if gate is None:
+                gate = self._gates[router_key] = threading.BoundedSemaphore(
+                    1 if suspect else self.ROUTER_CONCURRENCY)
+            return gate
 
     def has_route(self, address, device) -> bool:
         """Has this exact device announced how to reach it (an I-Am)?"""
@@ -1250,20 +1307,30 @@ class BacnetClient:
         """
         route = self.route_for(address, device)
         routed = route.get("snet") is not None and bool(route.get("sadr"))
-        gates: list = []
         if routed:
             timeout = max(float(timeout), self.ROUTED_MIN_TIMEOUT)
-            gates = self._gates_for(address, route)
         held = []
         try:
-            for gate in gates:
-                # Bounded: a wedged request must never block every later read
-                # of the device.  Past the bound we send anyway.
-                if gate.acquire(timeout=max(15.0, timeout * 4)):
-                    held.append(gate)
-            return self._transact_once(build_apdu, address, timeout, retries,
-                                       label, segment_parser, device)
+            if routed:
+                # Device first, then router: a request never holds a router
+                # slot while it queues behind another request to the same
+                # device.  Each wait is bounded -- a wedged request must never
+                # block every later read -- and past the bound we send anyway.
+                bound = max(15.0, timeout * 4)
+                for pick in (self._device_gate, self._router_gate):
+                    gate = pick(address, route)
+                    if gate is not None and gate.acquire(timeout=bound):
+                        held.append(gate)
+            result = self._transact_once(build_apdu, address, timeout, retries,
+                                         label, segment_parser, device)
+            if routed:
+                self._mark_suspect(address, route, False)
+            return result
         except BacnetError as exc:
+            if routed:
+                # Any answer (even an Error) proves the device is alive.
+                self._mark_suspect(address, route,
+                                   isinstance(exc, BacnetTimeout))
             if (_located or device is None or not self._locatable(exc)
                     or self.has_route(address, device)):
                 raise
@@ -1515,9 +1582,9 @@ class BacnetClient:
             mac_text = (" MAC %s" % mac.hex()) if isinstance(mac, (bytes, bytearray)) else ""
             return ("This device sits on BACnet network %s%s behind a router at "
                     "%s:%s. It answered Who-Is, but did not answer the routed "
-                    "read in time. The segment behind the router may be busy "
-                    "or the device may be offline or still booting -- press "
-                    "Try again or Diagnose." % (route["snet"], mac_text,
+                    "read in time. The device may be offline or still booting, "
+                    "or the segment behind the router busy. Retry it, or open "
+                    "it and press Diagnose." % (route["snet"], mac_text,
                                                 address[0], address[1]))
         if attempts:
             tried = ", ".join(sorted({a["strategy"] for a in attempts}))
@@ -1875,18 +1942,34 @@ class BacnetClient:
     # ReadProperty
     # ------------------------------------------------------------------
     def _next_invoke(self) -> int:
-        with self._pending_lock:
-            for _ in range(255):
-                self._invoke = (self._invoke % 255) + 1
-                if self._invoke not in self._pending:
-                    return self._invoke
-        return random.randint(1, 255)
+        # Invoke IDs are one octet.  Handing out one that is still pending
+        # would let a reply complete the wrong request, so when every ID is in
+        # use (a very large parallel load) wait briefly for one to free up.
+        deadline = time.time() + 2.0
+        while True:
+            with self._pending_lock:
+                for _ in range(255):
+                    self._invoke = (self._invoke % 255) + 1
+                    if self._invoke not in self._pending:
+                        # Reserve it now: two threads must never be handed the
+                        # same ID between choosing it and registering a slot.
+                        self._pending[self._invoke] = {
+                            "event": threading.Event(), "value": None,
+                            "error": None}
+                        return self._invoke
+            if time.time() >= deadline:
+                return random.randint(1, 255)
+            time.sleep(0.01)
 
     def read_property(self, address: tuple, obj_type: int, instance: int,
                       prop_id: int, array_index: Optional[int] = None,
                       timeout: Optional[float] = None, retries: int = 1,
                       device: Optional[int] = None):
         timeout = self.timeout if timeout is None else timeout
+        if device is None and obj_type == 8:
+            # A read of a Device object names its own controller.  Using it
+            # keeps the request on the right route behind a shared router.
+            device = instance
 
         def build(invoke):
             apdu = bytes([0x00, 0x05, invoke, 0x0C])  # Confirmed-Request, ReadProperty
@@ -1914,6 +1997,10 @@ class BacnetClient:
         required to implement RPM.
         """
         timeout = self.timeout if timeout is None else timeout
+        if device is None:
+            dev_objs = {inst for obj_type, inst, _props in specs if obj_type == 8}
+            if len(dev_objs) == 1:
+                device = dev_objs.pop()
 
         result = self._transact(
             lambda invoke: encode_rpm(invoke, specs), address, timeout, retries,
@@ -1949,6 +2036,8 @@ class BacnetClient:
                        device: Optional[int] = None):
         """Write a property.  ``value=None`` relinquishes the priority slot."""
         timeout = self.timeout if timeout is None else timeout
+        if device is None and obj_type == 8:
+            device = instance
 
         def build(invoke):
             apdu = bytes([0x00, 0x05, invoke, 0x0F])
