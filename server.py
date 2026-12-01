@@ -23,7 +23,7 @@ import inventory as inv
 import settings
 
 APP_NAME = "bacpro"
-APP_VERSION = "1.8.3"
+APP_VERSION = "1.8.4"
 
 
 def _data_dir() -> str:
@@ -169,6 +169,26 @@ def start_port_watch(interval: float = 3.0) -> None:
     thread = threading.Thread(target=loop, name="bacpro-port-watch", daemon=True)
     _PORT_WATCH["thread"] = thread
     thread.start()
+
+
+def _port_sharers() -> list:
+    """Other programs bound to UDP 47808 on this PC while bacpro also is.
+
+    bacpro can hold 0.0.0.0:47808 while a BMS server holds <IP>:47808; both
+    work, but replies a controller sends to 47808 reach the server, not us.
+    Cached for 30 s: listing sockets is not free.
+    """
+    now = time.time()
+    cached = PORT_STATE.get("sharers")
+    if cached is not None and now - PORT_STATE.get("sharers_at", 0) < 30:
+        return cached
+    try:
+        owners = netinfo.udp_port_owners(ip_client.port)
+    except Exception:  # noqa: BLE001
+        owners = []
+    PORT_STATE["sharers"] = owners
+    PORT_STATE["sharers_at"] = now
+    return owners
 
 
 def _port_warning():
@@ -744,6 +764,36 @@ def _answers_at_all(address, obj_type, instance, prop, index=None,
         return True
 
 
+def _rpm_dropped(address, kind, addr, key, obj_type, instance, prop, index,
+                 timeout, device):
+    """After one silent ReadPropertyMultiple: is RPM being *ignored*?
+
+    Some devices -- Carel pCOWeb cards are the common one -- neither answer
+    nor reject ReadPropertyMultiple; they just drop it.  Retrying RPM then
+    burned the whole time budget (a device summary gave up after 4 s and the
+    controller was reported unreadable, although a plain ReadProperty answers
+    in milliseconds).  So after the first silent RPM, ask one plain read:
+
+    * it answers -> the device is alive and ignores RPM: demote it to single
+      reads now (returns ``"dropped"``);
+    * it does not -> the device is silent: stop (returns ``"silent"``).
+
+    Devices behind a router are left to the normal retry: on a busy token bus
+    a slow RPM is congestion, not a missing service, and demoting a VAV that
+    does support RPM would make every point load slower.
+    """
+    if kind == "ip" and device is not None and ip_client.is_routed(addr, device):
+        # Behind a router, only use the probe to stop early on an offline
+        # device; an answer just means "slow", so RPM is retried as usual.
+        if _answers_at_all(address, obj_type, instance, prop, index, timeout, device):
+            return None
+        return "silent"
+    if _answers_at_all(address, obj_type, instance, prop, index, timeout, device):
+        RPM_UNSUPPORTED.add(key)
+        return "dropped"
+    return "silent"
+
+
 def read_props(address, obj_type, obj_instance, props, timeout=None,
                device=None) -> dict:
     """Read several properties of one object, RPM first and ReadProperty second.
@@ -765,6 +815,7 @@ def read_props(address, obj_type, obj_instance, props, timeout=None,
     if timeout is None:
         timeout = inv.timeout_for(key, 1.5)
     wanted = [p if isinstance(p, (tuple, list)) else (p, None) for p in props]
+    alive = False
 
     if key not in RPM_UNSUPPORTED:
         for attempt in range(2):
@@ -784,6 +835,16 @@ def read_props(address, obj_type, obj_instance, props, timeout=None,
                     return values
                 break
             except BacnetTimeout:
+                if attempt == 0 and wanted:
+                    verdict = _rpm_dropped(address, kind, addr, key, obj_type,
+                                           obj_instance, wanted[0][0],
+                                           wanted[0][1], timeout, device)
+                    if verdict == "silent":
+                        return {pid if index is None else (pid, index): None
+                                for pid, index in wanted}
+                    if verdict == "dropped":
+                        alive = True
+                        break
                 if attempt == 1:
                     break              # fall through, keep RPM on
             except Exception as exc:   # noqa: BLE001 - Reject/Abort/Error
@@ -794,7 +855,7 @@ def read_props(address, obj_type, obj_instance, props, timeout=None,
     # Before fanning out one read per property, make sure the device answers
     # at all.  For a device without RPM this costs one extra round trip; for
     # one that is offline it saves a timeout per property.
-    if wanted and len(wanted) > 1 and not _answers_at_all(
+    if not alive and wanted and len(wanted) > 1 and not _answers_at_all(
             address, obj_type, obj_instance, wanted[0][0], wanted[0][1],
             timeout, device):
         return {pid if index is None else (pid, index): None
@@ -852,6 +913,21 @@ def read_many(address, specs, timeout=None, device=None) -> dict:
                                   device=device)
                 break
             except BacnetTimeout:
+                if attempt == 0 and len(specs) <= 8 and specs[0][2]:
+                    # A small request that went unanswered: either the device
+                    # ignores RPM or it is offline.  One plain read tells which
+                    # (see _rpm_dropped).  Wide requests are left to the
+                    # halving below -- their silence is usually an oversized
+                    # reply, not a missing service.
+                    first = specs[0][2][0]
+                    pid, index = (first if isinstance(first, (tuple, list))
+                                  else (first, None))
+                    verdict = _rpm_dropped(address, kind, addr, key, specs[0][0],
+                                           specs[0][1], pid, index, timeout, device)
+                    if verdict == "silent":
+                        return out
+                    if verdict == "dropped":
+                        break
                 if attempt == 1:
                     # Two timeouts on a wide request usually means the reply
                     # did not fit the device's APDU and was dropped rather than
@@ -1062,6 +1138,16 @@ def _unreachable_detail(address, device=None) -> str:
     if kind != "ip":
         return "The MS/TP bus did not answer the read."
     try:
+        sharing = _port_sharers()
+        if (sharing and not ip_client.is_routed(addr, device)
+                and not ip_client.route_for(addr, device).get("via")):
+            names = ", ".join(sorted({o["name"] for o in sharing}))
+            return (f"Answered Who-Is but not any read. This PC also runs {names}, "
+                    f"which owns UDP 47808 here. Some controllers always send their "
+                    f"reply to port 47808 rather than to the port the request came "
+                    f"from, so on this PC their replies go to {names} instead of "
+                    f"bacpro. bacpro also asked from its own port and got no answer. "
+                    f"Read this controller from another PC, or check it in {names}.")
         return ip_client.explain(addr, device)
     except Exception:  # noqa: BLE001 - never let diagnostics break a scan
         return ("Answered Who-Is but did not answer ReadProperty. Usually a "
@@ -1100,7 +1186,9 @@ def read_device_summary(address, iam: dict) -> dict:
     # "unreadable" whenever the scan read the whole trunk at once.
     routed = iam.get("snet") is not None or (
         kind == "ip" and ip_client.is_routed(addr, inst))
-    bound = 15.0 if routed else 4.0
+    # Non-routed: one RPM timeout, one plain read to tell "ignores RPM" from
+    # "offline", then the single reads -- comfortably inside eight seconds.
+    bound = 15.0 if routed else 8.0
     try:
         read = EXECUTOR.submit(read_props, address, 8, inst,
                                list(props.values()), None, device=inst).result(timeout=bound)
@@ -1474,6 +1562,14 @@ def _batches(items, size: int):
 
 def _walk_device(address, kind: str, addr: str, inst: int) -> dict:
     """Read a device's whole object list and every object's metadata + value."""
+    # One small RPM first.  It costs a single round trip on a normal device,
+    # and it is how a device that silently ignores RPM (a Carel pCOWeb, for
+    # one) is recognised in seconds -- otherwise the first wide metadata batch
+    # would discover it only after a long chain of halvings and timeouts.
+    try:
+        read_props(address, 8, inst, [PROPERTIES["object-name"]], device=inst)
+    except Exception:  # noqa: BLE001 - the walk below reports real failures
+        pass
     # Read the count first: it is one cheap request and it tells us whether a
     # whole-array read is even worth attempting.  On a small device the indexed
     # path is a single batch anyway; on a large one the whole array turns ~94

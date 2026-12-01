@@ -773,6 +773,9 @@ class BacnetSimulator:
             # A routed request that names no reachable device is dropped, just
             # as a real router would.  A local request is unscoped (owner None).
             return
+        if getattr(self, "drop_rpm", False):
+            # Some devices (Carel pCOWeb) neither answer nor reject RPM.
+            return
         if self.refuse_rpm:
             self._send_reject(invoke, 0x0E, addr, reason=9)   # unrecognized-service
             return

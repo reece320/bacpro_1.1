@@ -14,7 +14,7 @@
 ; ===========================================================================
 
 #define AppName        "bacpro"
-#define AppVersion     "1.8.3"
+#define AppVersion     "1.8.4"
 #define AppPublisher   "bacpro"
 #define AppExe         "bacpro.exe"
 #define AppId          "{{8F2A6C41-5B7E-4E2A-9C1D-3B7A0F5E6D21}"

@@ -740,6 +740,62 @@ def test_routed_controllers_load_their_own_points():
         sim.stop()
 
 
+def test_device_that_ignores_rpm():
+    print("== a device that silently ignores ReadPropertyMultiple (pCOWeb) ==")
+    sim = BacnetSimulator(port=47865)
+    sim.drop_rpm = True
+    sim.start()
+    time.sleep(0.3)
+    server.ip_client.demo_target = False
+    addr = ("127.0.0.1", 47865)
+    try:
+        found = server.ip_client.who_is(targets=[addr], timeout=1.0, unicast_only=True)
+        iam = next((d for d in found if d["device_instance"] == 1001), None)
+        check("it answers Who-Is", iam is not None)
+        if iam is None:
+            return
+        started = time.time()
+        summary = server.read_device_summary(addr, iam)
+        took = time.time() - started
+        check("its device summary reads", summary["status"] == "identified",
+              summary.get("detail"))
+        check("well inside the scan's time limit", took < 6.0, f"{took:.1f}s")
+        server.CACHE.clear()
+        started = time.time()
+        data = server.load_device(addr, 1001, refresh=True)
+        took = time.time() - started
+        points = [o for o in data["objects"] if o["type"] != 8]
+        check("its points load", len(points) > 0, len(points))
+        check("with live values",
+              any(o.get("present_value") is not None for o in points))
+        check("the point load is quick", took < 15.0, f"{took:.1f}s")
+    finally:
+        server.CACHE.clear()
+        server.RPM_UNSUPPORTED.clear()
+        sim.stop()
+
+
+def test_ignores_rpm_opened_without_scan():
+    print("== the same device opened from the inventory, before any scan ==")
+    sim = BacnetSimulator(port=47866)
+    sim.drop_rpm = True
+    sim.start()
+    time.sleep(0.3)
+    addr = ("127.0.0.1", 47866)
+    try:
+        server.CACHE.clear()
+        started = time.time()
+        data = server.load_device(addr, 1001, refresh=True)
+        took = time.time() - started
+        points = [o for o in data["objects"] if o["type"] != 8]
+        check("points load without a scan", len(points) > 0, len(points))
+        check("quickly", took < 15.0, f"{took:.1f}s")
+    finally:
+        server.CACHE.clear()
+        server.RPM_UNSUPPORTED.clear()
+        sim.stop()
+
+
 def main():
     test_all_nine_types()
     test_writes_to_every_commandable_type()
@@ -760,6 +816,8 @@ def main():
     test_disk_cache_round_trip()
     test_batch_sizing_follows_the_apdu()
     test_routed_controllers_load_their_own_points()
+    test_device_that_ignores_rpm()
+    test_ignores_rpm_opened_without_scan()
     print(f"\n{PASS} passed, {FAIL} failed")
     return 1 if FAIL else 0
 

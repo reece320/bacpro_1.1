@@ -553,6 +553,16 @@
         if (state.view === "devices" && !state.selected) {
           renderMain();
         }
+        // One automatic second chance for controllers that missed the scan.
+        // A busy trunk or a controller mid-reboot usually answers a few
+        // seconds later; doing it here saves the operator pressing Retry.
+        // It runs after the scan has finished, so it never delays results.
+        const missed = retryable().filter((d) => d.status !== "silent").length;
+        if (!payload.cancelled && payload.phase !== "failed" && missed &&
+            missed <= 50 && state.autoRetriedScan !== id) {
+          state.autoRetriedScan = id;
+          setTimeout(() => retryUnreadable(null, { auto: true }), 1500);
+        }
       }
     } catch (err) {
       if (state.scanTimer) clearInterval(state.scanTimer);
@@ -864,7 +874,8 @@ async function diagnoseDevice() {
   out.innerHTML = '<p class="diag-note">Trying every route to ' +
     esc(device.address) + "\u2026</p>";
   try {
-    const url = "/api/diagnose?address=" + encodeURIComponent(device.address) +
+    const url = "/api/diagnose?address=" +
+      encodeURIComponent(`${device.address}:${device.port || 47808}`) +
       "&instance=" + encodeURIComponent(device.instance);
     const res = await fetch(url);
     const data = await res.json();
@@ -889,9 +900,16 @@ async function diagnoseDevice() {
       "</tr></thead><tbody>" + rows + "</tbody></table></div>" +
       (data.working
         ? '<p class="diag-note ok">Working route: <b>' + esc(data.working) +
-          "</b>. bacpro will use this from now on.</p>"
+          "</b>. bacpro will use this from now on \u2014 loading the controller\u2026</p>"
         : '<p class="diag-note bad">No route answered. ' +
           esc(diagAdvice(data)) + "</p>");
+    if (data.working && state.selected === sel) {
+      // The device answers: load it now instead of leaving the operator on a
+      // "Could not load device" page with a working route in front of them.
+      setTimeout(() => {
+        if (state.selected === sel) loadDevice(true);
+      }, 600);
+    }
   } catch (err) {
     out.innerHTML = '<p class="diag-note bad">' + esc(err.message) + "</p>";
   }
@@ -938,6 +956,13 @@ async function loadDevice(refresh) {
       const data = await api("/api/device?" + params.toString());
       if (seq !== loadSeq) return;   // superseded by a newer request
       state.data = data;
+      // It answered, so it is no longer "unreadable": update the scan row so
+      // the summary, the sidebar and the Retry count agree with what is shown.
+      const dev = state.selected && state.selected.device;
+      if (dev && ["unreadable", "refused", "silent"].includes(dev.status)) {
+        dev.status = "identified";
+        dev.detail = null;
+      }
       recordHistory(data.objects || []);
       state.lastUpdated = new Date();
       $("#statusUpdated").textContent =
@@ -1423,12 +1448,21 @@ async function loadDevice(refresh) {
       ["unreadable", "refused", "silent"].includes(d.status));
   }
 
-  async function retryUnreadable(button) {
-    const targets = retryable();
+  async function retryUnreadable(button, options) {
+    const auto = !!(options && options.auto);
+    if (state.retrying) return;
+    // The automatic pass only re-asks controllers that answered Who-Is this
+    // scan; "silent" ones (known from an earlier scan) wait for the button.
+    const targets = retryable().filter((d) => !auto || d.status !== "silent");
     if (!targets.length) return;
-    button.disabled = true;
-    button.innerHTML = `${icon("refresh")} Retrying ${targets.length}\u2026`;
-    toast(`Reading ${targets.length} controller${targets.length === 1 ? "" : "s"} again\u2026`,
+    state.retrying = true;
+    button = button || $("#sumRetry");
+    if (button) {
+      button.disabled = true;
+      button.innerHTML = `${icon("refresh")} Retrying ${targets.length}\u2026`;
+    }
+    toast(`${auto ? "Automatically reading" : "Reading"} ${targets.length} ` +
+      `unreadable controller${targets.length === 1 ? "" : "s"} again\u2026`,
       "info", 2000);
     try {
       const data = await postJson("/api/devices/recheck", { devices: targets });
@@ -1447,6 +1481,7 @@ async function loadDevice(refresh) {
     } catch (err) {
       toast(`Retry failed: ${err.message}`, "error");
     }
+    state.retrying = false;
     // Keep the sidebar's found / read / timeouts counters in step.
     if (state.scan) {
       const counts = Object.assign({}, state.scan.counts || {});

@@ -448,6 +448,29 @@ single-shot tool misses.
 > falls back to an ephemeral port rather than pretending the network is empty — but in
 > that state only directed/unicast targets will answer.
 
+### Devices that ignore ReadPropertyMultiple, and automatic second chances (1.8.4)
+
+Field report: after 1.8.3, 115 of 116 controllers on the site read; the last, a Carel
+pCOWeb card (vendor 77), stayed *Unreadable*, although Diagnose reached it in 9 ms.
+
+pCOWeb cards neither answer nor reject ReadPropertyMultiple; they drop it. bacpro retried
+the RPM, which used up the scan's time limit before the plain reads that pCOWeb does answer
+were ever tried. Now, after one silent RPM, bacpro sends one plain ReadProperty. If it
+answers, the device is switched to single reads at once; if not, the device is offline and
+bacpro stops instead of waiting out more timeouts. A device load also starts with one small
+RPM, so a pCOWeb opened before any scan is recognised in seconds.
+
+* Controllers that miss a scan's read are retried once automatically after it finishes.
+* When Diagnose finds a working route, the controller loads immediately.
+* An offline controller behind a router is given up on after one timeout plus one plain read,
+  not three timeouts, so a trunk with dead VAVs finishes scanning sooner.
+* If another program on this PC owns UDP 47808, a direct controller that never answers is
+  explained in those terms.
+* `tools/ui_check.js` walks every view and action in a real browser (scan, device page,
+  filters, sort, search, writes to analog, binary and value points, priority, relinquish,
+  exports, alarms, commands, network, settings, Modbus master and simulator, MS/TP tab) and
+  fails on any page error or failed API call.
+
 ### Running bacpro on the BMS server itself (1.8.3)
 
 Field report: on a WebCTRL Premium Server (192.168.168.80), controllers on an ARCNET trunk
