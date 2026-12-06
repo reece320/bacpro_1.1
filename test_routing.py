@@ -649,7 +649,10 @@ def test_requests_never_borrow_another_controllers_route():
     addr = ("127.0.0.1", router.port)
     try:
         client.who_is(targets=[addr], timeout=1.0, unicast_only=True)
-        vav = client._routes_for_address(addr)[0][0][2]
+        # A controller behind the router (not "the newest route": on Windows
+        # several I-Ams can share a timestamp, so that may be the router).
+        vav = next(k[2] for k, e in client._routes_for_address(addr)
+                   if e.get("snet") is not None)
         # A request with no device instance at a router address means the
         # router's own device.  It used to pin a direct route onto whichever
         # VAV had answered Who-Is last.
@@ -690,7 +693,10 @@ def test_routed_write_lands_on_its_own_controller():
     try:
         time.sleep(0.2)
         client.who_is(targets=[addr], timeout=1.2)
-        target = client._routes_for_address(addr)[0][0][2]
+        # A routed controller that has an AO 1 (the local simulator devices do
+        # not); picked explicitly rather than "newest", which ties on Windows.
+        target = next(k[2] for k, e in client._routes_for_address(addr)
+                      if e.get("snet") is not None)
         client.read_property(addr, 1, 1, 85)          # no instance: local device
         client.write_property(addr, 1, 1, 85, 66.5, priority=8, device=target)
 
