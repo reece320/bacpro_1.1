@@ -23,7 +23,7 @@ import inventory as inv
 import settings
 
 APP_NAME = "bacpro"
-APP_VERSION = "1.8.4"
+APP_VERSION = "1.8.5"
 
 
 def _data_dir() -> str:
@@ -774,8 +774,13 @@ def _rpm_dropped(address, kind, addr, key, obj_type, instance, prop, index,
     controller was reported unreadable, although a plain ReadProperty answers
     in milliseconds).  So after the first silent RPM, ask one plain read:
 
-    * it answers -> the device is alive and ignores RPM: demote it to single
-      reads now (returns ``"dropped"``);
+    * it answers -> the device is alive.  One more one-property RPM decides
+      between "ignores RPM" and "that one reply was lost": silent again means
+      the device drops RPM, so demote it to single reads now (``"dropped"``);
+      answered means RPM works, so keep it (``None``, the caller retries).
+      Demoting on a single silent request used to switch an RPM-capable
+      controller to single reads for the whole session after one lost
+      datagram -- every later point load many times slower;
     * it does not -> the device is silent: stop (returns ``"silent"``).
 
     Devices behind a router are left to the normal retry: on a busy token bus
@@ -788,10 +793,21 @@ def _rpm_dropped(address, kind, addr, key, obj_type, instance, prop, index,
         if _answers_at_all(address, obj_type, instance, prop, index, timeout, device):
             return None
         return "silent"
-    if _answers_at_all(address, obj_type, instance, prop, index, timeout, device):
+    if not _answers_at_all(address, obj_type, instance, prop, index, timeout,
+                           device):
+        return "silent"
+    try:
+        link_rpm(address, [(obj_type, instance, [(prop, index)])],
+                 timeout=timeout or 2.0, device=device)
+        return None                    # RPM answered: the first reply was lost
+    except BacnetTimeout:
         RPM_UNSUPPORTED.add(key)
         return "dropped"
-    return "silent"
+    except Exception as exc:  # noqa: BLE001 - Reject/Abort: the normal path decides
+        if _rpm_failed(key, exc):
+            RPM_UNSUPPORTED.add(key)
+            return "dropped"
+        return None
 
 
 def read_props(address, obj_type, obj_instance, props, timeout=None,

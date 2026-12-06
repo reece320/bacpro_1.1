@@ -642,6 +642,119 @@ def test_bms_host_replies_reach_bacpro():
         router.close()
 
 
+def test_requests_never_borrow_another_controllers_route():
+    print("\n-- a request is only ever addressed with its own controller's route --")
+    router = FakeAlcRouter(delay=0.05, buffers=4)
+    client = bc.BacnetClient(port=0, timeout=1.0, demo_target=False)
+    addr = ("127.0.0.1", router.port)
+    try:
+        client.who_is(targets=[addr], timeout=1.0, unicast_only=True)
+        vav = client._routes_for_address(addr)[0][0][2]
+        # A request with no device instance at a router address means the
+        # router's own device.  It used to pin a direct route onto whichever
+        # VAV had answered Who-Is last.
+        value = client.read_property(addr, 0, router.ROUTER_DEVICE, 77)
+        check("a request with no instance reaches the router's own device",
+              value == f"device{router.ROUTER_DEVICE}", value)
+        pinned = {k[2] for k, v in client._routes.items() if v.get("winner")}
+        check("its route is pinned to the router, not to a VAV",
+              vav not in pinned, pinned)
+        try:
+            value = client.read_property(addr, 8, vav, 77, device=vav)
+        except Exception as exc:  # noqa: BLE001
+            value = exc
+        check("the VAV still reads afterwards", value == f"device{vav}", value)
+
+        before = router.bare_for_vav
+        try:
+            client.read_property(addr, 2, 1, 85, device=240999)
+            refused = False
+        except bc.BacnetError as exc:
+            refused = "not been located" in str(exc)
+        check("a controller that cannot be located is refused, not guessed",
+              refused)
+        check("nothing was sent to the router on its behalf",
+              router.bare_for_vav == before, router.bare_for_vav - before)
+    finally:
+        client.close()
+        router.close()
+
+
+def test_routed_write_lands_on_its_own_controller():
+    print("\n-- a write to a routed controller changes that controller only --")
+    from bacnet.simulator import BacnetSimulator
+    sim = BacnetSimulator(port=0, router_net=100)
+    sim.start()
+    client = bc.BacnetClient(port=0, timeout=1.0, demo_target=False)
+    addr = ("127.0.0.1", sim.port)
+    try:
+        time.sleep(0.2)
+        client.who_is(targets=[addr], timeout=1.2)
+        target = client._routes_for_address(addr)[0][0][2]
+        client.read_property(addr, 1, 1, 85)          # no instance: local device
+        client.write_property(addr, 1, 1, 85, 66.5, priority=8, device=target)
+
+        def slot8(inst):
+            pts = [p for p in sim.devices[inst]["points"]
+                   if p["type"] == 1 and p["instance"] == 1]
+            return (pts[0].get("prio") or [None] * 16)[7] if pts else None
+        landed = {inst: slot8(inst) for inst in sim.devices if slot8(inst) is not None}
+        check("the write landed on the addressed controller and nowhere else",
+              list(landed) == [target], landed)
+        client.write_property(addr, 1, 1, 85, None, priority=8, device=target)
+    finally:
+        client.close()
+        sim.stop()
+
+
+def test_slow_vav_gets_each_request_once():
+    print("\n-- a slow routed controller is asked once, not twice --")
+    router = FakeAlcRouter(delay=1.6, buffers=8)
+    processed = {"n": 0}
+    original = router._delayed
+
+    def count(frame, addr):
+        processed["n"] += 1
+        return original(frame, addr)
+    router._delayed = count
+    client = bc.BacnetClient(port=0, timeout=1.0, demo_target=False)
+    addr = ("127.0.0.1", router.port)
+    try:
+        client.who_is(targets=[addr], timeout=1.0, unicast_only=True)
+        value = client.read_property(addr, 8, 240668, 77, device=240668, retries=0)
+        check("a VAV answering in 1.6 s is read", value == "device240668", value)
+        check("it processed the request exactly once", processed["n"] == 1,
+              processed["n"])
+    finally:
+        client.close()
+        router.close()
+
+
+def test_adapter_choice_for_off_subnet_hosts():
+    print("\n-- requests to another subnet leave from the adapter the OS routes by --")
+    client = bc.BacnetClient.__new__(bc.BacnetClient)
+
+    class Sock:
+        def __init__(self, ip):
+            self.ip = ip
+    client.socks = [
+        {"role": "recv", "sock": Sock("0.0.0.0")},
+        # An unconfigured second NIC sorts first, exactly as on site.
+        {"role": "send", "ip": "169.254.10.20", "netmask": "255.255.0.0",
+         "sock": Sock("169.254.10.20")},
+        {"role": "send", "ip": "192.168.168.80", "netmask": "255.255.255.0",
+         "sock": Sock("192.168.168.80")},
+    ]
+    check("an on-subnet host uses its own adapter",
+          client._sender_for("192.168.168.103").ip == "192.168.168.80")
+    client._os_source_ip = lambda host: "192.168.168.80"
+    check("an off-subnet host uses the adapter the OS routes it by",
+          client._sender_for("10.20.30.40").ip == "192.168.168.80")
+    client._os_source_ip = lambda host: None
+    check("with no usable adapter there is no guess (the receiver is used)",
+          client._sender_for("10.20.30.40") is None)
+
+
 def test_alc_router_locate_without_scan():
     print("\n-- ALC router: open a VAV that was never scanned --")
     router = FakeAlcRouter(delay=0.2, buffers=4)
@@ -741,6 +854,10 @@ if __name__ == "__main__":
     test_alc_router_all_vavs_readable()
     test_dead_vavs_do_not_starve_live_ones()
     test_bms_host_replies_reach_bacpro()
+    test_requests_never_borrow_another_controllers_route()
+    test_routed_write_lands_on_its_own_controller()
+    test_slow_vav_gets_each_request_once()
+    test_adapter_choice_for_off_subnet_hosts()
     test_alc_router_locate_without_scan()
     test_late_reply_is_accepted()
     print(f"\n{PASS} passed, {FAIL} failed")

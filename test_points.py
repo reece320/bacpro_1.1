@@ -796,6 +796,40 @@ def test_ignores_rpm_opened_without_scan():
         sim.stop()
 
 
+def test_one_lost_rpm_does_not_demote():
+    print("== one lost ReadPropertyMultiple reply does not demote an RPM device ==")
+    sim = BacnetSimulator(port=47867)
+    sim.start()
+    time.sleep(0.3)
+    client = server.ip_client
+    real_plan = client._send_plan
+    # One usable route only -- the situation on a PC that shares UDP 47808
+    # with a BMS server, where a single loss used to be enough.
+    client._send_plan = lambda a, d=None, include_direct=False: (
+        real_plan(a, d, include_direct)[0][:1], False)
+    handler = sim._handle_rpm
+    state = {"lost": 0}
+
+    def lose_one(apdu, addr, route=None):
+        if state["lost"] == 0:
+            state["lost"] += 1
+            return
+        return handler(apdu, addr, route)
+    sim._handle_rpm = lose_one
+    addr = ("127.0.0.1", 47867)
+    try:
+        client.who_is(targets=[addr], timeout=1.0, unicast_only=True)
+        values = server.read_props(addr, 8, 1001, [77, 70], device=1001)
+        check("the read still completes", values.get(77) is not None, values)
+        key = server._dev_key("ip", addr, 1001)
+        check("RPM stays enabled after one lost reply",
+              key not in server.RPM_UNSUPPORTED)
+    finally:
+        client._send_plan = real_plan
+        server.RPM_UNSUPPORTED.clear()
+        sim.stop()
+
+
 def main():
     test_all_nine_types()
     test_writes_to_every_commandable_type()
@@ -818,6 +852,7 @@ def main():
     test_routed_controllers_load_their_own_points()
     test_device_that_ignores_rpm()
     test_ignores_rpm_opened_without_scan()
+    test_one_lost_rpm_does_not_demote()
     print(f"\n{PASS} passed, {FAIL} failed")
     return 1 if FAIL else 0
 

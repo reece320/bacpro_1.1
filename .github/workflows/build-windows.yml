@@ -52,6 +52,9 @@ jobs:
           python test_modbus_api.py
           python test_discovery.py
           python test_port.py
+          python test_inventory.py
+          python test_points.py
+          python test_routing.py
 
       - name: Generate icon
         run: python tools/make_icon.py

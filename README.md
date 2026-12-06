@@ -448,6 +448,24 @@ single-shot tool misses.
 > falls back to an ephemeral port rather than pretending the network is empty — but in
 > that state only directed/unicast targets will answer.
 
+### Pre-release audit fixes (1.8.5)
+
+* **Requests only ever use their own controller's route.** When bacpro had no route for the
+  exact controller it borrowed the newest route at the same IP, which behind a router
+  belongs to a *different* controller. After one such request, reads of a VAV failed, and a
+  write meant for one routed controller could change another. A controller bacpro has no
+  I-Am for, at an address that routes to others, is now located first; if it cannot be
+  placed, the request is refused instead of guessed.
+* **One lost reply no longer switches a controller to single reads.** Before a controller is
+  marked as ignoring ReadPropertyMultiple, a second small RPM must also go unanswered.
+* **Slow routed controllers are asked once.** Routed requests use one socket, so an MS/TP or
+  ARCNET controller answering in 1-2 s no longer processes every request twice.
+* **BBMD on a BMS host.** Registration, table reads and Distribute-Broadcast leave from
+  bacpro's own adapter socket, so the BBMD's replies and forwarded broadcasts reach bacpro.
+* **Adapter choice.** Requests to another subnet leave from the adapter the operating system
+  routes them by, never from an unconfigured 169.254 adapter.
+* The Windows build now also runs the routing, point-load and inventory suites.
+
 ### Devices that ignore ReadPropertyMultiple, and automatic second chances (1.8.4)
 
 Field report: after 1.8.3, 115 of 116 controllers on the site read; the last, a Carel
