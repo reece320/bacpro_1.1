@@ -493,7 +493,7 @@ def test_refresh_is_scoped_to_the_selected_type():
 
         server.read_live_batch = spy
         try:
-            data = server.load_device(addr := ("127.0.0.1", 47863), 5005,
+            data = server.load_device(("127.0.0.1", 47863), 5005,
                                       refresh=True, only_types=[0])
         finally:
             server.read_live_batch = real

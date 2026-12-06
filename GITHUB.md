@@ -83,8 +83,8 @@ If the tab is empty or says workflows are disabled:
 |---|---|---|
 | Check out source | The repo is complete | 5 s |
 | Set up Python 3.11 | Runner is ready | 15 s |
-| Install dependencies | flask, pyserial, pyinstaller, pillow resolve | 30 s |
-| Run protocol tests | All 135 checks pass (BACnet/IP, MS/TP, BBMD, Modbus, Modbus API) | 40 s |
+| Install dependencies | flask, pyserial, psutil, pyinstaller, pillow, and the test references pymodbus and bacpypes3 resolve | 40 s |
+| Run protocol tests | Every suite passes (BACnet/IP, MS/TP, BBMD, Modbus, Modbus API, discovery, inventory, point loads, routing, port handling) | 6 min |
 | Generate icon | `assets/icon.ico` builds from code | 5 s |
 | Build executable | PyInstaller produces `dist\bacpro.exe` | 90 s |
 | Smoke test the executable | The exe actually starts and serves `/api/status` | 20 s |
@@ -118,12 +118,15 @@ Artifacts expire after 90 days by default. For a permanent download link, do Ste
 Tagging a commit makes GitHub attach the `.exe` to a Release, which gives you a stable URL
 you can bookmark or send to a colleague.
 
+Use the version from the `VERSION` file at the project root (the one place the version
+is set; the app, its API and the installer all read it):
+
 ```bash
-git tag v1.0.0
+git tag v1.8.7
 git push --tags
 ```
 
-The workflow runs again and, at the end, publishes a Release named `v1.0.0` with both
+The workflow runs again and, at the end, publishes a Release named `v1.8.7` with both
 `bacpro.exe` and `bacpro-setup.exe` attached. Find it under the **Releases** section of
 your repo's front page.
 

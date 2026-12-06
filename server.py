@@ -2,6 +2,7 @@
 from __future__ import annotations
 
 import json
+import logging
 import os
 import sys
 import threading
@@ -20,32 +21,16 @@ from bacnet.constants import (
 )
 
 import inventory as inv
+import paths
 import settings
 
-APP_NAME = "bacpro"
-APP_VERSION = "1.8.6"
+log = logging.getLogger("bacpro.server")
 
+APP_NAME = paths.APP_NAME
+APP_VERSION = paths.app_version()      # from the VERSION file
 
-def _data_dir() -> str:
-    """Per-user writable directory, matching run.py's app_data_dir()."""
-    if sys.platform.startswith("win"):
-        base = os.environ.get("LOCALAPPDATA") or os.environ.get("APPDATA")
-        if not base:
-            base = os.path.join(os.path.expanduser("~"), "AppData", "Local")
-        path = os.path.join(base, APP_NAME)
-    elif sys.platform == "darwin":
-        path = os.path.join(os.path.expanduser("~"), "Library",
-                            "Application Support", APP_NAME)
-    else:
-        base = os.environ.get("XDG_DATA_HOME") or os.path.join(
-            os.path.expanduser("~"), ".local", "share")
-        path = os.path.join(base, APP_NAME)
-    try:
-        os.makedirs(path, exist_ok=True)
-    except OSError:
-        import tempfile
-        path = tempfile.gettempdir()
-    return path
+# The per-user data folder, shared with the desktop launcher (see paths.py).
+_data_dir = paths.data_dir
 
 
 inv.configure(os.path.join(_data_dir(), "inventory.json"))
@@ -145,10 +130,10 @@ def _check_port() -> None:
             except Exception:  # noqa: BLE001 - still exiting; the next pass retries
                 pass
             PORT_STATE["closed"].append(dict(owner, at=time.time()))
-            print(f"[bacpro] closed an older bacpro (pid {owner['pid']}) that "
-                  f"was holding UDP {ip_client.port}")
+            log.info("closed an older bacpro (pid %s) that was holding UDP %s",
+                     owner["pid"], ip_client.port)
         except Exception as exc:  # noqa: BLE001 - access denied / already gone
-            print(f"[bacpro] could not close pid {owner['pid']}: {exc}")
+            log.warning("could not close pid %s: %s", owner["pid"], exc)
     if ip_client.reclaim_port():
         PORT_STATE.update(owners=[], reclaimed_at=time.time())
 
@@ -2178,7 +2163,6 @@ def _enrich(job: dict, params: dict) -> None:
                "segmentation": row.get("segmentation_from_iam"),
                "snet": row.get("network"), "sadr": row.get("remote_mac"),
                "mac": row.get("mac")}
-        started = time.time()
         try:
             summary = read_device_summary(address, iam)
             return row, summary, None
@@ -3260,8 +3244,11 @@ try:
     from modbus.api import register as register_modbus_api
     register_modbus_api(app, audit)
 except Exception as exc:  # noqa: BLE001
-    print(f"[bacpro] Modbus section unavailable: {exc}")
+    log.warning("Modbus section unavailable: %s", exc)
 
 
 if __name__ == "__main__":
-    app.run(host="0.0.0.0", port=5001, threaded=True, use_reloader=False)
+    # Local only, like the desktop launcher (run.py): the console has no login
+    # and can write to building equipment, so it must not be reachable from
+    # the network.
+    app.run(host="127.0.0.1", port=5001, threaded=True, use_reloader=False)

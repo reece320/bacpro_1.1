@@ -198,11 +198,10 @@ class RtuTransport(ModbusTransport):
     def __init__(self, port: str, baudrate: int = 9600, parity: str = "N",
                  stopbits: int = 1, bytesize: int = 8, timeout: float = 1.0):
         try:
-            import serial  # noqa: F401
+            import serial
         except ImportError as exc:  # pragma: no cover
             raise mc.ModbusError(
                 "pyserial is required for Modbus RTU; install pyserial") from exc
-        import serial
 
         self.port = port
         self.baudrate = int(baudrate)

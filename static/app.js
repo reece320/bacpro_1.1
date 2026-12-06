@@ -3833,7 +3833,10 @@ async function loadDevice(refresh) {
     updateCount();
     const markDirty = () => {
       const flag = $("#settingsDirty");
-      if (flag) flag.textContent = "Unsaved changes";
+      if (flag) {
+        flag.textContent = "Unsaved changes";
+        flag.classList.add("dirty");   // amber + bold, so it is noticed
+      }
     };
     main.querySelectorAll("input[data-type]").forEach((box) =>
       box.addEventListener("change", () => { updateCount(); markDirty(); })
@@ -4257,6 +4260,10 @@ async function loadDevice(refresh) {
     try {
       const data = await api("/api/status");
       state.status = data;
+      // The version comes from the VERSION file via the service, so the UI,
+      // the API and the installer can never disagree.
+      const ver = $("#appVersion");
+      if (ver && data.version) ver.textContent = "v" + data.version;
       const mstp = data.mstp || {};
       if (mstp.connected) {
         renderMstpStatus({ status: mstp.status || {} });

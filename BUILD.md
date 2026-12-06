@@ -24,11 +24,12 @@ GitHub's free Windows runners build the `.exe` for you. Your laptop never sees P
 3. Wait about three minutes. Download the **bacpro-windows** artifact, unzip it, and you
    have `bacpro.exe`. Copy it anywhere and double-click.
 
-The workflow (`.github/workflows/build-windows.yml`) runs all five test suites (135
-checks: BACnet/IP, MS/TP, BBMD, Modbus, Modbus API) and a smoke test of the built `.exe`
-before uploading, so a broken build never reaches you. If you tag a commit
-(`git tag v1.0.0 && git push --tags`) the `.exe` is attached to a GitHub Release instead,
-which gives you a permanent download link.
+The workflow (`.github/workflows/build-windows.yml`) runs every test suite (BACnet/IP,
+MS/TP, BBMD, Modbus, Modbus API, discovery, inventory, point loads, routing and port
+handling, cross-checked against `pymodbus` and `bacpypes3`) and a smoke test of the built
+`.exe` before uploading, so a broken build never reaches you. If you tag a commit with the
+version from the `VERSION` file (for example `git tag v1.8.7 && git push --tags`) the
+`.exe` is attached to a GitHub Release instead, which gives you a permanent download link.
 
 **Caveats:** GitHub Actions is free for public repos; private repos get 2,000 free
 Windows minutes per month, which is roughly 600 builds. Some corporate networks block

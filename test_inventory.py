@@ -13,7 +13,6 @@ so the tests assert the state machine rather than the radio.
 from __future__ import annotations
 
 import os
-import sys
 import tempfile
 import time
 

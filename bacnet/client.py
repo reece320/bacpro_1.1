@@ -7,7 +7,6 @@ pool without racing on recvfrom().
 from __future__ import annotations
 
 import logging
-import os
 import queue
 import random
 import socket

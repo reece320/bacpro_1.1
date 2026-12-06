@@ -57,7 +57,7 @@ P_RELINQUISH_DEFAULT = 104
 
 COMMANDABLE = (1, 2, 4, 5, 14, 19)   # AO, AV, BO, BV, MO, MSV
 
-from .constants import ANALOG_TYPES, VALUE_TYPES  # noqa: F401  (re-exported)
+from .constants import VALUE_TYPES
 
 
 
