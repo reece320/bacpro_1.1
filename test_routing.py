@@ -454,12 +454,16 @@ class FakeAlcRouter:
 
     def _delayed(self, frame, addr):
         time.sleep(self.delay)
+        # Free the buffer *before* replying, as a router does.  Freeing it
+        # after sendto let the client's next request (sent the moment this
+        # reply arrived) land first and be counted as an overflow -- a race in
+        # this fake that Windows' thread scheduling exposed.
+        with self.lock:
+            self.in_flight -= 1
         try:
             self.sock.sendto(bvlc(0x0A, frame), addr)
         except OSError:
             pass
-        with self.lock:
-            self.in_flight -= 1
 
     def _loop(self):
         self.sock.settimeout(0.2)
