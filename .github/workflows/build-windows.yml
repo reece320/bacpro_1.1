@@ -23,6 +23,14 @@ permissions:
 jobs:
   build:
     runs-on: windows-latest
+    env:
+      # Code signing is optional.  Add these two repository secrets (Settings
+      # -> Secrets and variables -> Actions) to sign bacpro.exe and the
+      # installer, which stops SmartScreen and antivirus warnings on site
+      # laptops:  SIGNING_CERT_BASE64  (the .pfx file, base64-encoded) and
+      # SIGNING_CERT_PASSWORD.  Without them the signing steps are skipped.
+      SIGNING_CERT_BASE64: ${{ secrets.SIGNING_CERT_BASE64 }}
+      SIGNING_CERT_PASSWORD: ${{ secrets.SIGNING_CERT_PASSWORD }}
 
     steps:
       - name: Check out source
@@ -58,12 +66,26 @@ jobs:
           python test_inventory.py
           python test_points.py
           python test_routing.py
+          python test_security.py
 
       - name: Generate icon
         run: python tools/make_icon.py
 
       - name: Build executable
         run: pyinstaller bacpro.spec --noconfirm --clean
+
+      - name: Sign executable (when a certificate is configured)
+        if: ${{ env.SIGNING_CERT_BASE64 != '' }}
+        shell: pwsh
+        run: |
+          $pfx = Join-Path $env:RUNNER_TEMP "bacpro-signing.pfx"
+          [IO.File]::WriteAllBytes($pfx, [Convert]::FromBase64String($env:SIGNING_CERT_BASE64))
+          $signtool = Get-ChildItem "${env:ProgramFiles(x86)}\Windows Kits\10\bin" -Recurse -Filter signtool.exe |
+            Where-Object { $_.FullName -match '\\x64\\' } | Sort-Object FullName -Descending | Select-Object -First 1
+          if (-not $signtool) { throw "signtool.exe not found" }
+          & $signtool.FullName sign /f $pfx /p $env:SIGNING_CERT_PASSWORD /fd SHA256 /tr http://timestamp.digicert.com /td SHA256 "dist\bacpro.exe"
+          if ($LASTEXITCODE -ne 0) { throw "signing failed" }
+          Remove-Item $pfx
 
       - name: Smoke test the executable
         shell: pwsh
@@ -96,6 +118,19 @@ jobs:
           } else {
             Write-Warning "Inno Setup not found - skipping installer."
           }
+
+      - name: Sign installer (when a certificate is configured)
+        if: ${{ env.SIGNING_CERT_BASE64 != '' && hashFiles('installer/Output/bacpro-setup.exe') != '' }}
+        shell: pwsh
+        run: |
+          $pfx = Join-Path $env:RUNNER_TEMP "bacpro-signing.pfx"
+          [IO.File]::WriteAllBytes($pfx, [Convert]::FromBase64String($env:SIGNING_CERT_BASE64))
+          $signtool = Get-ChildItem "${env:ProgramFiles(x86)}\Windows Kits\10\bin" -Recurse -Filter signtool.exe |
+            Where-Object { $_.FullName -match '\\x64\\' } | Sort-Object FullName -Descending | Select-Object -First 1
+          if (-not $signtool) { throw "signtool.exe not found" }
+          & $signtool.FullName sign /f $pfx /p $env:SIGNING_CERT_PASSWORD /fd SHA256 /tr http://timestamp.digicert.com /td SHA256 "installer\Output\bacpro-setup.exe"
+          if ($LASTEXITCODE -ne 0) { throw "signing failed" }
+          Remove-Item $pfx
 
       - name: Upload portable exe
         uses: actions/upload-artifact@v4

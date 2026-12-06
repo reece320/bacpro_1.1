@@ -317,7 +317,18 @@ def _decode_constructed(data: bytes, pos: int, hint=None):
 
 
 def decode_property_value(data: bytes, offset: int, hint=None):
-    """Decode a property value: a single primitive or a constructed list."""
+    """Decode a property value: a single primitive or a constructed list.
+
+    Malformed or truncated input raises ``ValueError`` -- never struct.error or
+    IndexError -- so callers can rely on one exception type for "bad bytes".
+    """
+    try:
+        return _decode_property_value(data, offset, hint)
+    except (struct.error, IndexError) as exc:
+        raise ValueError(f"malformed property value: {exc}") from exc
+
+
+def _decode_property_value(data: bytes, offset: int, hint=None):
     tag, context, length, voff = read_tag(data, offset)
 
     if context and length == 6:                       # opening tag

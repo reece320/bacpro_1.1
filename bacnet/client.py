@@ -106,6 +106,23 @@ DEFAULT_PORT = 47808
 DEMO_PORT = 47809
 
 
+def _bad_bytes_as_value_error(fn):
+    """Make a decoder raise only ``ValueError`` on malformed input.
+
+    struct.error and IndexError from a truncated frame meant the same thing
+    but forced every caller to catch three exception types (or everything).
+    """
+    def wrapper(*args, **kwargs):
+        try:
+            return fn(*args, **kwargs)
+        except (struct.error, IndexError) as exc:
+            raise ValueError(f"malformed frame: {exc}") from exc
+    wrapper.__name__ = fn.__name__
+    wrapper.__doc__ = fn.__doc__
+    return wrapper
+
+
+@_bad_bytes_as_value_error
 def parse_iam(apdu: bytes):
     """Decode an I-Am APDU into ``(instance, max_apdu, segmentation, vendor)``.
 
@@ -184,6 +201,7 @@ def parse_iam(apdu: bytes):
     return instance, max_apdu, segmentation, vendor
 
 
+@_bad_bytes_as_value_error
 def parse_complex_ack(apdu: bytes) -> dict:
     """Decode a ReadProperty ComplexACK into {object_type, object_instance,
     property, value}."""
@@ -267,6 +285,7 @@ def _decode_value_at(data: bytes, pos: int):
     raise ValueError("unterminated constructed value")
 
 
+@_bad_bytes_as_value_error
 def parse_rpm_ack(payload: bytes) -> list[dict]:
     """Decode the service data of a ReadPropertyMultiple-ACK.
 

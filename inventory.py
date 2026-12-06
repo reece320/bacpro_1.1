@@ -154,6 +154,7 @@ def breaker_reset(key: str) -> None:
 # ---------------------------------------------------------------------------
 IDENTITY: dict[int, dict] = {}
 _ID_GUARD = threading.Lock()
+_SAVE_LOCK = threading.Lock()      # one writer of the inventory file at a time
 _STORE_PATH: Optional[str] = None
 _DIRTY = False
 _LAST_SAVE = 0.0
@@ -306,11 +307,17 @@ def save(force: bool = False) -> None:
                                for record in IDENTITY.values()]}
         _DIRTY = False
         _LAST_SAVE = now
-    tmp = _STORE_PATH + ".tmp"
-    try:
-        os.makedirs(os.path.dirname(_STORE_PATH), exist_ok=True)
-        with open(tmp, "w", encoding="utf-8") as handle:
-            json.dump(payload, handle, indent=1)
-        os.replace(tmp, _STORE_PATH)
-    except Exception:  # noqa: BLE001 - never let a disk problem break a scan
-        pass
+    # One writer at a time.  Two saves sharing the .tmp file (a scan finishing
+    # while a retry completes) could clash; on Windows the loser's os.replace
+    # failed, the error was swallowed and its changes were not saved.
+    with _SAVE_LOCK:
+        tmp = _STORE_PATH + ".tmp"
+        try:
+            os.makedirs(os.path.dirname(_STORE_PATH), exist_ok=True)
+            with open(tmp, "w", encoding="utf-8") as handle:
+                json.dump(payload, handle, indent=1)
+            os.replace(tmp, _STORE_PATH)
+        except Exception:  # noqa: BLE001 - never let a disk problem break a scan
+            with _ID_GUARD:
+                _DIRTY = True                  # try again on the next save
+            return

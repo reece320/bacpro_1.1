@@ -887,6 +887,98 @@ def test_unreadable_explanations():
         server._port_sharers = real
 
 
+def test_documented_endpoints():
+    print("== documented API endpoints with no UI caller ==")
+    sim = BacnetSimulator(port=47872)
+    sim.start()
+    time.sleep(0.3)
+    server.ip_client.demo_target = False
+    client = server.app.test_client()
+    try:
+        res = client.get("/api/discover?targets=127.0.0.1:47872&timeout=1")
+        ids = sorted(d["instance"] for d in (res.get_json() or {}).get("devices", []))
+        check("GET /api/discover finds the controllers at a target",
+              res.status_code == 200 and {1001, 2002, 3003} <= set(ids), (res.status_code, ids))
+        named = {d["instance"]: d["name"] for d in res.get_json()["devices"]}
+        check("and reads their names", named.get(1001) == "AHU-1", named)
+
+        res = client.post("/api/read", json={"address": "127.0.0.1:47872",
+                                             "object_type": 8, "instance": 1001,
+                                             "property": 77, "device_instance": 1001})
+        check("POST /api/read reads one property",
+              res.status_code == 200 and res.get_json().get("value") == "AHU-1",
+              res.get_json())
+        bad = client.post("/api/read", json={"address": "127.0.0.1:47872"})
+        check("POST /api/read rejects a request with no object", bad.status_code == 400,
+              bad.status_code)
+
+        res = client.get("/api/mstp/status")
+        check("GET /api/mstp/status reports a closed link",
+              res.status_code == 200 and res.get_json().get("connected") is False,
+              res.get_json())
+
+        bbmd = "127.0.0.1:47872"
+        reg = client.post("/api/bbmd/register", json={"bbmd": bbmd, "ttl": 60})
+        check("registering with the simulator's BBMD works", reg.status_code == 200,
+              reg.get_json())
+        fdt = client.get(f"/api/bbmd/fdt?bbmd={bbmd}").get_json()
+        entries = fdt.get("entries") or fdt.get("fdt") or []
+        check("the BBMD lists the registration", len(entries) >= 1, fdt)
+        if entries:
+            entry = entries[0]
+            res = client.post("/api/bbmd/delete", json={"bbmd": bbmd,
+                                                        "address": entry["address"],
+                                                        "port": entry["port"]})
+            check("POST /api/bbmd/delete removes the entry",
+                  res.status_code == 200 and res.get_json().get("ok"), res.get_json())
+            after = client.get(f"/api/bbmd/fdt?bbmd={bbmd}").get_json()
+            left = [e for e in (after.get("entries") or after.get("fdt") or [])
+                    if e["port"] == entry["port"]]
+            check("and it is gone from the table", not left, after)
+        client.post("/api/bbmd/unregister")
+    finally:
+        sim.stop()
+
+
+def test_commissioning_log_persists():
+    print("== the commissioning log survives a restart ==")
+    import os as _os
+    import tempfile as _tempfile
+    import audit_log
+    path = _os.path.join(_tempfile.mkdtemp(), "audit.jsonl")
+    audit_log.configure(path)
+    sim = BacnetSimulator(port=47873)
+    sim.start()
+    time.sleep(0.3)
+    client = server.app.test_client()
+    try:
+        res = client.post("/api/write", json={"address": "127.0.0.1:47873",
+                                              "object_type": 2, "instance": 101,
+                                              "value": 21.5, "priority": 8,
+                                              "point_name": "Static Pressure Setpoint",
+                                              "device_name": "AHU-1",
+                                              "device_instance": 1001})
+        check("a write is accepted", res.status_code == 200, res.get_json())
+        client.post("/api/write", json={"address": "127.0.0.1:47873",
+                                        "object_type": 2, "instance": 101,
+                                        "relinquish": True, "device_instance": 1001})
+        check("the log file exists on disk", _os.path.getsize(path) > 0)
+        audit_log.configure(path)                   # what a restart does
+        entries = client.get("/api/audit").get_json()["entries"]
+        check("after a restart the writes are still listed",
+              any(e.get("point") == "Static Pressure Setpoint" for e in entries), entries)
+        csv_res = client.get("/api/audit/export")
+        text = csv_res.get_data(as_text=True)
+        check("Export CSV downloads the log",
+              csv_res.status_code == 200 and "attachment" in
+              csv_res.headers.get("Content-Disposition", ""), csv_res.headers)
+        check("with the write in it", "Static Pressure Setpoint" in text
+              and "21.5" in text, text[:200])
+    finally:
+        sim.stop()
+        audit_log.configure(_os.path.join(server._data_dir(), "audit.jsonl"))
+
+
 def main():
     test_all_nine_types()
     test_writes_to_every_commandable_type()
@@ -912,6 +1004,8 @@ def main():
     test_one_lost_rpm_does_not_demote()
     test_retry_unreadable_endpoint()
     test_unreadable_explanations()
+    test_documented_endpoints()
+    test_commissioning_log_persists()
     print(f"\n{PASS} passed, {FAIL} failed")
     return 1 if FAIL else 0
 

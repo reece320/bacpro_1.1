@@ -10,7 +10,7 @@ import time
 from concurrent.futures import ThreadPoolExecutor, as_completed
 from typing import Optional
 
-from flask import Flask, jsonify, request, send_from_directory
+from flask import Flask, Response, jsonify, request, send_from_directory
 
 from bacnet import BacnetClient, BacnetSimulator, MstpClient, MstpTransport
 from bacnet import firewall, netinfo
@@ -20,8 +20,11 @@ from bacnet.constants import (
     SYSTEM_STATUS, VALUE_TYPES, VENDORS, unit_label,
 )
 
+import audit_log
 import inventory as inv
 import paths
+import portwatch
+import security
 import settings
 
 log = logging.getLogger("bacpro.server")
@@ -34,6 +37,7 @@ _data_dir = paths.data_dir
 
 
 inv.configure(os.path.join(_data_dir(), "inventory.json"))
+audit_log.configure(os.path.join(_data_dir(), "audit.jsonl"))
 settings.configure(os.path.join(_data_dir(), "settings.json"))
 
 
@@ -52,10 +56,30 @@ STATIC_DIR = _static_dir()
 app = Flask(__name__, static_folder=STATIC_DIR, static_url_path="")
 
 
+@app.before_request
+def guard_local_console():
+    """Refuse anything but the console itself (see security.py).
+
+    The Host check applies to every path: a DNS-rebinding page must not even
+    load the console.  The cross-site checks apply to the API only, so a link
+    to the console from a document still opens it -- but no other site can
+    make the browser call the API, which can write to equipment.
+    """
+    is_api = request.path.startswith("/api/")
+    reason = security.refusal(request.host, request.headers if is_api else {})
+    if reason:
+        log.warning("refused %s %s from %s: %s", request.method, request.path,
+                    request.headers.get("Origin") or request.host, reason)
+        return jsonify({"error": f"Forbidden: {reason}"}), 403
+    return None
+
+
 @app.after_request
 def add_no_cache_headers(response):
     if request.path == "/" or request.path.endswith((".js", ".css", ".svg", ".html")):
         response.headers["Cache-Control"] = "no-store, max-age=0"
+    for name, value in security.SECURITY_HEADERS.items():
+        response.headers.setdefault(name, value)
     return response
 
 
@@ -88,106 +112,20 @@ simulator = BacnetSimulator(DEMO_PORT)
 # the operator asks for it, and the client only targets loopback while it runs.
 ip_client = BacnetClient(demo_target=False, timeout=3.0)
 
-# ---------------------------------------------------------------------------
-# UDP 47808 ownership
-#
-# Only one program can own 47808, and only the owner hears an I-Am that a
-# controller *broadcasts* (many do), so a bacpro running on an ephemeral port
-# can miss controllers.  The watcher below resolves the common cases without
-# the operator doing anything:
-#   * it names the program that holds the port, so the warning is actionable;
-#   * if that program is an older copy of bacpro left running, it closes it;
-#   * the moment the port is free, bacpro moves onto it -- no restart.
-# It never touches any other program: stealing 47808 from a BMS server would
-# break the building, so a foreign owner is only ever reported.
-# ---------------------------------------------------------------------------
-PORT_STATE: dict = {"owners": [], "closed": [], "reclaimed_at": None,
-                    "checked_at": None}
-_PORT_WATCH = {"thread": None}
-
-
-def _check_port() -> None:
-    if not getattr(ip_client, "bind_fallback", False):
-        PORT_STATE["owners"] = []
-        return
-    if ip_client.reclaim_port():
-        PORT_STATE.update(owners=[], reclaimed_at=time.time())
-        return
-    owners = netinfo.udp_port_owners(ip_client.port)
-    PORT_STATE["owners"] = owners
-    PORT_STATE["checked_at"] = time.time()
-    closed_pids = {c["pid"] for c in PORT_STATE["closed"]}
-    stale = [o for o in owners
-             if netinfo.is_bacpro_process(o) and o["pid"] not in closed_pids]
-    if not stale or netinfo.psutil is None:
-        return
-    for owner in stale:
-        try:
-            proc = netinfo.psutil.Process(owner["pid"])
-            proc.terminate()
-            try:
-                proc.wait(timeout=4)
-            except Exception:  # noqa: BLE001 - still exiting; the next pass retries
-                pass
-            PORT_STATE["closed"].append(dict(owner, at=time.time()))
-            log.info("closed an older bacpro (pid %s) that was holding UDP %s",
-                     owner["pid"], ip_client.port)
-        except Exception as exc:  # noqa: BLE001 - access denied / already gone
-            log.warning("could not close pid %s: %s", owner["pid"], exc)
-    if ip_client.reclaim_port():
-        PORT_STATE.update(owners=[], reclaimed_at=time.time())
-
-
-def start_port_watch(interval: float = 3.0) -> None:
-    """Start the background 47808 watcher (called by the desktop launcher)."""
-    if _PORT_WATCH["thread"] is not None:
-        return
-
-    def loop():
-        while True:
-            try:
-                _check_port()
-            except Exception:  # noqa: BLE001 - the watcher must never die
-                pass
-            time.sleep(interval)
-
-    thread = threading.Thread(target=loop, name="bacpro-port-watch", daemon=True)
-    _PORT_WATCH["thread"] = thread
-    thread.start()
+# UDP 47808 ownership lives in portwatch.py; these names are kept so the rest
+# of the server (and the tests) read and patch them here as before.
+portwatch.configure(lambda: ip_client)
+PORT_STATE = portwatch.PORT_STATE
+_check_port = portwatch.check_port
+start_port_watch = portwatch.start_port_watch
+_port_warning = portwatch.port_warning
 
 
 def _port_sharers() -> list:
-    """Other programs bound to UDP 47808 on this PC while bacpro also is.
-
-    bacpro can hold 0.0.0.0:47808 while a BMS server holds <IP>:47808; both
-    work, but replies a controller sends to 47808 reach the server, not us.
-    Cached for 30 s: listing sockets is not free.
-    """
-    now = time.time()
-    cached = PORT_STATE.get("sharers")
-    if cached is not None and now - PORT_STATE.get("sharers_at", 0) < 30:
-        return cached
-    try:
-        owners = netinfo.udp_port_owners(ip_client.port)
-    except Exception:  # noqa: BLE001
-        owners = []
-    PORT_STATE["sharers"] = owners
-    PORT_STATE["sharers_at"] = now
-    return owners
+    return portwatch.port_sharers()
 
 
-def _port_warning():
-    if ip_client.local_port == ip_client.port:
-        return None
-    owners = PORT_STATE.get("owners") or []
-    names = ", ".join(sorted({o["name"] for o in owners}))
-    who = (f"{names} is using UDP {ip_client.port}" if names else
-           f"Another program on this PC is using UDP {ip_client.port}")
-    return (f"{who}, so bacpro is listening on port {ip_client.local_port}. "
-            "Controllers that reply directly are still found, but ones that "
-            "broadcast their I-Am can be missed. Close "
-            f"{names or 'that program'} and bacpro switches to "
-            f"{ip_client.port} by itself within a few seconds.")
+
 CACHE: dict[str, dict] = {}
 
 # Points the operator has written or overridden this session, keyed by
@@ -400,7 +338,9 @@ def _load_lock(key: str) -> threading.Lock:
         return lock
 
 
-AUDIT: list[dict] = []
+# The commissioning log lives in audit_log (persisted); AUDIT is a live view of
+# its in-memory entries, kept for code that reads it directly.
+AUDIT = audit_log.entries()
 
 MSTP = {
     "transport": None,
@@ -1198,6 +1138,17 @@ def read_device_summary(address, iam: dict) -> dict:
     except Exception:  # noqa: BLE001 - timeout or protocol failure
         read = {}
     values = {key: read.get(prop) for key, prop in props.items()}
+    # Everything here comes from the device, so take nothing on trust: a field
+    # that must be a number is kept only if it is one, and text fields are
+    # text.  A device that answered Max_APDU with a string of HTML used to have
+    # it placed straight into the console page.
+    for key in ("vendor_id", "protocol_version", "protocol_revision",
+                "system_status", "max_apdu", "segmentation", "database_revision"):
+        if not (isinstance(values.get(key), int) and not isinstance(values.get(key), bool)):
+            values[key] = None
+    for key in ("name", "model", "firmware", "software", "location", "vendor_name"):
+        if values.get(key) is not None and not isinstance(values[key], str):
+            values[key] = str(values[key])
     readable = any(value is not None for value in values.values())
 
     vendor_id = values.get("vendor_id")
@@ -1912,8 +1863,12 @@ def load_device(address, inst: int, refresh: bool = False,
 
 
 def audit(entry: dict):
-    AUDIT.append(entry)
-    del AUDIT[:-500]
+    """Record a write or configuration change in the commissioning log.
+
+    Persisted to audit.jsonl in the data folder (see audit_log.py), so the log
+    is a real record of what was changed on site, not just this session's.
+    """
+    audit_log.record(entry)
 
 
 # ---------------------------------------------------------------------------
@@ -3069,7 +3024,16 @@ def api_write():
 
 @app.route("/api/audit")
 def api_audit():
-    return jsonify({"entries": list(reversed(AUDIT[-200:]))})
+    return jsonify({"entries": audit_log.recent(200)})
+
+
+@app.route("/api/audit/export")
+def api_audit_export():
+    """The whole commissioning log as CSV, for the job file."""
+    stamp = time.strftime("%Y%m%d-%H%M%S")
+    return Response(audit_log.export_csv(), mimetype="text/csv",
+                    headers={"Content-Disposition":
+                             f'attachment; filename="bacpro-commissioning-log-{stamp}.csv"'})
 
 
 # ---------------------------------------------------------------------------

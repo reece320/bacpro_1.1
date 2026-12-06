@@ -31,6 +31,12 @@ handling, cross-checked against `pymodbus` and `bacpypes3`) and a smoke test of 
 version from the `VERSION` file (for example `git tag v1.8.7 && git push --tags`) the
 `.exe` is attached to a GitHub Release instead, which gives you a permanent download link.
 
+**Code signing (optional).** An unsigned `bacpro.exe` triggers Windows SmartScreen and
+some antivirus warnings on site laptops. The workflow signs both the `.exe` and the
+installer automatically once you add two repository secrets (Settings -> Secrets and
+variables -> Actions): `SIGNING_CERT_BASE64`, your code-signing certificate (`.pfx`)
+base64-encoded, and `SIGNING_CERT_PASSWORD`. Until then those steps show as skipped.
+
 **Caveats:** GitHub Actions is free for public repos; private repos get 2,000 free
 Windows minutes per month, which is roughly 600 builds. Some corporate networks block
 GitHub — if yours does, use Option B on a personal machine and carry the `.exe` across.

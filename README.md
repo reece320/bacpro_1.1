@@ -590,7 +590,8 @@ damper affects the physical plant and the people in the building.
 * **Test on the demo network first.** The built-in simulator (see below) lets you exercise
   every feature with zero risk.
 
-The **Command** log records every write with a timestamp, so there is an audit trail of
+The **Command** log records every write with a timestamp, and keeps it across sessions
+(`audit.jsonl` in the data folder; **Export CSV** downloads all of it), so there is an audit trail of
 what you changed and when.
 
 ### Demo network
@@ -608,6 +609,9 @@ fastest way to learn the tool, and it is what the automated tests run against.
 run.py                  Desktop launcher: local server + app window, single instance
 server.py               Flask API + static hosting (127.0.0.1 only)
 paths.py                Per-user data folder and the app version (shared by both above)
+security.py             Who may call the local API (Host / Sec-Fetch-Site / Origin) + CSP
+audit_log.py            The commissioning log, persisted to audit.jsonl, CSV export
+portwatch.py            UDP 47808 ownership: name the holder, reclaim the port
 VERSION                 The version number -- the only place it is set
 settings.py             User settings: discovered object types, poll interval
 inventory.py            Device inventory, adaptive timeouts, circuit breaker
@@ -668,7 +672,8 @@ routers, BBMDs, an MS/TP bus and Modbus gateways are all simulated in-process.
 | `test_inventory.py` | Two-phase scan pipeline, inventory, drift, cancellation |
 | `test_points.py` | All nine point types, load and write speed, awkward controllers (no RPM, RPM ignored as on a Carel pCOWeb, narrow requests), routed controllers, disk cache, Retry unreadable |
 | `test_routing.py` | Controllers behind routers: route addressing, router throttling, dead VAVs, late replies, a PC that shares 47808 with a BMS server, never using another controller's route |
-| `test_port.py` | Naming the program that holds UDP 47808, closing a stale bacpro, taking the port back |
+| `test_port.py` | Naming the program that holds UDP 47808, closing a stale bacpro, taking the port back, the launcher's check of what holds its TCP port |
+| `test_security.py` | DNS rebinding and cross-site requests refused, security headers, device-supplied values typed, the firewall rule scoped to bacpro, malformed frames rejected cleanly |
 
 ```bash
 pip install -r requirements-dev.txt
@@ -727,34 +732,49 @@ Tagging the commit `v<VERSION>` publishes a GitHub Release.
 
 ### API reference
 
+The API answers only the console itself: requests must be addressed to `127.0.0.1` or
+`localhost`, and requests a browser marks as coming from another site are refused with
+403 (see `security.py`). Scripts and tools that are not browsers are unaffected.
+
 | Method | Route | Purpose |
 |---|---|---|
-| GET | `/api/status` | Transport, simulator, MS/TP link state |
-| GET | `/api/modbus/traffic` | Last transactions as raw hex (`limit` 1–200) |
-| POST | `/api/modbus/traffic/clear` | Empty the traffic buffer |
+| GET/POST | `/api/ping` | Liveness; returns the app name and version |
+| GET | `/api/status` | Version, transport, simulator, MS/TP link and UDP port state |
 | GET | `/api/interfaces` | Local IPv4 adapters, netmasks and directed broadcast addresses |
-| GET | `/api/discover` | Who-Is scan (`transport`, `timeout`, `targets`, `instances`, `iface`) |
-| GET | `/api/device` | Full object inventory for one device |
-| GET | `/api/read` | Read one property |
-| GET | `/api/priority` | Read a point's 16-slot priority array |
+| POST | `/api/scan/start` | Start a two-phase scan (`targets`, `instances`, `timeout`, `networks`, ...) |
+| GET | `/api/scan/status` | Progress, rows and activity log of a scan (`id`) |
+| POST | `/api/scan/cancel` | Cancel a running scan (`id`) |
+| POST | `/api/devices/recheck` | Re-read the Device object of a few controllers ("Retry unreadable") |
+| GET | `/api/discover` | One-shot Who-Is scan, results in the reply (`transport`, `timeout`, `targets`, `instances`, `iface`) |
+| GET | `/api/inventory` | Every controller seen, with its addresses over time |
+| GET | `/api/device` | Full object inventory and live values for one device (`address`, `instance`) |
+| POST | `/api/read` | Read one property (`address`, `object_type`, `instance`, `property`, `device_instance`) |
+| GET | `/api/priority` | A point's 16-slot priority array (`address`, `object_type`, `instance`, `device`) |
 | POST | `/api/write` | WriteProperty with priority / relinquish |
-| GET | `/api/audit` | Command log |
-| GET | `/api/mstp/ports` | Enumerate serial ports |
-| POST | `/api/mstp/connect` | Open the RS-485 link |
-| POST | `/api/mstp/disconnect` | Close the link |
-| GET | `/api/mstp/status` | MS/TP statistics |
+| GET | `/api/diagnose` | Try every route to a device and report which answers |
+| GET | `/api/audit` | Commissioning log, newest first |
+| GET | `/api/audit/export` | The whole commissioning log as CSV |
+| GET/POST | `/api/settings` | Read / save settings |
+| POST | `/api/settings/reset` | Restore default settings |
+| POST | `/api/cache/clear` | Forget learned device data (memory, disk, batching) |
 | POST | `/api/simulator/start` \| `/stop` | Demo network control |
 | GET | `/api/bbmd/status` | Foreign-device state + simulator BDT/FDT |
 | POST | `/api/bbmd/register` \| `/unregister` | Register as a foreign device |
-| GET | `/api/bbmd/bdt` \| `/fdt` | Read a BBMD's tables |
-| POST | `/api/bbmd/delete` | Delete one foreign-device entry |
+| GET | `/api/bbmd/bdt` \| `/fdt` | Read a BBMD's tables (`bbmd`) |
+| POST | `/api/bbmd/delete` | Delete one foreign-device entry (`bbmd`, `address`, `port`) |
+| GET | `/api/mstp/ports` | Enumerate serial ports |
+| POST | `/api/mstp/connect` \| `/disconnect` | Open / close the RS-485 link |
+| GET | `/api/mstp/status` | MS/TP link state and statistics |
 | GET | `/api/modbus/ports` | Enumerate serial ports |
 | POST | `/api/modbus/connect` \| `/disconnect` | Open / close a Modbus link |
 | GET | `/api/modbus/status` | Connection + simulator state |
 | POST | `/api/modbus/scan` | Scan a range of unit IDs |
 | POST | `/api/modbus/read` | Read registers or coils |
 | POST | `/api/modbus/write` | Write registers or coils |
-| POST | `/api/modbus/sim/start` \| `/stop` \| `/status` \| `/registers` | Built-in slave simulator |
+| GET | `/api/modbus/traffic` | Last transactions as raw hex (`limit` 1–200) |
+| POST | `/api/modbus/traffic/clear` | Empty the traffic buffer |
+| POST | `/api/modbus/sim/start` \| `/stop` | Built-in slave simulator |
+| GET | `/api/modbus/sim/status` \| `/registers` | Simulator state and register image |
 
 ---
 

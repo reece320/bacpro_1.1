@@ -124,6 +124,79 @@ def port_is_open(host: str, port: int) -> bool:
         return sock.connect_ex((host, port)) == 0
 
 
+def identify(host: str, port: int):
+    """What is listening on *port*: None (nothing), the ping reply of a running
+    bacpro (``{"app": "bacpro", "version": ...}``), or ``{"foreign": True}``.
+
+    Anything on the port used to be taken for a running bacpro, so bacpro would
+    open a window on some other program (5001 is also ASP.NET Core's default
+    development port) and exit -- or silently reuse an older bacpro build.
+    """
+    if not port_is_open(host, port):
+        return None
+    import json
+    import urllib.request
+    opener = urllib.request.build_opener(urllib.request.ProxyHandler({}))
+    try:
+        with opener.open(f"http://{host}:{port}/api/ping", timeout=1.5) as res:
+            data = json.loads(res.read().decode("utf-8", "replace"))
+        if isinstance(data, dict) and data.get("app") == APP_NAME:
+            return data
+    except Exception:  # noqa: BLE001 - not JSON, not HTTP, not bacpro
+        pass
+    return {"foreign": True}
+
+
+def startup_plan(found, my_version: str) -> str:
+    """``start``, ``reuse`` (same bacpro), ``replace`` (other bacpro version)
+    or ``relocate`` (another program holds the port)."""
+    if found is None:
+        return "start"
+    if found.get("foreign"):
+        return "relocate"
+    if str(found.get("version") or "") == str(my_version):
+        return "reuse"
+    return "replace"
+
+
+def free_port(host: str, start: int, span: int = 20):
+    for port in range(start, start + span):
+        if not port_is_open(host, port):
+            return port
+    return None
+
+
+def stop_listener(port: int, timeout: float = 5.0) -> bool:
+    """Close the bacpro process listening on TCP *port*; True once the port is free.
+
+    Only a process whose name starts with "bacpro" is ever touched -- the same
+    rule the UDP 47808 watcher follows.
+    """
+    try:
+        import psutil
+    except ImportError:
+        return False
+    me = os.getpid()
+    for conn in psutil.net_connections(kind="tcp"):
+        try:
+            if (conn.status != psutil.CONN_LISTEN or not conn.laddr
+                    or conn.laddr.port != port or not conn.pid or conn.pid == me):
+                continue
+            proc = psutil.Process(conn.pid)
+            if not proc.name().lower().startswith(APP_NAME):
+                return False
+            proc.terminate()
+            proc.wait(timeout=timeout)
+        except Exception:  # noqa: BLE001 - gone already, or not ours to stop
+            continue
+    deadline = time.time() + timeout
+    while time.time() < deadline:
+        if not port_is_open(HOST, port):
+            return True
+        time.sleep(0.2)
+    return not port_is_open(HOST, port)
+
+
 def wait_for_server(host: str, port: int, timeout: float = 30.0) -> bool:
     deadline = time.time() + timeout
     while time.time() < deadline:
@@ -257,13 +330,30 @@ def main() -> int:
     setup_logging(args.verbose)
     install_excepthook()
 
-    url = f"http://{HOST}:{args.port}/"
-
-    if port_is_open(HOST, args.port):
-        log.info("%s already running on port %s - opening a window", APP_NAME, args.port)
+    my_version = paths.app_version()
+    found = identify(HOST, args.port)
+    plan = startup_plan(found, my_version)
+    if plan == "reuse":
+        url = f"http://{HOST}:{args.port}/"
+        log.info("%s %s already running on port %s - opening a window",
+                 APP_NAME, my_version, args.port)
         if not (args.no_browser or args.headless):
             open_window(url)
         return 0
+    if plan == "replace":
+        log.info("an older bacpro (%s) is running on port %s - closing it to start %s",
+                 found.get("version"), args.port, my_version)
+        if not stop_listener(args.port):
+            plan = "relocate"
+    if plan == "relocate":
+        other = free_port(HOST, args.port + 1)
+        if other is None:
+            log.error("port %s is taken and no free port follows it", args.port)
+            return 1
+        log.warning("port %s is used by another program; using %s instead",
+                    args.port, other)
+        args.port = other
+    url = f"http://{HOST}:{args.port}/"
 
     try:
         httpd, thread = start_server(args.port)

@@ -210,7 +210,9 @@ class SlaveCore:
 class ModbusTcpSlave(SlaveCore):
     """Modbus TCP server."""
 
-    def __init__(self, host: str = "0.0.0.0", port: int = 5020, units=None):
+    def __init__(self, host: str = "127.0.0.1", port: int = 5020, units=None):
+        # Loopback by default: a writable simulated slave must not be reachable
+        # from the site network unless someone asks for that explicitly.
         super().__init__(units=units)
         self.host = host
         self.port = int(port)

@@ -147,8 +147,53 @@ def test_stale_bacpro_is_closed():
         shutil.rmtree(tmp, ignore_errors=True)
 
 
+def test_launcher_identifies_what_holds_its_port():
+    print("== the launcher checks what is on its TCP port ==")
+    import http.server
+    import threading
+    import run
+    import server
+    from werkzeug.serving import make_server
+
+    def serve(httpd):
+        threading.Thread(target=httpd.serve_forever, daemon=True).start()
+        return httpd
+
+    def free():
+        s = socket.socket()
+        s.bind(("127.0.0.1", 0))
+        port = s.getsockname()[1]
+        s.close()
+        return port
+
+    empty = free()
+    check("an empty port is reported as empty", run.identify("127.0.0.1", empty) is None)
+
+    foreign = serve(http.server.HTTPServer(("127.0.0.1", 0),
+                                           http.server.SimpleHTTPRequestHandler))
+    port = foreign.server_address[1]
+    found = run.identify("127.0.0.1", port)
+    check("another web server is recognised as foreign", found == {"foreign": True}, found)
+    check("which moves bacpro to another port, instead of opening that program",
+          run.startup_plan(found, "1.8.8") == "relocate")
+    nxt = run.free_port("127.0.0.1", port)
+    check("the next free port is found", nxt is not None and nxt != port, nxt)
+    foreign.shutdown()
+
+    ours = serve(make_server("127.0.0.1", 0, server.app, threaded=True))
+    port = ours.server_port
+    found = run.identify("127.0.0.1", port)
+    check("a running bacpro is recognised", (found or {}).get("app") == "bacpro", found)
+    version = found.get("version")
+    check("the same version is reused", run.startup_plan(found, version) == "reuse")
+    check("a different version is replaced",
+          run.startup_plan(found, version + "-other") == "replace")
+    ours.shutdown()
+
+
 if __name__ == "__main__":
     test_foreign_owner_is_named_and_left_alone()
     test_stale_bacpro_is_closed()
+    test_launcher_identifies_what_holds_its_port()
     print(f"\n{PASS} passed, {FAIL} failed")
     raise SystemExit(1 if FAIL else 0)

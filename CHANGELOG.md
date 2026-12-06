@@ -5,6 +5,46 @@ where there was one. Setup and usage are in [README.md](README.md).
 
 The version is set in one place, the `VERSION` file at the project root.
 
+## 1.8.8 — Security hardening and accessibility (full review)
+
+**Critical / high (all reproduced before fixing, with tests that replay each attack):**
+
+* **DNS rebinding.** A web page whose domain resolved to 127.0.0.1 could drive the console's
+  API, including writes at priority 1. Requests must now be addressed to `127.0.0.1` or
+  `localhost` (`security.py`).
+* **Cross-site requests.** Any web page could reset settings, clear the cache, start the
+  simulators or start a scan of a network it chose. API requests a browser marks as coming
+  from another site (`Sec-Fetch-Site`, `Origin`, including another local port) are refused.
+  Scripts, tests and the launcher are unaffected.
+* **Script injection from a device.** A device that reported HTML for Max_APDU had it run
+  in the console. Device-supplied numbers are now numbers, the value is escaped, and a
+  Content-Security-Policy only lets the page run bacpro's own script.
+
+**Medium:** the BACnet demo network (and the Modbus simulator's default) listen on loopback
+only; the commissioning log is kept across sessions in `audit.jsonl` with **Export CSV**;
+point rows are reachable and openable by keyboard; the Windows Firewall rule is scoped to
+the bacpro executable (still on every network profile, because isolated BMS LANs are
+classified as Public) and old port-wide rules are replaced; the launcher checks what holds
+its TCP port -- it reuses the same bacpro version, replaces an older one, and moves to the
+next free port if another program has 5001; the API reference lists every endpoint with its
+real method, and the endpoints the UI does not use now have tests.
+
+**Low:** inventory saves are serialised (concurrent saves could drop changes on Windows);
+malformed frames raise only `ValueError`, checked by a fuzz test; the port watcher, the
+audit log and the request guard live in their own modules; the Windows build signs the
+`.exe` and installer when a certificate is configured (see BUILD.md); text colours meet WCAG
+AA contrast, and an axe-core audit of every screen reports no violations (labels, headings,
+definition lists and the drawer's resize handle fixed too).
+
+## 1.8.7 — Release cleanup
+
+`python server.py` listens on 127.0.0.1 only, as documented. The version is set in one
+place (`VERSION`), read by the service, the console footer and the installer; `paths.py`
+holds the shared data folder. The test suites' cross-checks against `pymodbus` and
+`bacpypes3` run in the Windows build (`requirements-dev.txt`). README split: release history
+moved here, plus Tests and Development sections. Screenshots retaken and compressed; unused
+code, styles, images and files removed.
+
 ## 1.8.6 — Remaining audit fixes
 
 * **Explanations:** on a PC that shares UDP 47808 with a BMS server, a controller that does

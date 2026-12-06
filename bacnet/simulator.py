@@ -318,8 +318,12 @@ class BacnetSimulator:
                  site_device: bool = False,
                  latency: float = 0.0,
                  silent_unknown_property: bool = False,
-                 router_net: int = 0):
+                 router_net: int = 0,
+                 host: str = "127.0.0.1"):
         self.port = port
+        # Loopback by default: the demo controllers answer reads and writes, so
+        # they must not appear on the site network the laptop is plugged into.
+        self.host = host
         self.devices = _build_devices(large_points, site_device)
         # Router role.  When ``router_net`` is set the simulator also stands in
         # for a BACnet router with a downstream ARCNET segment carrying three
@@ -366,7 +370,7 @@ class BacnetSimulator:
         self.sock = socket.socket(socket.AF_INET, socket.SOCK_DGRAM)
         self.sock.setsockopt(socket.SOL_SOCKET, socket.SO_REUSEADDR, 1)
         self.sock.setsockopt(socket.SOL_SOCKET, socket.SO_BROADCAST, 1)
-        self.sock.bind(("0.0.0.0", self.port))
+        self.sock.bind((getattr(self, "host", "127.0.0.1"), self.port))
         self.port = self.sock.getsockname()[1]
         self.sock.settimeout(0.25)
         self._running = True
