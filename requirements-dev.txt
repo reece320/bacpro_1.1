@@ -1,0 +1,9 @@
+# Everything needed to develop and test bacpro.
+-r requirements.txt
+
+# Reference implementations the test suites check bacpro against (byte-for-byte
+# PDUs, CRCs, a live pymodbus server, a live bacpypes3 device).  Without them
+# those checks are skipped, not failed.  Pinned to the versions the suites
+# were verified with: both libraries change their internals between releases.
+pymodbus==3.16.3
+bacpypes3==0.1.1

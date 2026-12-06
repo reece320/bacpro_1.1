@@ -494,7 +494,12 @@ class MstpClient:
 
     def read_property(self, mac: int, obj_type: int, instance: int,
                       prop_id: int, array_index: Optional[int] = None,
-                      timeout: float = 3.0, retries: int = 1):
+                      timeout: float = 3.0, retries: int = 1,
+                      device: Optional[int] = None):
+        # ``device`` is accepted for interface parity with the BACnet/IP
+        # client (the console passes it on every call).  On a local MS/TP bus
+        # the MAC already identifies the controller, so it is not needed --
+        # but rejecting it made every console read and write over MS/TP fail.
         from . import encoding as enc
         from .client import BacnetError, BacnetTimeout, parse_complex_ack
 
@@ -523,7 +528,7 @@ class MstpClient:
         raise last_error or BacnetTimeout("MS/TP read timed out")
 
     def read_property_multiple(self, mac: int, specs, timeout: float = 4.0,
-                               retries: int = 0):
+                               retries: int = 0, device: Optional[int] = None):
         """ReadPropertyMultiple over MS/TP.
 
         MS/TP frames are capped at 501 octets, so a large response would have to
@@ -573,7 +578,8 @@ class MstpClient:
     def write_property(self, mac: int, obj_type: int, instance: int,
                        prop_id: int, value, priority: Optional[int] = None,
                        array_index: Optional[int] = None,
-                       timeout: float = 3.0) -> bool:
+                       timeout: float = 3.0, retries: int = 0,
+                       device: Optional[int] = None) -> bool:
         from . import encoding as enc
         from .client import BacnetError
 

@@ -1,0 +1,12 @@
+# Python
+__pycache__/
+*.pyc
+
+# Build output (build_windows.bat, build_linux.sh, PyInstaller, Inno Setup)
+.venv/
+build/
+dist/
+installer/Output/
+
+# Node tooling for tools/ui_check.js
+node_modules/

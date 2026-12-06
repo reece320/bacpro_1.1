@@ -105,30 +105,21 @@ def main():
               and isinstance(props.get((PROPERTIES["object-list"], 1)), dict), props)
 
         print("== segmented ComplexACK ==")
+        # bacpro never offers segmentation, so a segmented reply is a device
+        # misbehaving.  It must fail the request at once with a clear error,
+        # not leave it to time out.
         import threading
-        from bacnet.client import encode_rpm, parse_rpm_ack
-        captured = []
-        original_send = sim._send
-        sim._send = lambda apdu, a, device=None: captured.append(apdu)
-        try:
-            sim._handle_rpm(encode_rpm(42, [(8, inst, [PROPERTIES["object-name"],
-                                                       PROPERTIES["vendor-name"]])]), addr)
-        finally:
-            sim._send = original_send
-        ack = captured[0]
-        service_data = ack[3:]
-        slot = {"event": threading.Event(), "value": None, "error": None,
-                "segment_parser": lambda data: {"rpm": parse_rpm_ack(data)}}
+        slot = {"event": threading.Event(), "value": None, "error": None}
         with client._pending_lock:
-            client._pending[ack[1]] = slot
-        split = len(service_data) // 2
-        client._handle_segment(bytes([0x38, ack[1], 0, 1]) + service_data[:split], addr)
-        check("partial segment is not accepted", not slot["event"].is_set())
-        client._handle_segment(bytes([0x38, ack[1], 1, 1]) + service_data[split:], addr)
-        check("segmented response is reassembled", slot["event"].is_set()
-              and bool(slot["value"]["rpm"]), slot["value"])
+            client._pending[42] = slot
+        segment = bytes([0x38, 42, 0, 1, 0x0E]) + b"\x0c\x02\x00\x03\xe9"
+        client._process_npdu(bytes([0x01, 0x00]) + segment, addr)
+        check("a segmented reply fails the request immediately",
+              slot["event"].is_set() and slot["error"] is not None, slot)
+        check("the error says why",
+              "segmented" in str(slot["error"]), str(slot["error"]))
         with client._pending_lock:
-            client._pending.pop(ack[1], None)
+            client._pending.pop(42, None)
 
         print("== client socket / port ownership ==")
         # 47808 may legitimately be held by a running bacpro (or another BACnet

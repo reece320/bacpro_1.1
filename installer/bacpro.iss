@@ -14,7 +14,11 @@
 ; ===========================================================================
 
 #define AppName        "bacpro"
-#define AppVersion     "1.8.1"
+; The version is read from the VERSION file at the project root, the single
+; place it is set (the app and the API read the same file).
+#define VersionFile    FileOpen(AddBackslash(SourcePath) + "..\VERSION")
+#define AppVersion     Trim(FileRead(VersionFile))
+#expr FileClose(VersionFile)
 #define AppPublisher   "bacpro"
 #define AppExe         "bacpro.exe"
 #define AppId          "{{8F2A6C41-5B7E-4E2A-9C1D-3B7A0F5E6D21}"

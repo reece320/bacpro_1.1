@@ -493,7 +493,7 @@ def test_refresh_is_scoped_to_the_selected_type():
 
         server.read_live_batch = spy
         try:
-            data = server.load_device(addr := ("127.0.0.1", 47863), 5005,
+            data = server.load_device(("127.0.0.1", 47863), 5005,
                                       refresh=True, only_types=[0])
         finally:
             server.read_live_batch = real
@@ -599,7 +599,10 @@ def test_disk_cache_round_trip():
     import json as _json
     import os as _os
     import shutil as _shutil
-    cache_root = _os.path.expanduser("~/.local/share/bacpro/devices")
+    # Ask the app where it keeps its data: %LOCALAPPDATA%\bacpro on Windows,
+    # ~/.local/share/bacpro on Linux.  A hard-coded Linux path made this test
+    # crash on Windows.
+    cache_root = _os.path.join(server._data_dir(), "devices")
     _shutil.rmtree(cache_root, ignore_errors=True)
     sim = BacnetSimulator(port=47866, site_device=True, latency=0.01)
     sim.start()
@@ -696,6 +699,286 @@ def test_batch_sizing_follows_the_apdu():
 
 
 
+def test_routed_controllers_load_their_own_points():
+    print("== controllers behind a router load their own points ==")
+    sim = BacnetSimulator(port=47864, router_net=100)
+    sim.start()
+    time.sleep(0.3)
+    server.ip_client.demo_target = False
+    addr = ("127.0.0.1", 47864)
+    try:
+        found = server.ip_client.who_is(targets=[addr], timeout=1.2,
+                                        unicast_only=True)
+        ids = {d["device_instance"] for d in found}
+        check("Who-Is through the router finds the ARCNET controllers",
+              {7001, 7002, 7003} <= ids, sorted(ids))
+        names = {}
+        for inst in (7001, 7002, 7003):
+            server.CACHE.clear()
+            data = server.load_device(addr, inst, refresh=True)
+            dev = [o for o in data["objects"] if o["type"] == 8]
+            points = [o for o in data["objects"] if o["type"] != 8]
+            names[inst] = dev[0]["name"] if dev else None
+            check(f"{inst}: points load through the router", len(points) > 0,
+                  len(points))
+            check(f"{inst}: its own device object is in its list",
+                  any(o["instance"] == inst for o in dev),
+                  [o["instance"] for o in dev])
+            check(f"{inst}: live values came back",
+                  any(o.get("present_value") is not None for o in points))
+        check("each routed controller reports its own name",
+              len(set(names.values())) == 3, names)
+
+        # A write to one routed controller must not reach a neighbour.
+        before = server.link_read(addr, 1, 1, 85, device=7001)
+        server.link_write(addr, 1, 1, 85, 42.0, priority=8, device=7002)
+        check("write lands on the addressed routed controller",
+              server.link_read(addr, 1, 1, 85, device=7002) == 42.0)
+        after = server.link_read(addr, 1, 1, 85, device=7001)
+        check("the neighbouring controller is untouched",
+              abs(after - before) < 3.0, (before, after))
+        server.link_write(addr, 1, 1, 85, None, priority=8, device=7002)
+    finally:
+        server.CACHE.clear()
+        sim.stop()
+
+
+def test_device_that_ignores_rpm():
+    print("== a device that silently ignores ReadPropertyMultiple (pCOWeb) ==")
+    sim = BacnetSimulator(port=47865)
+    sim.drop_rpm = True
+    sim.start()
+    time.sleep(0.3)
+    server.ip_client.demo_target = False
+    addr = ("127.0.0.1", 47865)
+    try:
+        found = server.ip_client.who_is(targets=[addr], timeout=1.0, unicast_only=True)
+        iam = next((d for d in found if d["device_instance"] == 1001), None)
+        check("it answers Who-Is", iam is not None)
+        if iam is None:
+            return
+        started = time.time()
+        summary = server.read_device_summary(addr, iam)
+        took = time.time() - started
+        check("its device summary reads", summary["status"] == "identified",
+              summary.get("detail"))
+        check("well inside the scan's time limit", took < 6.0, f"{took:.1f}s")
+        server.CACHE.clear()
+        started = time.time()
+        data = server.load_device(addr, 1001, refresh=True)
+        took = time.time() - started
+        points = [o for o in data["objects"] if o["type"] != 8]
+        check("its points load", len(points) > 0, len(points))
+        check("with live values",
+              any(o.get("present_value") is not None for o in points))
+        check("the point load is quick", took < 15.0, f"{took:.1f}s")
+    finally:
+        server.CACHE.clear()
+        server.RPM_UNSUPPORTED.clear()
+        sim.stop()
+
+
+def test_ignores_rpm_opened_without_scan():
+    print("== the same device opened from the inventory, before any scan ==")
+    sim = BacnetSimulator(port=47866)
+    sim.drop_rpm = True
+    sim.start()
+    time.sleep(0.3)
+    addr = ("127.0.0.1", 47866)
+    try:
+        server.CACHE.clear()
+        started = time.time()
+        data = server.load_device(addr, 1001, refresh=True)
+        took = time.time() - started
+        points = [o for o in data["objects"] if o["type"] != 8]
+        check("points load without a scan", len(points) > 0, len(points))
+        check("quickly", took < 15.0, f"{took:.1f}s")
+    finally:
+        server.CACHE.clear()
+        server.RPM_UNSUPPORTED.clear()
+        sim.stop()
+
+
+def test_one_lost_rpm_does_not_demote():
+    print("== one lost ReadPropertyMultiple reply does not demote an RPM device ==")
+    sim = BacnetSimulator(port=47867)
+    sim.start()
+    time.sleep(0.3)
+    client = server.ip_client
+    real_plan = client._send_plan
+    # One usable route only -- the situation on a PC that shares UDP 47808
+    # with a BMS server, where a single loss used to be enough.
+    client._send_plan = lambda a, d=None, include_direct=False: (
+        real_plan(a, d, include_direct)[0][:1], False)
+    handler = sim._handle_rpm
+    state = {"lost": 0}
+
+    def lose_one(apdu, addr, route=None):
+        if state["lost"] == 0:
+            state["lost"] += 1
+            return
+        return handler(apdu, addr, route)
+    sim._handle_rpm = lose_one
+    addr = ("127.0.0.1", 47867)
+    try:
+        client.who_is(targets=[addr], timeout=1.0, unicast_only=True)
+        values = server.read_props(addr, 8, 1001, [77, 70], device=1001)
+        check("the read still completes", values.get(77) is not None, values)
+        key = server._dev_key("ip", addr, 1001)
+        check("RPM stays enabled after one lost reply",
+              key not in server.RPM_UNSUPPORTED)
+    finally:
+        client._send_plan = real_plan
+        server.RPM_UNSUPPORTED.clear()
+        sim.stop()
+
+
+def test_retry_unreadable_endpoint():
+    print("== Retry unreadable (/api/devices/recheck) ==")
+    sim = BacnetSimulator(port=47868)
+    sim.start()
+    time.sleep(0.3)
+    server.ip_client.demo_target = False
+    client = server.app.test_client()
+    try:
+        params = server._scan_params({"targets": "127.0.0.1:47868", "timeout": 1})
+        params["report_missing"] = False
+        job = server.start_scan(params)
+        deadline = time.time() + 30
+        while job["finished"] is None and time.time() < deadline:
+            time.sleep(0.05)
+        row = next(r for r in job["rows"].values() if r["instance"] == 2002)
+        # Pretend the scan had missed it, as a busy trunk would.
+        row.update(status="unreadable", detail="missed", name="Device-2002")
+        res = client.post("/api/devices/recheck",
+                          json={"devices": [server.json_safe(row)]})
+        data = res.get_json()
+        check("recheck answers", res.status_code == 200, res.status_code)
+        check("the controller is read again",
+              data["recovered"] == 1 and data["devices"][0]["status"] == "identified",
+              data)
+        check("its real name comes back",
+              data["devices"][0]["name"] == "VAV-2-14", data["devices"][0]["name"])
+        check("the scan's row is updated too", row["status"] == "identified",
+              row["status"])
+        check("the scan's counts follow", job["counts"]["unreadable"] == 0,
+              job["counts"])
+        bad = client.post("/api/devices/recheck", json={})
+        check("an empty request is rejected", bad.status_code == 400, bad.status_code)
+    finally:
+        sim.stop()
+
+
+def test_unreadable_explanations():
+    print("== unreadable explanations ==")
+    real = server._port_sharers
+    addr = ("192.0.2.77", 47808)
+    try:
+        server._port_sharers = lambda: [{"name": "WebCTRL.exe", "pid": 1}]
+        text = server._unreachable_detail(addr, 4242)
+        check("with a BMS server on this PC, 'offline' is named first",
+              "offline" in text and text.index("offline") < text.index("47808"), text)
+        check("and the BMS server is named", "WebCTRL.exe" in text, text)
+        server._port_sharers = lambda: []
+        text = server._unreachable_detail(addr, 4242)
+        check("without one, the port explanation is not given",
+              "WebCTRL" not in text and "owns" not in text, text)
+    finally:
+        server._port_sharers = real
+
+
+def test_documented_endpoints():
+    print("== documented API endpoints with no UI caller ==")
+    sim = BacnetSimulator(port=47872)
+    sim.start()
+    time.sleep(0.3)
+    server.ip_client.demo_target = False
+    client = server.app.test_client()
+    try:
+        res = client.get("/api/discover?targets=127.0.0.1:47872&timeout=1")
+        ids = sorted(d["instance"] for d in (res.get_json() or {}).get("devices", []))
+        check("GET /api/discover finds the controllers at a target",
+              res.status_code == 200 and {1001, 2002, 3003} <= set(ids), (res.status_code, ids))
+        named = {d["instance"]: d["name"] for d in res.get_json()["devices"]}
+        check("and reads their names", named.get(1001) == "AHU-1", named)
+
+        res = client.post("/api/read", json={"address": "127.0.0.1:47872",
+                                             "object_type": 8, "instance": 1001,
+                                             "property": 77, "device_instance": 1001})
+        check("POST /api/read reads one property",
+              res.status_code == 200 and res.get_json().get("value") == "AHU-1",
+              res.get_json())
+        bad = client.post("/api/read", json={"address": "127.0.0.1:47872"})
+        check("POST /api/read rejects a request with no object", bad.status_code == 400,
+              bad.status_code)
+
+        res = client.get("/api/mstp/status")
+        check("GET /api/mstp/status reports a closed link",
+              res.status_code == 200 and res.get_json().get("connected") is False,
+              res.get_json())
+
+        bbmd = "127.0.0.1:47872"
+        reg = client.post("/api/bbmd/register", json={"bbmd": bbmd, "ttl": 60})
+        check("registering with the simulator's BBMD works", reg.status_code == 200,
+              reg.get_json())
+        fdt = client.get(f"/api/bbmd/fdt?bbmd={bbmd}").get_json()
+        entries = fdt.get("entries") or fdt.get("fdt") or []
+        check("the BBMD lists the registration", len(entries) >= 1, fdt)
+        if entries:
+            entry = entries[0]
+            res = client.post("/api/bbmd/delete", json={"bbmd": bbmd,
+                                                        "address": entry["address"],
+                                                        "port": entry["port"]})
+            check("POST /api/bbmd/delete removes the entry",
+                  res.status_code == 200 and res.get_json().get("ok"), res.get_json())
+            after = client.get(f"/api/bbmd/fdt?bbmd={bbmd}").get_json()
+            left = [e for e in (after.get("entries") or after.get("fdt") or [])
+                    if e["port"] == entry["port"]]
+            check("and it is gone from the table", not left, after)
+        client.post("/api/bbmd/unregister")
+    finally:
+        sim.stop()
+
+
+def test_commissioning_log_persists():
+    print("== the commissioning log survives a restart ==")
+    import os as _os
+    import tempfile as _tempfile
+    import audit_log
+    path = _os.path.join(_tempfile.mkdtemp(), "audit.jsonl")
+    audit_log.configure(path)
+    sim = BacnetSimulator(port=47873)
+    sim.start()
+    time.sleep(0.3)
+    client = server.app.test_client()
+    try:
+        res = client.post("/api/write", json={"address": "127.0.0.1:47873",
+                                              "object_type": 2, "instance": 101,
+                                              "value": 21.5, "priority": 8,
+                                              "point_name": "Static Pressure Setpoint",
+                                              "device_name": "AHU-1",
+                                              "device_instance": 1001})
+        check("a write is accepted", res.status_code == 200, res.get_json())
+        client.post("/api/write", json={"address": "127.0.0.1:47873",
+                                        "object_type": 2, "instance": 101,
+                                        "relinquish": True, "device_instance": 1001})
+        check("the log file exists on disk", _os.path.getsize(path) > 0)
+        audit_log.configure(path)                   # what a restart does
+        entries = client.get("/api/audit").get_json()["entries"]
+        check("after a restart the writes are still listed",
+              any(e.get("point") == "Static Pressure Setpoint" for e in entries), entries)
+        csv_res = client.get("/api/audit/export")
+        text = csv_res.get_data(as_text=True)
+        check("Export CSV downloads the log",
+              csv_res.status_code == 200 and "attachment" in
+              csv_res.headers.get("Content-Disposition", ""), csv_res.headers)
+        check("with the write in it", "Static Pressure Setpoint" in text
+              and "21.5" in text, text[:200])
+    finally:
+        sim.stop()
+        audit_log.configure(_os.path.join(server._data_dir(), "audit.jsonl"))
+
+
 def main():
     test_all_nine_types()
     test_writes_to_every_commandable_type()
@@ -715,6 +998,14 @@ def main():
     test_written_badge_tracks_operator_writes()
     test_disk_cache_round_trip()
     test_batch_sizing_follows_the_apdu()
+    test_routed_controllers_load_their_own_points()
+    test_device_that_ignores_rpm()
+    test_ignores_rpm_opened_without_scan()
+    test_one_lost_rpm_does_not_demote()
+    test_retry_unreadable_endpoint()
+    test_unreadable_explanations()
+    test_documented_endpoints()
+    test_commissioning_log_persists()
     print(f"\n{PASS} passed, {FAIL} failed")
     return 1 if FAIL else 0
 

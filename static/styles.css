@@ -6,7 +6,7 @@
   --navy-600: #1b3a55;
   --ink: #16212c;
   --ink-2: #425466;
-  --ink-3: #6b7d8f;
+  --ink-3: #56687a;   /* >= 4.5:1 on every light background used (WCAG AA) */
   --line: #dbe3ea;
   --line-2: #eef2f6;
   --bg: #f2f5f8;
@@ -107,7 +107,7 @@ button { cursor: pointer; }
   font-size: 9px; border-radius: 999px; padding: 1px 5px; font-weight: 700;
 }
 .rail-spacer { flex: 1; }
-.rail-foot { text-align: center; color: #4d6b83; font-size: 9.5px; padding-bottom: 4px; }
+.rail-foot { text-align: center; color: #8aa2b6; font-size: 9.5px; padding-bottom: 4px; }
 
 /* --------------------------------------------------------------- sidebar */
 .sidebar {
@@ -153,6 +153,9 @@ button { cursor: pointer; }
   padding: 7px 11px; font-weight: 600; font-size: 12px; white-space: nowrap;
 }
 .btn:hover { background: #f4f7fa; }
+a.btn { text-decoration: none; }
+/* Keyboard focus on a point row (Tab / arrow keys) must be visible. */
+.vrow:focus-visible { outline: 2px solid #2f6fd0; outline-offset: -2px; }
 .btn.primary { background: var(--red); border-color: var(--red); color: #fff; }
 .btn.primary:hover { background: var(--red-dark); border-color: var(--red-dark); }
 .btn.tiny { padding: 4px 9px; font-size: 11px; }
@@ -217,7 +220,7 @@ button { cursor: pointer; }
 .online-dot { width: 6px; height: 6px; border-radius: 50%; background: var(--green); }
 .sidebar-foot {
   border-top: 1px solid var(--line); padding: 9px 14px; font-size: 9.5px;
-  color: #7b8d9d; line-height: 1.55; background: #f7f9fb;
+  color: var(--ink-3); line-height: 1.55; background: #f7f9fb;
 }
 
 /* ------------------------------------------------------------------ main */
@@ -298,7 +301,7 @@ button { cursor: pointer; }
 .search-box input:focus { border-color: var(--blue); }
 .live-pill {
   display: inline-flex; align-items: center; gap: 5px; font-size: 10px; font-weight: 700;
-  letter-spacing: .8px; color: var(--green); background: #e8f6ee; border-radius: 999px;
+  letter-spacing: .8px; color: #17703f; background: #e8f6ee; border-radius: 999px;
   padding: 3px 8px; border: 1px solid #cbe9d8;
 }
 .live-pill i { width: 6px; height: 6px; border-radius: 50%; background: var(--green); animation: pulse 2s infinite; }
@@ -365,7 +368,7 @@ table.points thead th.sorted .sort-arrow { opacity: 1; }
 .st-fault { background: #fff4e0; color: #8a5a00; }
 .st-oos { background: #eef2f6; color: #55697b; }
 .st-override { background: #e8f1fa; color: #14568c; }
-.st-unknown { background: #eef2f6; color: #6b7d8f; }
+.st-unknown { background: #eef2f6; color: var(--ink-3); }
 .table-foot {
   display: flex; justify-content: space-between; padding: 7px 10px; font-size: 10.5px;
   color: var(--ink-3); border-top: 1px solid var(--line-2); background: #fbfcfd;
@@ -374,11 +377,12 @@ table.points thead th.sorted .sort-arrow { opacity: 1; }
 /* info / network grids */
 .info-grid { display: grid; grid-template-columns: 1fr 1fr; gap: 12px; }
 .info-card { background: #fff; border: 1px solid var(--line); border-radius: var(--radius); box-shadow: var(--shadow); }
-.info-card h3 {
+.info-card h2, .info-card h3 {
   margin: 0; padding: 9px 12px; font-size: 10px; letter-spacing: 1.1px;
   text-transform: uppercase; color: var(--ink-3); border-bottom: 1px solid var(--line-2);
   background: #fbfcfd; border-radius: var(--radius) var(--radius) 0 0;
 }
+.info-list { margin: 0; }
 .info-row { display: flex; justify-content: space-between; gap: 12px; padding: 7px 12px; border-bottom: 1px solid var(--line-2); font-size: 12px; }
 .info-row:last-child { border-bottom: 0; }
 .info-row dt { color: var(--ink-3); margin: 0; }
@@ -435,7 +439,7 @@ body.dw-resizing .shell { transition: none; }
 }
 .drawer-typehint .ico { width: 12px; height: 12px; opacity: .6; flex: 0 0 auto; }
 .drawer-body { padding: 12px 16px 20px; display: flex; flex-direction: column; gap: 14px; }
-.drawer-section h4 {
+.drawer-section h3, .drawer-section h4 {
   margin: 0 0 6px; font-size: 9.5px; letter-spacing: 1.1px; text-transform: uppercase;
   color: var(--ink-3); font-weight: 700;
 }
@@ -471,6 +475,10 @@ body.dw-resizing .shell { transition: none; }
 }
 .toast.error { border-left-color: var(--red); }
 .toast.info { border-left-color: #4aa3e8; }
+/* "ok" and "warn" are used by the app (refresh, settings, scan summary) but
+   had no rule, so a warning looked exactly like a success. */
+.toast.ok { border-left-color: #3ddc84; }
+.toast.warn { border-left-color: #f0b44c; }
 @keyframes slide-in { from { transform: translateY(8px); opacity: 0; } to { transform: none; opacity: 1; } }
 
 /* status bar */
@@ -513,21 +521,13 @@ body.dw-resizing .shell { transition: none; }
 }
 
 /* ------------------------------------------------------------------ modbus */
-.mod-bar {
-  display: flex; align-items: flex-end; gap: 10px; flex-wrap: wrap;
-  background: #fff; border: 1px solid var(--line); border-radius: var(--radius);
-  padding: 12px 14px; margin-bottom: 12px;
-}
-.mod-bar .field { margin: 0; min-width: 96px; }
-.mod-bar .field.grow { flex: 1 1 160px; }
-.mod-bar .spacer { flex: 1 1 auto; }
 .mod-grid { display: grid; grid-template-columns: 1fr 1fr; gap: 12px; margin-bottom: 12px; }
 @media (max-width: 1180px) { .mod-grid { grid-template-columns: 1fr; } }
 .mod-card {
   background: #fff; border: 1px solid var(--line); border-radius: var(--radius);
   padding: 12px 14px;
 }
-.mod-card h3 { margin: 0 0 10px; font-size: 13px; letter-spacing: .02em; }
+.mod-card h2, .mod-card h3 { margin: 0 0 10px; font-size: 13px; letter-spacing: .02em; }
 .mod-card .row { display: flex; gap: 8px; flex-wrap: wrap; align-items: flex-end; }
 .mod-card .row .field { margin: 0; }
 .mod-note { font-size: 11.5px; color: var(--ink-3); line-height: 1.55; margin-top: 8px; }
@@ -615,7 +615,7 @@ table.reg.traffic td.err { color: var(--red-dark); font-weight: 600; font-family
 .log-toggle {
   display: flex; align-items: center; gap: 6px; width: 100%;
   margin: 0; padding: 5px 8px; border: 0; border-radius: 6px;
-  background: transparent; color: #6b7c8c; font-size: 10.5px; cursor: pointer;
+  background: transparent; color: var(--ink-3); font-size: 10.5px; cursor: pointer;
   font-family: inherit; text-align: left;
 }
 .log-toggle:hover { background: #eef3f7; color: #2c3a47; }
@@ -660,7 +660,7 @@ table.reg.traffic td.err { color: var(--red-dark); font-weight: 600; font-family
   background: #fdecea; color: #a11a12; vertical-align: 1px;
 }
 .device-card .device-flag.probing { background: #fdf3e2; color: #8a5a12; }
-.device-card .device-flag.silent { background: #eef1f4; color: #6b7a88; }
+.device-card .device-flag.silent { background: #eef1f4; color: var(--ink-3); }
 
 /* Virtualised point table: the scroller owns the scrollbar, the footer stays
    pinned, and every row is exactly ROW_H tall so offsets are pure arithmetic. */
@@ -686,7 +686,7 @@ table.points tbody tr.vspacer td { padding: 0 !important; border: 0 !important; 
 }
 .mod-flag.busy { background: #fdf3e2; color: #8a5a12; }
 .mod-flag.gateway-fault { background: #f3e8fd; color: #6b2fa0; }
-.scan-chip.mute { background: #eef1f4; color: #6b7a88; }
+.scan-chip.mute { background: #eef1f4; color: var(--ink-3); }
 .scan-chip.mute b { color: #55636f; }
 
 /* --- Diagnose a device that answers Who-Is but not ReadProperty ---------- */
@@ -714,11 +714,11 @@ table.points tbody tr.vspacer td { padding: 0 !important; border: 0 !important; 
 
 /* --- Settings ------------------------------------------------------------ */
 .view-head { display: flex; align-items: flex-start; justify-content: space-between; gap: 16px; margin-bottom: 14px; }
-.view-head h2 { margin: 0 0 2px; font-size: 17px; }
+.view-head h1, .view-head h2 { margin: 0 0 2px; font-size: 17px; }
 .view-head p { margin: 0; font-size: 12px; }
 .settings-card { margin-bottom: 16px; padding: 16px 18px; }
 .settings-card .card-head { display: flex; align-items: baseline; justify-content: space-between; gap: 12px; margin-bottom: 6px; }
-.settings-card .card-head h3 { margin: 0; font-size: 13.5px; }
+.settings-card .card-head h2, .settings-card .card-head h3 { margin: 0; font-size: 13.5px; }
 .settings-note { margin: 0 0 14px; font-size: 12px; line-height: 1.55; color: var(--muted); max-width: 720px; }
 .type-grid { display: grid; grid-template-columns: repeat(auto-fill, minmax(148px, 1fr)); gap: 2px 8px; }
 .type-row {
@@ -729,11 +729,10 @@ table.points tbody tr.vspacer td { padding: 0 !important; border: 0 !important; 
 .type-row.is-point { border-color: var(--line); background: rgba(64,132,214,.05); }
 .type-row input { margin: 0; accent-color: #2f6fd0; }
 .type-row .type-name { flex: 1; }
-.type-row .type-id { font-size: 10px; color: var(--ink-3, #8a9aa8); font-variant-numeric: tabular-nums; }
 .type-row .type-name { white-space: nowrap; overflow: hidden; text-overflow: ellipsis; }
 /* brief "what does this do" tag, on the same line as the type name */
 .type-row .type-blurb {
-  font-size: 10.2px; line-height: 1.2; color: var(--ink-3, #8a9aa8);
+  font-size: 10.2px; line-height: 1.2; color: var(--ink-3);
   white-space: nowrap; overflow: hidden; text-overflow: ellipsis;
   max-width: 52%; text-align: right;
 }
@@ -741,11 +740,6 @@ table.points tbody tr.vspacer td { padding: 0 !important; border: 0 !important; 
 #set-types { grid-column: 1 / -1; }
 #set-types .type-grid { grid-template-columns: repeat(auto-fill, minmax(232px, 1fr)); gap: 1px 12px; }
 .settings-actions { display: flex; justify-content: flex-end; gap: 8px; margin-top: 16px; }
-.poll-row { display: flex; align-items: center; gap: 8px; font-size: 12.5px; }
-.poll-row input {
-  width: 68px; padding: 5px 8px; border: 1px solid var(--line); border-radius: 5px;
-  font: inherit; font-size: 12.5px; text-align: right;
-}
 
 /* ---------------------------------------------- sidebar panels & controls */
 .sidebar { position: relative; }
@@ -891,7 +885,7 @@ body.sb-resizing .shell { transition: none; }
 }
 .settings-wrap > .settings-card { margin: 0; padding: 9px 11px 7px; }
 .settings-wrap .card-head { margin-bottom: 2px; }
-.settings-wrap .card-head h3 { font-size: 12.5px; }
+.settings-wrap .card-head h2, .settings-wrap .card-head h3 { font-size: 12.5px; }
 .settings-wrap .settings-note { margin: 0 0 5px; font-size: 10.4px; line-height: 1.4; }
 .head-actions { display: flex; gap: 8px; flex: none; }
 .set-grid { display: grid; grid-template-columns: 1fr; gap: 0; }
@@ -1036,6 +1030,11 @@ body.dense .table-wrap td { padding-top: 2px; padding-bottom: 2px; }
 .arch-node-main { display: flex; flex-direction: column; gap: 1px; min-width: 0; flex: 1 1 auto; }
 .arch-name { font-size: 12.5px; font-weight: 650; }
 .arch-sub { font-size: 10.5px; color: var(--ink-3); font-family: var(--mono); }
+.arch-why {
+  font-size: 11px; color: #a3352c; line-height: 1.35; margin-top: 2px;
+  display: -webkit-box; -webkit-line-clamp: 2; -webkit-box-orient: vertical;
+  overflow: hidden; white-space: normal;
+}
 .arch-dot {
   width: 7px; height: 7px; border-radius: 50%; flex: 0 0 auto;
   background: #9fb0bd;
@@ -1105,3 +1104,12 @@ body.dense .table-wrap td { padding-top: 2px; padding-bottom: 2px; }
 .crumb-back:hover { text-decoration: underline; }
 .crumb-back .ico { width: 13px; height: 13px; }
 .crumb-sep { color: var(--ink-3); }
+
+/* Shown while another program holds UDP 47808 (see /api/status). */
+.port-banner {
+  margin: 8px 0 2px; padding: 8px 10px; border-radius: 6px;
+  background: #fdf3e2; border: 1px solid #f0d9ad; color: #6b4610;
+  font-size: 11.5px; line-height: 1.4; display: flex; flex-direction: column; gap: 3px;
+}
+.port-banner[hidden] { display: none; }
+.port-banner b { font-size: 12px; color: #8a5a12; }

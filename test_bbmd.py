@@ -43,8 +43,15 @@ def test_bbmd():
               any(e["address"] == "127.0.0.1" and e["port"] == 47830 for e in bdt), bdt)
 
         fdt = client.read_fdt(bbmd)
+        # bacpro registers from its own adapter socket (so that replies and
+        # forwarded broadcasts reach it even when a BMS server on the same PC
+        # holds 47808), so that is the port the BBMD must list.
+        own_port = client._bbmd_sock(bbmd).getsockname()[1]
+        receiver = next(e["sock"] for e in client.socks if e["role"] == "recv")
+        check("BBMD traffic leaves from bacpro's own socket, not the shared receiver",
+              client._bbmd_sock(bbmd) is not receiver)
         check("read-FDT lists this client",
-              any(e["port"] == 47820 for e in fdt), fdt)
+              any(e["port"] == own_port for e in fdt), (own_port, fdt))
         check("FDT entry carries the requested TTL",
               any(e["ttl"] == 60 for e in fdt), fdt)
 
@@ -103,6 +110,10 @@ def test_load_pipeline():
     time.sleep(0.3)
     import server
     server.CACHE.clear()
+    # Start from a cold device: a walk saved to disk by an earlier run would
+    # be reused, the "single walk" below would then be a live pass only, and
+    # the comparison would be meaningless.
+    server.app.test_client().post("/api/cache/clear")
 
     calls = {"rpm": 0}
     original = server.ip_client.read_property_multiple

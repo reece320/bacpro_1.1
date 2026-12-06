@@ -553,6 +553,16 @@
         if (state.view === "devices" && !state.selected) {
           renderMain();
         }
+        // One automatic second chance for controllers that missed the scan.
+        // A busy trunk or a controller mid-reboot usually answers a few
+        // seconds later; doing it here saves the operator pressing Retry.
+        // It runs after the scan has finished, so it never delays results.
+        const missed = retryable().filter((d) => d.status !== "silent").length;
+        if (!payload.cancelled && payload.phase !== "failed" && missed &&
+            missed <= 50 && state.autoRetriedScan !== id) {
+          state.autoRetriedScan = id;
+          setTimeout(() => retryUnreadable(null, { auto: true }), 1500);
+        }
       }
     } catch (err) {
       if (state.scanTimer) clearInterval(state.scanTimer);
@@ -707,14 +717,14 @@
     if (!state.devices.length) {
       list.dataset.sig = "";
       list.innerHTML =
-        '<div style="padding:18px 10px;text-align:center;color:#8a9aa8;font-size:11.5px;line-height:1.6">' +
+        '<div style="padding:18px 10px;text-align:center;color:var(--ink-3);font-size:11.5px;line-height:1.6">' +
         "No devices yet.<br>Run a scan to populate the station.</div>";
       return;
     }
     if (!shown.length) {
       list.dataset.sig = "";
       list.innerHTML =
-        '<div style="padding:18px 10px;text-align:center;color:#8a9aa8;font-size:11.5px;line-height:1.6">' +
+        '<div style="padding:18px 10px;text-align:center;color:var(--ink-3);font-size:11.5px;line-height:1.6">' +
         `No device matches \u201c${esc(state.deviceFilter)}\u201d.</div>`;
       return;
     }
@@ -839,9 +849,10 @@ function diagAdvice(data) {
       "route back to this PC.";
   }
   if (route.snet !== undefined && route.snet !== null) {
-    return "This device is on BACnet network " + route.snet + " behind a router. " +
-      "The router answered for it but is not forwarding our unicast reply \u2014 " +
-      "check its routing table, or add the network number to the BBMD.";
+    return "This device is on BACnet network " + route.snet + " behind a router, " +
+      "and no routed read was answered. It answered Who-Is, so the route exists: " +
+      "the device is most likely offline, busy, or still booting. Check it in the " +
+      "BMS front end, then press Try again.";
   }
   const ports = [...new Set((data.results || []).map((r) => r.source_port))];
   return "The device answered the broadcast but ignored a read from port" +
@@ -863,7 +874,8 @@ async function diagnoseDevice() {
   out.innerHTML = '<p class="diag-note">Trying every route to ' +
     esc(device.address) + "\u2026</p>";
   try {
-    const url = "/api/diagnose?address=" + encodeURIComponent(device.address) +
+    const url = "/api/diagnose?address=" +
+      encodeURIComponent(`${device.address}:${device.port || 47808}`) +
       "&instance=" + encodeURIComponent(device.instance);
     const res = await fetch(url);
     const data = await res.json();
@@ -888,9 +900,16 @@ async function diagnoseDevice() {
       "</tr></thead><tbody>" + rows + "</tbody></table></div>" +
       (data.working
         ? '<p class="diag-note ok">Working route: <b>' + esc(data.working) +
-          "</b>. bacpro will use this from now on.</p>"
+          "</b>. bacpro will use this from now on \u2014 loading the controller\u2026</p>"
         : '<p class="diag-note bad">No route answered. ' +
           esc(diagAdvice(data)) + "</p>");
+    if (data.working && state.selected === sel) {
+      // The device answers: load it now instead of leaving the operator on a
+      // "Could not load device" page with a working route in front of them.
+      setTimeout(() => {
+        if (state.selected === sel) loadDevice(true);
+      }, 600);
+    }
   } catch (err) {
     out.innerHTML = '<p class="diag-note bad">' + esc(err.message) + "</p>";
   }
@@ -937,6 +956,13 @@ async function loadDevice(refresh) {
       const data = await api("/api/device?" + params.toString());
       if (seq !== loadSeq) return;   // superseded by a newer request
       state.data = data;
+      // It answered, so it is no longer "unreadable": update the scan row so
+      // the summary, the sidebar and the Retry count agree with what is shown.
+      const dev = state.selected && state.selected.device;
+      if (dev && ["unreadable", "refused", "silent"].includes(dev.status)) {
+        dev.status = "identified";
+        dev.detail = null;
+      }
       recordHistory(data.objects || []);
       state.lastUpdated = new Date();
       $("#statusUpdated").textContent =
@@ -1250,7 +1276,13 @@ async function loadDevice(refresh) {
       `<button type="button" class="arch-node ${role}" data-inst="${esc(device.instance)}">` +
       `<span class="arch-dot ${tone}"></span>` +
       `<span class="arch-node-main"><span class="arch-name">${esc(device.name)}</span>` +
-      `<span class="arch-sub">#${esc(device.instance)} \u00b7 ${esc(device.model || "\u2014")} \u00b7 ${sub}</span></span>` +
+      `<span class="arch-sub">#${esc(device.instance)} \u00b7 ${esc(device.model || "\u2014")} \u00b7 ${sub}</span>` +
+      // Say *why* a controller is not operational, right where the operator
+      // is looking, instead of a bare "Unreadable" badge.
+      (["unreadable", "refused", "conflict", "silent"].includes(device.status) && device.detail
+        ? `<span class="arch-why" title="${esc(device.detail)}">${esc(device.detail)}</span>`
+        : "") +
+      "</span>" +
       `<span class="arch-state ${tone}">${esc(STATUS_LABEL[device.status] || "Operational")}</span>` +
       `<span class="arch-open">Open \u203a</span>` +
       "</button>"
@@ -1320,10 +1352,10 @@ async function loadDevice(refresh) {
       `<td class="mono">${addr}</td>` +
       `<td class="mono">${net}</td>` +
       `<td class="mono">${mac}</td>` +
-      `<td class="mono">${device.max_apdu || "\u2014"}</td>` +
+      `<td class="mono">${esc(device.max_apdu || "\u2014")}</td>` +
       `<td>${esc(device.segmentation || "\u2014")}</td>` +
       `<td><span class="arch-state ${tone}">${esc(STATUS_LABEL[device.status] || "Operational")}</span></td>` +
-      `<td class="mono">${device.rtt_ms ? device.rtt_ms + " ms" : "\u2014"}</td>` +
+      `<td class="mono">${device.rtt_ms ? esc(device.rtt_ms) + " ms" : "\u2014"}</td>` +
       "</tr>"
     );
   }
@@ -1349,6 +1381,10 @@ async function loadDevice(refresh) {
       `<span class="chip">${segs.length} segment${segs.length === 1 ? "" : "s"}</span>` +
       "</div></div>" +
       '<div class="header-actions">' +
+      (retryable().length
+        ? `<button class="btn primary" id="sumRetry" title="Read these controllers again without a full scan">` +
+          `${icon("refresh")} Retry ${retryable().length} unreadable</button>`
+        : "") +
       `<button class="btn" id="sumScan">${icon("radar")} Scan again</button>` +
       `<button class="btn" id="sumExport">${icon("download")} Export inventory</button>` +
       "</div>";
@@ -1399,8 +1435,64 @@ async function loadDevice(refresh) {
     });
     const scan = $("#sumScan");
     if (scan) scan.addEventListener("click", () => startScan());
+    const retry = $("#sumRetry");
+    if (retry) retry.addEventListener("click", () => retryUnreadable(retry));
     const exp = $("#sumExport");
     if (exp) exp.addEventListener("click", exportInventory);
+  }
+
+  // Controllers worth asking again: they answered Who-Is (or were known from a
+  // previous scan) but their Device object could not be read.
+  function retryable() {
+    return state.devices.filter((d) =>
+      ["unreadable", "refused", "silent"].includes(d.status));
+  }
+
+  async function retryUnreadable(button, options) {
+    const auto = !!(options && options.auto);
+    if (state.retrying) return;
+    // The automatic pass only re-asks controllers that answered Who-Is this
+    // scan; "silent" ones (known from an earlier scan) wait for the button.
+    const targets = retryable().filter((d) => !auto || d.status !== "silent");
+    if (!targets.length) return;
+    state.retrying = true;
+    button = button || $("#sumRetry");
+    if (button) {
+      button.disabled = true;
+      button.innerHTML = `${icon("refresh")} Retrying ${targets.length}\u2026`;
+    }
+    toast(`${auto ? "Automatically reading" : "Reading"} ${targets.length} ` +
+      `unreadable controller${targets.length === 1 ? "" : "s"} again\u2026`,
+      "info", 2000);
+    try {
+      const data = await postJson("/api/devices/recheck", { devices: targets });
+      (data.devices || []).forEach((row) => {
+        const index = state.devices.findIndex((d) =>
+          String(d.instance) === String(row.instance) && d.address === row.address);
+        if (index >= 0) state.devices[index] = Object.assign({}, state.devices[index], row);
+      });
+      const left = data.asked - data.recovered;
+      toast(data.recovered
+        ? `${data.recovered} of ${data.asked} now readable` +
+          (left ? ` \u2014 ${left} still not answering` : "")
+        : `Still no answer from ${data.asked} controller${data.asked === 1 ? "" : "s"}. ` +
+          "Open one and press Diagnose to see which route fails.",
+        data.recovered ? null : "error");
+    } catch (err) {
+      toast(`Retry failed: ${err.message}`, "error");
+    }
+    state.retrying = false;
+    // Keep the sidebar's found / read / timeouts counters in step.
+    if (state.scan) {
+      const counts = Object.assign({}, state.scan.counts || {});
+      ["identified", "unreadable", "refused", "conflict", "silent"].forEach((k) => {
+        counts[k] = state.devices.filter((d) => d.status === k).length;
+      });
+      state.scan.counts = counts;
+      renderScanStrip(state.scan);
+    }
+    renderDevices();
+    if (!state.selected) renderMain();
   }
 
   function exportInventory() {
@@ -1516,8 +1608,8 @@ async function loadDevice(refresh) {
         .join("") +
       "</div>" +
       '<div class="bar-selects">' +
-      `<select id="typeFilter" class="bar-select" title="Filter by object type">${typeOpts}</select>` +
-      `<select id="sortBy" class="bar-select" title="Sort the point table">${sortOpts}</select>` +
+      `<select id="typeFilter" class="bar-select" title="Filter by object type" aria-label="Filter by object type">${typeOpts}</select>` +
+      `<select id="sortBy" class="bar-select" title="Sort the point table" aria-label="Sort the point table">${sortOpts}</select>` +
       "</div>" +
       `<span class="live-pill${state.live ? "" : " paused"}" id="livePill"><i></i>${
         state.live ? "LIVE" : "PAUSED"
@@ -1579,7 +1671,9 @@ async function loadDevice(refresh) {
     const selected =
       state.point && state.point.type === o.type && state.point.instance === o.instance;
     return (
-      `<tr class="vrow${selected ? " selected" : ""}" data-key="${o.type}:${o.instance}" ` +
+      // tabindex: rows are keyboard-reachable (Enter/Space opens the point,
+      // arrow keys move between rows), like the summary table's rows.
+      `<tr class="vrow${selected ? " selected" : ""}" tabindex="0" data-key="${o.type}:${o.instance}" ` +
       `style="height:${rowH()}px">` +
       `<td><span class="obj-badge ${objClass}">${esc(badge)}</span></td>` +
       `<td class="inst">${esc(o.instance)}</td>` +
@@ -1641,7 +1735,7 @@ async function loadDevice(refresh) {
     const wrap = el("div", "table-wrap card");
     if (!rows.length) {
       wrap.innerHTML =
-        '<div style="padding:26px;text-align:center;color:#8a9aa8">No points match this filter.</div>';
+        '<div style="padding:26px;text-align:center;color:var(--ink-3)">No points match this filter.</div>';
       return wrap;
     }
     const table = el("table", "points");
@@ -1708,7 +1802,16 @@ async function loadDevice(refresh) {
       if (start > 0) html += spacerRow(start * rowH());
       for (let i = start; i < end; i += 1) html += pointRowHtml(live[i]);
       if (end < live.length) html += spacerRow((live.length - end) * rowH());
+      // The rows are rebuilt on every poll and scroll; keep keyboard focus on
+      // the same point across the rebuild instead of dropping it to <body>.
+      const focused = body.contains(document.activeElement)
+        ? document.activeElement.closest("tr[data-key]") : null;
+      const focusKey = focused ? focused.dataset.key : null;
       body.innerHTML = html;
+      if (focusKey) {
+        const again = body.querySelector(`tr[data-key="${focusKey}"]`);
+        if (again) again.focus({ preventScroll: true });
+      }
     };
 
     let ticking = false;
@@ -1726,12 +1829,32 @@ async function loadDevice(refresh) {
     );
     // One delegated listener for the whole table: rows are created and thrown
     // away constantly, so per-row handlers would leak on every scroll.
-    body.addEventListener("click", (event) => {
-      const tr = event.target.closest("tr[data-key]");
-      if (!tr) return;
+    const openRow = (tr) => {
       const [type, instance] = tr.dataset.key.split(":");
       const obj = findObject(Number(type), Number(instance));
       if (obj) openDrawer(obj);
+    };
+    body.addEventListener("click", (event) => {
+      const tr = event.target.closest("tr[data-key]");
+      if (tr) openRow(tr);
+    });
+    body.addEventListener("keydown", (event) => {
+      const tr = event.target.closest("tr[data-key]");
+      if (!tr) return;
+      if (event.key === "Enter" || event.key === " ") {
+        event.preventDefault();
+        openRow(tr);
+      } else if (event.key === "ArrowDown" || event.key === "ArrowUp") {
+        event.preventDefault();
+        let next = event.key === "ArrowDown" ? tr.nextElementSibling : tr.previousElementSibling;
+        while (next && !next.dataset.key) {
+          next = event.key === "ArrowDown" ? next.nextElementSibling : next.previousElementSibling;
+        }
+        if (next) {
+          next.focus();
+          next.scrollIntoView({ block: "nearest" });
+        }
+      }
     });
     wrap._rows = rows;
     wrap._paint = paint;
@@ -1845,12 +1968,12 @@ async function loadDevice(refresh) {
     const grid = el("div", "info-grid");
     const card = el("div", "info-card");
     card.id = "infoIdentity";
-    card.innerHTML = "<h3>Device identity</h3>" + infoIdentityRows(device);
+    card.innerHTML = "<h2>Device identity</h2><dl class=\"info-list\">" + infoIdentityRows(device) + "</dl>";
     grid.appendChild(card);
 
     const card2 = el("div", "info-card");
     card2.id = "infoInventory";
-    card2.innerHTML = "<h3>Object inventory</h3>" + infoInventoryRows();
+    card2.innerHTML = "<h2>Object inventory</h2><dl class=\"info-list\">" + infoInventoryRows() + "</dl>";
     grid.appendChild(card2);
     panel.appendChild(grid);
 
@@ -1867,9 +1990,9 @@ async function loadDevice(refresh) {
    * the panel does not flash on every poll. */
   function syncInfo(panel, device) {
     const identity = $("#infoIdentity");
-    if (identity) identity.innerHTML = "<h3>Device identity</h3>" + infoIdentityRows(device);
+    if (identity) identity.innerHTML = "<h2>Device identity</h2><dl class=\"info-list\">" + infoIdentityRows(device) + "</dl>";
     const inventory = $("#infoInventory");
-    if (inventory) inventory.innerHTML = "<h3>Object inventory</h3>" + infoInventoryRows();
+    if (inventory) inventory.innerHTML = "<h2>Object inventory</h2><dl class=\"info-list\">" + infoInventoryRows() + "</dl>";
   }
 
   /* A BACnet REAL is a 32-bit float, so 61.97 arrives as 61.970001220703125.
@@ -1960,6 +2083,8 @@ async function loadDevice(refresh) {
     const max = Math.max(320, Math.round(window.innerWidth * 0.72));
     const value = Math.round(Math.min(Math.max(width, 280), max));
     shell.style.setProperty("--dw", value + "px");
+    const handle = $(".drawer-resize");
+    if (handle) handle.setAttribute("aria-valuenow", String(value));
     return value;
   }
 
@@ -1976,6 +2101,10 @@ async function loadDevice(refresh) {
     handle.title = "Drag to resize \u00b7 double-click to reset";
     handle.setAttribute("role", "separator");
     handle.setAttribute("aria-orientation", "vertical");
+    handle.setAttribute("aria-label", "Resize the point panel");
+    handle.setAttribute("aria-valuemin", "280");
+    handle.setAttribute("aria-valuemax", String(Math.max(320, Math.round(window.innerWidth * 0.72))));
+    handle.setAttribute("aria-valuenow", String(parseInt($(".shell").style.getPropertyValue("--dw"), 10) || DW_DEFAULT));
     handle.tabIndex = 0;
 
     let startX = 0;
@@ -2040,6 +2169,7 @@ async function loadDevice(refresh) {
         address: state.selected.address,
         object_type: o.type,
         instance: o.instance,
+        device: state.selected.instance,
       });
       const data = await api("/api/priority?" + params.toString());
       state.priority = data.priority_array || null;
@@ -2101,7 +2231,7 @@ async function loadDevice(refresh) {
         ].filter(Boolean).join(", ") || "All clear"
       : "—";
     kv.innerHTML =
-      "<h4>Point detail</h4><dl class='kv'>" +
+      "<h3>Point detail</h3><dl class='kv'>" +
       `<dt>Description</dt><dd class="${o.description ? "" : "drawer-nodesc"}">` +
       `${esc(o.description || "Not reported by this controller")}</dd>` +
       `<dt>Object</dt><dd>${esc(o.type_name)}</dd>` +
@@ -2115,7 +2245,7 @@ async function loadDevice(refresh) {
 
     if (commandable) {
       const prio = el("div", "drawer-section");
-      prio.innerHTML = "<h4>Priority array</h4>";
+      prio.innerHTML = "<h3>Priority array</h3>";
       const table = el("table", "prio-table");
       table.id = "prioTable";
       const values = state.priority || new Array(16).fill(null);
@@ -2235,7 +2365,7 @@ async function loadDevice(refresh) {
 
   function buildCommandPanel(o) {
     const section = el("div", "drawer-section");
-    section.innerHTML = "<h4>Command / manual override</h4>";
+    section.innerHTML = "<h3>Command / manual override</h3>";
     const form = el("div", "command");
 
     let valueControl;
@@ -2481,13 +2611,16 @@ async function loadDevice(refresh) {
       `<div class="chips"><span class="chip">${state.audit.length} operations</span>` +
       `<span class="chip ok">${ok} ok</span>` +
       `<span class="chip red">${failed} failed</span></div></div>` +
-      `<div class="header-actions"><button class="btn" id="auditRefresh">${icon("refresh")} Refresh</button></div>`;
+      `<div class="header-actions">` +
+      // The whole log, from disk: every session's writes, not just this one's.
+      `<a class="btn" id="auditExport" href="/api/audit/export" download>${icon("download")} Export CSV</a>` +
+      `<button class="btn" id="auditRefresh">${icon("refresh")} Refresh</button></div>`;
     main.appendChild(head);
     head.querySelector("#auditRefresh").addEventListener("click", loadAudit);
 
     if (!state.audit.length) {
       main.appendChild(
-        el("div", "note", "No commands issued yet. Writes and relinquishes appear here with time, point, value, priority and outcome.")
+        el("div", "note", "No commands issued yet. Writes and relinquishes appear here with time, point, value, priority and outcome, and are kept across sessions.")
       );
       return;
     }
@@ -2562,7 +2695,7 @@ async function loadDevice(refresh) {
     const grid = el("div", "info-grid");
     const st = state.status || {};
     const card1 = el("div", "info-card");
-    card1.innerHTML = "<h3>Transport</h3>";
+    card1.innerHTML = "<h2>Transport</h2>";
     const transportRows =
       state.transport === "mstp"
         ? [
@@ -2580,15 +2713,16 @@ async function loadDevice(refresh) {
             ["Simulator", st.simulator && st.simulator.running ? "Running" : "Stopped"],
             ["Demo devices", st.simulator && st.simulator.devices ? st.simulator.devices.length : 0],
           ];
+    const list1 = card1.appendChild(el("dl", "info-list"));
     transportRows.forEach(([k, v]) => {
       const row = el("div", "info-row");
       row.innerHTML = `<dt>${esc(k)}</dt><dd>${esc(v)}</dd>`;
-      card1.appendChild(row);
+      list1.appendChild(row);
     });
     grid.appendChild(card1);
 
     const card2 = el("div", "info-card");
-    card2.innerHTML = "<h3>MS/TP link statistics</h3>";
+    card2.innerHTML = "<h2>MS/TP link statistics</h2>";
     const mstpStatus = (st.mstp && st.mstp.status) || {};
     const stats = mstpStatus.stats || {};
     const statRows = [
@@ -2600,10 +2734,11 @@ async function loadDevice(refresh) {
       ["Polls", stats.polls],
       ["Next station", mstpStatus.ns],
     ];
+    const list2 = card2.appendChild(el("dl", "info-list"));
     statRows.forEach(([k, v]) => {
       const row = el("div", "info-row");
       row.innerHTML = `<dt>${esc(k)}</dt><dd>${esc(v === undefined || v === null ? "—" : v)}</dd>`;
-      card2.appendChild(row);
+      list2.appendChild(row);
     });
     grid.appendChild(card2);
     main.appendChild(grid);
@@ -2613,7 +2748,7 @@ async function loadDevice(refresh) {
     bbmdCard.style.marginTop = "12px";
     const foreign = (state.bbmd && state.bbmd.foreign) || null;
     bbmdCard.innerHTML =
-      "<h3>BBMD / foreign device</h3>" +
+      "<h2>BBMD / foreign device</h2>" +
       '<div class="row">' +
       '<label class="field grow"><span>BBMD address</span>' +
       `<input id="bbmdInput" value="${esc(state.bbmdAddr || "")}" ` +
@@ -2657,13 +2792,14 @@ async function loadDevice(refresh) {
     if (state.devices.length) {
       const card3 = el("div", "info-card");
       card3.style.marginTop = "12px";
-      card3.innerHTML = "<h3>Discovered stations</h3>";
+      card3.innerHTML = "<h2>Discovered stations</h2>";
+      const list3 = card3.appendChild(el("dl", "info-list"));
       state.devices.forEach((d) => {
         const row = el("div", "info-row");
         row.innerHTML =
           `<dt>${esc(d.name)}</dt><dd>#${esc(d.instance)} · ` +
           `${esc(d.transport === "mstp" ? "MAC " + d.mac : d.address + ":" + d.port)}</dd>`;
-        card3.appendChild(row);
+        list3.appendChild(row);
       });
       main.appendChild(card3);
     }
@@ -2884,7 +3020,7 @@ async function loadDevice(refresh) {
 
     const scanCard = el("div", "mod-card");
     scanCard.innerHTML =
-      "<h3>Unit scan — what is online</h3>" +
+      "<h2>Unit scan — what is online</h2>" +
       '<div class="row">' +
       '<label class="field"><span>From</span>' +
       `<input id="modScanStart" type="number" min="1" max="247" value="${esc(m.scanStart)}"></label>` +
@@ -2905,7 +3041,7 @@ async function loadDevice(refresh) {
     const simCard = el("div", "mod-card");
     const simRunning = !!(m.sim && m.sim.running);
     simCard.innerHTML =
-      "<h3>Built-in slave simulator</h3>" +
+      "<h2>Built-in slave simulator</h2>" +
       '<div class="row">' +
       '<label class="field"><span>Listen port</span>' +
       `<input id="modSimPort" type="number" min="1" max="65535" value="${esc(m.simPort)}"></label>` +
@@ -2933,7 +3069,7 @@ async function loadDevice(refresh) {
     const bits = m.function === 1 || m.function === 2;
     viewer.innerHTML =
       '<div class="row" style="margin-bottom:10px">' +
-      "<h3 style='margin:0;flex:1 1 auto'>Register viewer</h3>" +
+      "<h2 style='margin:0;flex:1 1 auto'>Register viewer</h2>" +
       '<label class="field"><span>Function</span><select id="modFunction">' +
       modOption(MOD_FUNCTIONS, m.function) +
       "</select></label>" +
@@ -2973,7 +3109,7 @@ async function loadDevice(refresh) {
     const wKind = m.writeKind;
     const wIsBits = wKind === "coil" || wKind === "coils";
     writer.innerHTML =
-      "<h3>Write</h3>" +
+      "<h2>Write</h2>" +
       '<div class="row">' +
       '<label class="field"><span>Target</span><select id="modWriteKind">' +
       [
@@ -3018,7 +3154,7 @@ async function loadDevice(refresh) {
     traffic.style.marginBottom = "12px";
     traffic.innerHTML =
       '<div class="row" style="margin-bottom:8px">' +
-      "<h3 style='margin:0;flex:1 1 auto'>Traffic \u2014 raw frames</h3>" +
+      "<h2 style='margin:0;flex:1 1 auto'>Traffic \u2014 raw frames</h2>" +
       '<button class="btn" id="modTrafficRefresh">' + icon("refresh") + " Refresh</button>" +
       '<button class="btn" id="modTrafficClear">' + icon("close") + " Clear</button>" +
       "</div>" +
@@ -3698,7 +3834,7 @@ async function loadDevice(refresh) {
 
     const sections = SET_SECTIONS.map((sec) =>
       '<section class="card settings-card" id="set-' + sec.id + '">' +
-      '<div class="card-head"><h3>' + esc(sec.title) + "</h3></div>" +
+      '<div class="card-head"><h2>' + esc(sec.title) + "</h2></div>" +
       (sec.note ? '<p class="settings-note">' + esc(sec.note) + "</p>" : "") +
       '<div class="set-grid">' + sec.fields.map(setFieldHtml).join("") + "</div>" +
       (sec.id === "cache"
@@ -3713,7 +3849,7 @@ async function loadDevice(refresh) {
     ).join("");
 
     main.innerHTML =
-      '<div class="view-head"><div><h2>Settings</h2>' +
+      '<div class="view-head"><div><h1>Settings</h1>' +
       '<p class="muted">Everything bacpro does, tuned to the site. Changes are ' +
       "saved to this machine and survive a restart.</p></div>" +
       '<div class="head-actions">' +
@@ -3723,7 +3859,7 @@ async function loadDevice(refresh) {
       "</div></div>" +
       '<div class="settings-wrap">' + sections +
       '<section class="card settings-card" id="set-types">' +
-      '<div class="card-head"><h3>Object types to discover</h3>' +
+      '<div class="card-head"><h2>Object types to discover</h2>' +
       '<span class="muted" id="settingsCount"></span></div>' +
       '<p class="settings-note">Choose which object types bacpro reads from a ' +
       "controller. Types a controller does not use can be switched off to keep " +
@@ -3740,7 +3876,10 @@ async function loadDevice(refresh) {
     updateCount();
     const markDirty = () => {
       const flag = $("#settingsDirty");
-      if (flag) flag.textContent = "Unsaved changes";
+      if (flag) {
+        flag.textContent = "Unsaved changes";
+        flag.classList.add("dirty");   // amber + bold, so it is noticed
+      }
     };
     main.querySelectorAll("input[data-type]").forEach((box) =>
       box.addEventListener("change", () => { updateCount(); markDirty(); })
@@ -4164,6 +4303,10 @@ async function loadDevice(refresh) {
     try {
       const data = await api("/api/status");
       state.status = data;
+      // The version comes from the VERSION file via the service, so the UI,
+      // the API and the installer can never disagree.
+      const ver = $("#appVersion");
+      if (ver && data.version) ver.textContent = "v" + data.version;
       const mstp = data.mstp || {};
       if (mstp.connected) {
         renderMstpStatus({ status: mstp.status || {} });
@@ -4190,13 +4333,42 @@ async function loadDevice(refresh) {
       }
       // Informational, not an error: discovery still works from an ephemeral
       // port, and on a BMS host it is the normal state of affairs.
-      if (data.client_port_warning && !state.portWarned) {
-        state.portWarned = true;
-        toast(data.client_port_warning, "info", 9000);
-      }
+      renderPortBanner(data);
       if (state.view === "network") renderNetworkView();
     } catch (err) {
       setConnPill("bad", "Service offline");
+    }
+  }
+
+  // While another program holds UDP 47808 a banner explains who and what to
+  // do; the service takes the port back by itself once it is free, and the
+  // banner then clears with a short confirmation.
+  function renderPortBanner(data) {
+    const banner = $("#portBanner");
+    if (!banner) return;
+    const warning = data.client_port_warning;
+    (data.client_port_closed || []).forEach((c) => {
+      state.portClosedSeen = state.portClosedSeen || {};
+      if (state.portClosedSeen[c.pid]) return;
+      state.portClosedSeen[c.pid] = true;
+      toast(`Closed an older copy of bacpro (${c.name}, pid ${c.pid}) that was holding UDP 47808.`,
+        "info", 6000);
+    });
+    if (warning) {
+      const owners = data.client_port_owners || [];
+      const names = [...new Set(owners.map((o) => o.name))].join(", ");
+      $("#portBannerTitle").textContent = names
+        ? `UDP 47808 is in use by ${names}`
+        : "UDP 47808 is in use by another program";
+      $("#portBannerText").textContent = warning;
+      banner.hidden = false;
+      state.portWarned = true;
+    } else {
+      if (state.portWarned) {
+        toast("UDP 47808 is free again \u2014 bacpro is now listening on it, so broadcast I-Am replies are heard.", null, 5000);
+      }
+      state.portWarned = false;
+      banner.hidden = true;
     }
   }
 

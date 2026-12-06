@@ -112,9 +112,55 @@ def test_loopback():
         transport.stop()
 
 
+def test_console_over_mstp():
+    """The console's own read/load/write path, not just the raw client.
+
+    The server passes ``device=`` on every call; the MS/TP client used to
+    reject that keyword, so every console read and write over MS/TP failed
+    while the client-level tests above still passed.
+    """
+    print("== console (server) path over MS/TP ==")
+    import server
+    from bacnet.mstp import MstpClient
+    transport, slave = build_loopback(mac=1, slave_mac=2, max_master=127)
+    transport.start()
+    slave.start()
+    time.sleep(0.3)
+    saved = dict(server.MSTP)
+    try:
+        found = transport.who_is(timeout=2.0)
+        if not found:
+            check("slave answers Who-Is over MS/TP", False)
+            return
+        inst = found[0]["device_instance"]
+        server.MSTP.update({"transport": transport, "client": MstpClient(transport),
+                            "connected": True, "port": "loop", "baud": 38400})
+        name = server.link_read(2, 8, inst, PROPERTIES["object-name"], device=inst)
+        check("console read over MS/TP", isinstance(name, str) and bool(name), name)
+        server.CACHE.clear()
+        data = server.load_device(2, inst, refresh=True)
+        points = [o for o in data["objects"] if o["type"] != 8]
+        check("console point load over MS/TP", len(points) > 0, len(points))
+        check("point values over MS/TP",
+              any(o.get("present_value") is not None for o in points))
+        server.link_write(2, 1, 101, PROPERTIES["present-value"], 33.0, priority=8,
+                          device=inst)
+        value = server.link_read(2, 1, 101, PROPERTIES["present-value"], device=inst)
+        check("console write over MS/TP", abs(value - 33.0) < 0.01, value)
+        server.link_write(2, 1, 101, PROPERTIES["present-value"], None, priority=8,
+                          device=inst)
+    finally:
+        server.MSTP.clear()
+        server.MSTP.update(saved)
+        server.CACHE.clear()
+        slave.stop()
+        transport.stop()
+
+
 def main():
     test_framing()
     test_loopback()
+    test_console_over_mstp()
     print(f"\n{PASS} passed, {FAIL} failed")
     return 1 if FAIL else 0
 

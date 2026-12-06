@@ -7,7 +7,6 @@ pool without racing on recvfrom().
 from __future__ import annotations
 
 import logging
-import os
 import queue
 import random
 import socket
@@ -82,20 +81,48 @@ BVLC_RESULT_CODES = {
 
 ERROR_CODES = {
     0: "other",
-    9: "write access denied",
+    2: "configuration in progress",
+    3: "device busy",
+    5: "dynamic creation not supported",
+    9: "invalid data type",
+    25: "operational problem",
+    27: "read access denied",
+    30: "timeout",
+    31: "unknown object",
     32: "unknown property",
     37: "value out of range",
-    40: "invalid data type",
-    42: "invalid configuration data",
-    45: "invalid priority",
+    40: "write access denied",
+    42: "invalid array index",
+    45: "optional functionality not supported",
+    47: "datatype not supported",
     50: "property is not an array",
-    51: "invalid array index",
 }
+
+# BACnetErrorClass (ASHRAE 135 clause 21).
+ERROR_CLASSES = {0: "device", 1: "object", 2: "property", 3: "resources",
+                 4: "security", 5: "services", 6: "vt", 7: "communication"}
 
 DEFAULT_PORT = 47808
 DEMO_PORT = 47809
 
 
+def _bad_bytes_as_value_error(fn):
+    """Make a decoder raise only ``ValueError`` on malformed input.
+
+    struct.error and IndexError from a truncated frame meant the same thing
+    but forced every caller to catch three exception types (or everything).
+    """
+    def wrapper(*args, **kwargs):
+        try:
+            return fn(*args, **kwargs)
+        except (struct.error, IndexError) as exc:
+            raise ValueError(f"malformed frame: {exc}") from exc
+    wrapper.__name__ = fn.__name__
+    wrapper.__doc__ = fn.__doc__
+    return wrapper
+
+
+@_bad_bytes_as_value_error
 def parse_iam(apdu: bytes):
     """Decode an I-Am APDU into ``(instance, max_apdu, segmentation, vendor)``.
 
@@ -174,6 +201,7 @@ def parse_iam(apdu: bytes):
     return instance, max_apdu, segmentation, vendor
 
 
+@_bad_bytes_as_value_error
 def parse_complex_ack(apdu: bytes) -> dict:
     """Decode a ReadProperty ComplexACK into {object_type, object_instance,
     property, value}."""
@@ -257,14 +285,14 @@ def _decode_value_at(data: bytes, pos: int):
     raise ValueError("unterminated constructed value")
 
 
+@_bad_bytes_as_value_error
 def parse_rpm_ack(payload: bytes) -> list[dict]:
     """Decode the service data of a ReadPropertyMultiple-ACK.
 
     Returns ``[{object_type, object_instance, properties: {pid: value}}]`` plus a
     parallel ``errors`` map, so one bad property (a device that does not
     implement ``description``, say) never discards the rest of the response.
-    Raises ``ValueError`` when the buffer is incomplete, which is how a
-    segmented response knows it still needs more octets.
+    Raises ``ValueError`` when the buffer is incomplete or malformed.
     """
     results: list[dict] = []
     pos = 0
@@ -389,6 +417,7 @@ class BacnetClient:
         # Explorer behave.
         self.socks: list[dict] = []
         self.sock = None
+        self._sock_lock = threading.RLock()
         self._open_sockets(self.local_ip, port)
 
         self._pending: dict[int, dict] = {}
@@ -406,6 +435,9 @@ class BacnetClient:
         self._routes: dict[tuple, dict] = {}
         self._attempts: dict[tuple, list] = {}
         self._route_lock = threading.Lock()
+        self._gates: dict = {}
+        self._suspects: dict = {}
+        self._gate_lock = threading.Lock()
         # Counts every BVLC frame the socket receives, whether or not it is a
         # reply to anything.  This is what separates "the network is silent"
         # from "the network is busy but nobody answers Who-Is".
@@ -528,7 +560,8 @@ class BacnetClient:
         for attempt in range(6):
             try:
                 sock.bind(("0.0.0.0", port))
-                bound = port
+                # The port actually bound (port 0 asks the OS to pick one).
+                bound = sock.getsockname()[1]
                 break
             except OSError:
                 if attempt < 5:
@@ -569,13 +602,61 @@ class BacnetClient:
         sock.settimeout(0.25)
         return {"sock": sock, "ip": ip, "port": sock.getsockname()[1],
                 "broadcast": adapter.get("broadcast"),
+                "netmask": adapter.get("netmask"),
                 "name": adapter.get("name") or ip, "role": "send"}
+
+    def reclaim_port(self) -> bool:
+        """Take the well-known port back once whoever held it has let go.
+
+        While another program owns 47808, bacpro listens on an ephemeral port
+        and cannot hear an I-Am that a controller *broadcasts* -- which many
+        do -- so a scan can miss controllers.  This is called periodically; as
+        soon as the port is free the receiver moves onto it without a restart.
+        The ephemeral socket is kept open (as an auxiliary receiver) so that
+        replies to requests already in flight from it still arrive.
+        """
+        if not getattr(self, "bind_fallback", False) or not self._running:
+            return False
+        with self._sock_lock:
+            if not self.bind_fallback:
+                return False
+            sock = socket.socket(socket.AF_INET, socket.SOCK_DGRAM)
+            sock.setsockopt(socket.SOL_SOCKET, socket.SO_BROADCAST, 1)
+            try:
+                sock.bind(("0.0.0.0", self.port))
+            except OSError:
+                try:
+                    sock.close()
+                except OSError:
+                    pass
+                return False
+            sock.settimeout(0.25)
+            for entry in self.socks:
+                if entry.get("role") == "recv":
+                    entry["role"] = "aux"
+            entry = {"sock": sock, "ip": "", "port": self.port, "broadcast": None,
+                     "name": "all", "role": "recv"}
+            self.socks.insert(0, entry)
+            self.sock = sock
+            self.local_port = self.port
+            self.local_ports = [e["port"] for e in self.socks]
+            self.bind_fallback = False
+            thread = threading.Thread(target=self._recv_loop, args=(sock,),
+                                      daemon=True)
+            thread.start()
+            self._threads.append(thread)
+        log.info("took UDP %s back; broadcast I-Am is heard again", self.port)
+        return True
 
     def set_local_ip(self, local_ip: str) -> int:
         """Re-bind to a different adapter (or back to all of them)."""
         local_ip = local_ip or ""
         if local_ip == self.local_ip:
             return self.local_port
+        with self._sock_lock:
+            return self._rebind(local_ip)
+
+    def _rebind(self, local_ip: str) -> int:
         old = list(self.socks)
         old_threads = list(self._threads)
         # Release before re-binding: the receiver owns 47808, and a new
@@ -789,10 +870,20 @@ class BacnetClient:
             self._handle_iam(apdu, addr, info, via, local_port)
             return
 
-        if pdu_type == 0x30 and (apdu[0] & 0x08) and len(apdu) >= 4:
-            # Segmented ComplexACK: the service choice is replaced by a sequence
-            # number and window size, and the payload arrives over several APDUs.
-            self._handle_segment(apdu, addr)
+        if pdu_type == 0x30 and (apdu[0] & 0x08) and len(apdu) >= 2:
+            # A segmented ComplexACK.  bacpro never offers segmentation (the
+            # "segmented response accepted" bit is clear in every request), so
+            # a compliant device never sends one.  If one arrives anyway, fail
+            # the request at once with a clear error instead of waiting out a
+            # timeout: a batched read then halves its request, and the smaller
+            # replies fit unsegmented.
+            with self._pending_lock:
+                slot = self._pending.get(apdu[1])
+            if slot is not None and slot.get("value") is None and slot.get("error") is None:
+                slot["error"] = BacnetError(
+                    "Device sent a segmented reply although segmentation was not "
+                    "offered; the reply is too large for one message")
+                slot["event"].set()
             return
 
         if pdu_type in (0x20, 0x30, 0x50, 0x60, 0x70) and len(apdu) >= 2:
@@ -827,52 +918,6 @@ class BacnetClient:
                 slot["error"] = BacnetError("Request aborted by device")
             slot["event"].set()
 
-    def _handle_segment(self, apdu: bytes, addr):
-        """Accumulate one segment of a segmented ComplexACK and acknowledge it.
-
-        The last segment is recognised by asking the request's own parser whether
-        the buffer is now a complete APDU.  BACnet has no explicit "final
-        segment" flag -- the receiver is expected to know the shape of what it
-        asked for -- and for RPM the closing tags make that unambiguous.
-        """
-        invoke, seq, window = apdu[1], apdu[2], apdu[3]
-        payload = apdu[4:]
-        with self._pending_lock:
-            slot = self._pending.get(invoke)
-            if slot is None:
-                return
-            buf = slot.get("segments")
-            if buf is None:
-                buf = slot["segments"] = {"next": 0, "data": b""}
-        if seq == buf["next"]:
-            buf["data"] += payload
-            buf["next"] = seq + 1
-        elif seq > buf["next"]:
-            # Out of order: re-acknowledge the last good segment and wait.
-            self._send_segment_ack(addr, invoke, buf["next"] - 1, 1)
-            return
-
-        self._send_segment_ack(addr, invoke, seq, 1)
-
-        parser = slot.get("segment_parser")
-        if parser is None:
-            return
-        try:
-            result = parser(buf["data"])
-        except Exception:  # noqa: BLE001 - incomplete buffer, keep waiting
-            return
-        slot["value"] = result
-        slot["event"].set()
-
-    def _send_segment_ack(self, addr, invoke: int, seq: int, window: int):
-        # SegmentACK: PDU type 4, server bit clear (we are the client),
-        # negative-ack clear, then invoke-id / sequence-number / window-size.
-        ack = bytes([0x40, invoke & 0xFF, seq & 0xFF, window & 0xFF])
-        try:
-            self.sock.sendto(self._bvlc(BVLC_UNICAST, self._npdu(ack)), addr)
-        except OSError:
-            pass
-
     def iams(self) -> list[dict]:
         """Snapshot of the I-Am records seen since the last Who-Is."""
         with self._iam_lock:
@@ -905,6 +950,8 @@ class BacnetClient:
             self._iams.append(record)
         route_info = dict(info or {})
         route_info["device_instance"] = instance
+        route_info["max_apdu"] = max_apdu
+        route_info["segmentation"] = segmentation
         self._learn_route(addr, route_info, via, local_port)
 
     # ------------------------------------------------------------------
@@ -932,7 +979,9 @@ class BacnetClient:
         key = (addr[0], int(addr[1]), int(info.get("device_instance") or 0))
         entry = {"snet": info.get("snet"), "sadr": info.get("sadr"),
                  "via": tuple(via) if via else None,
-                 "local_port": local_port, "seen": time.time()}
+                 "local_port": local_port, "seen": time.time(),
+                 "max_apdu": info.get("max_apdu"),
+                 "segmentation": info.get("segmentation")}
         with self._route_lock:
             previous = self._routes.get(key) or self._routes.get(key[:2])
             if previous and previous.get("local_port") and not local_port:
@@ -957,10 +1006,13 @@ class BacnetClient:
             base = (str(address[0]), int(address[1]))
         except (TypeError, IndexError, ValueError):
             return None
+        # "No device" gets its own key (None), never 0: instance 0 is a valid
+        # BACnet device, and sharing its key let an unqualified request use,
+        # or pin, device 0's route.
         try:
-            inst = int(device) if device is not None else 0
+            inst = int(device) if device is not None else None
         except (TypeError, ValueError):
-            inst = 0
+            inst = None
         return base + (inst,)
 
     def _routes_for_address(self, address):
@@ -978,11 +1030,16 @@ class BacnetClient:
     def route_for(self, address, device=None) -> dict:
         """The learned route for a device (or an address), or an empty dict.
 
-        With a device instance this is exact.  Without one -- a caller that
-        only knows the address -- fall back to the newest route heard from that
-        address.  That keeps single-device code (and a plain controller) working
-        while still never confusing two devices behind one router when the
-        instance *is* known.
+        With a device instance this is exact and *only* exact: the route of a
+        different controller is never returned.  Every controller behind one
+        router answers from the router's IP, so "the newest route at this
+        address" is some other VAV -- borrowing it addressed reads, and writes,
+        to the wrong controller.  An unknown instance gets no route at all
+        (callers locate it first, see ``_transact``).
+
+        Without an instance the caller means "the device at this address":
+        that is the device that answers locally (the router's own device behind
+        a router), never one of the controllers it routes to.
         """
         key = self._route_key(address, device)
         if key is None:
@@ -992,15 +1049,41 @@ class BacnetClient:
         if entry is not None:
             return dict(entry)
         if device is not None:
-            # A route learned before we knew the instance, keyed by address.
-            with self._route_lock:
-                entry = self._routes.get(key[:2])
-            if entry is not None:
-                return dict(entry)
-        matches = self._routes_for_address(address)
-        return dict(matches[0][1]) if matches else {}
+            return {}
+        key = self._unqualified_key(address)
+        if key is None:
+            return {}
+        with self._route_lock:
+            entry = self._routes.get(key)
+        return dict(entry) if entry else {}
 
-    def _send_plan(self, address, device=None) -> tuple:
+    def _unqualified_key(self, address):
+        """The route meant by a request that names no device instance.
+
+        The device answering locally at the address if there is one; otherwise
+        the only device known there.  With several candidates and none local
+        there is no safe answer, so there is none.
+        """
+        matches = self._routes_for_address(address)
+        local = [k for k, entry in matches if entry.get("snet") is None]
+        if local:
+            return local[0]
+        if len(matches) == 1:
+            return matches[0][0]
+        return None
+
+    def routes_devices(self, address) -> bool:
+        """Is *address* a router: does any device answer through it?"""
+        return any(entry.get("snet") is not None
+                   for _key, entry in self._routes_for_address(address))
+
+    def max_apdu_for(self, address, device=None):
+        """Max-APDU the device announced in its I-Am, or None if unknown."""
+        route = self.route_for(address, device)
+        value = route.get("max_apdu")
+        return int(value) if isinstance(value, int) and value > 0 else None
+
+    def _send_plan(self, address, device=None, include_direct: bool = False) -> tuple:
         """Ordered list of ``(socket, destination, npdu_kwargs)`` to try.
 
         The order is deliberate.  A routed or relayed device is tried with its
@@ -1051,29 +1134,113 @@ class BacnetClient:
                     break
         recv = next((e for e in self.socks if e.get("role") == "recv"), None)
         base = preferred or (recv["sock"] if recv else self.sock)
+        # Requests go out of this adapter's own socket first.  Its address and
+        # port belong to bacpro alone, so the reply is guaranteed to reach us.
+        # The shared 47808 receiver is not: on a machine that also runs a BMS
+        # server (WebCTRL, Niagara, ...) that server binds <its IP>:47808, and
+        # Windows hands a unicast reply addressed to <IP>:47808 to the most
+        # specific binding -- the server -- so bacpro never saw it.  That is
+        # how a controller could answer Who-Is (a broadcast, which every
+        # listener receives) and then "not answer" every read.  The receiver
+        # stays as a later rung for devices that only talk to 47808.
+        own = self._sender_for(host)
+        sockets = [sock for sock in (own, base) if sock is not None]
+        if len(sockets) == 2 and sockets[0] is sockets[1]:
+            sockets = sockets[:1]
 
         snet, sadr = route.get("snet"), route.get("sadr")
         via = route.get("via")
+        routed = snet is not None and bool(sadr)
 
         if via:
             # Behind a BBMD: address the device, send to the BBMD.
-            add(base, tuple(via), {"dnet": snet, "dadr": sadr, "snet": 0})
-            add(base, tuple(via), {"dnet": snet, "dadr": sadr, "snet": 0,
-                                   "hop": 1})
-        if snet is not None and sadr:
+            for sock in sockets:
+                add(sock, tuple(via), {"dnet": snet, "dadr": sadr, "snet": 0})
+        if routed:
             # Behind a router: the IP is the router, the DNET is where the
-            # device lives.
-            add(base, (host, port), {"dnet": snet, "dadr": sadr, "snet": 0})
-            add(base, (host, port), {"dnet": snet, "dadr": sadr, "snet": 0,
-                                     "hop": 1})
+            # device lives.  One socket only.  A router answers the source
+            # address of the request, so when bacpro has its own socket on the
+            # router's adapter the reply is guaranteed to come back to it --
+            # and a second rung only made a slow MS/TP or ARCNET controller
+            # process every request twice (the first rung got half the time,
+            # then the duplicate went out).  The shared receiver is used only
+            # when no adapter socket fits.
+            add(sockets[0], (host, port), {"dnet": snet, "dadr": sadr, "snet": 0})
+            if not include_direct:
+                # A device that announced itself with SNET/SADR is *not* at the
+                # router's IP.  A bare unicast there is answered by the router's
+                # own device object -- an ALC OFBBC replies "unknown object"
+                # (error 31) for a ZN341A instance -- so a direct rung can only
+                # ever produce a misleading error, and it used to steal the
+                # timeout budget from the one rung that works.  The old
+                # hop-count-1 rung is gone for the same reason: routers that
+                # decrement it drop the frame, and it halved the wait for the
+                # real reply.  Diagnose still asks for the direct rung so the
+                # operator can see the comparison.
+                return plan, pinned
 
-        add(base, (host, port), {})
+        for sock in sockets:
+            add(sock, (host, port), {})
         if port != DEFAULT_PORT:
             add(base, (host, DEFAULT_PORT), {})
         for entry in self.socks:
             if entry.get("role") == "send" and not entry.get("loopback"):
                 add(entry["sock"], (host, port), {})
         return plan, pinned
+
+    def _sender_for(self, host: str):
+        """This adapter's own sending socket for *host*, or None.
+
+        Loopback targets use the loopback sender; otherwise the adapter whose
+        subnet contains the host, else the adapter the operating system would
+        itself use to reach the host (its routing table decides, so a device
+        on another subnet goes out of the adapter with the gateway).  None
+        when no adapter fits; callers then use the shared receiver, whose
+        source address the OS picks per datagram.
+
+        Guessing "the first adapter" instead picked a 169.254 link-local
+        address on a PC with a second, unconfigured NIC: requests to any
+        off-subnet device left from an address nothing can reply to.
+        """
+        senders = [e for e in self.socks if e.get("role") == "send"]
+        if not senders:
+            return None
+        if host.startswith("127."):
+            loop = next((e for e in senders if e.get("loopback")), None)
+            return loop["sock"] if loop else None
+        real = [e for e in senders if not e.get("loopback")]
+        try:
+            import ipaddress
+            target = ipaddress.ip_address(host)
+            for entry in real:
+                mask = entry.get("netmask")
+                if entry.get("ip") and mask:
+                    net = ipaddress.ip_network(f"{entry['ip']}/{mask}", strict=False)
+                    if target in net:
+                        return entry["sock"]
+        except ValueError:
+            pass
+        source = self._os_source_ip(host)
+        if source:
+            match = next((e for e in real if e.get("ip") == source), None)
+            if match:
+                return match["sock"]
+        return None
+
+    @staticmethod
+    def _os_source_ip(host: str):
+        """The local address the OS routing table picks for *host*, or None.
+
+        Connecting a UDP socket sends nothing; it only resolves the route.
+        """
+        probe = socket.socket(socket.AF_INET, socket.SOCK_DGRAM)
+        try:
+            probe.connect((host, DEFAULT_PORT))
+            return probe.getsockname()[0]
+        except OSError:
+            return None
+        finally:
+            probe.close()
 
     def _record_attempt(self, address, strategy: str, ok: bool, ms: float) -> None:
         try:
@@ -1099,113 +1266,358 @@ class BacnetClient:
             return "routed (DNET %s)" % kwargs["dnet"]
         return "direct unicast"
 
+    # Devices behind a BACnet router sit on MS/TP or ARCNET: a token-passing
+    # bus at a fraction of Ethernet speed, behind a router with a handful of
+    # buffers.  An ALC OFBBC with five ZN341A VAVs is the textbook case.  Three
+    # things go wrong there that never go wrong on plain BACnet/IP:
+    #
+    # * The round trip includes waiting for the token, so a reply that takes
+    #   80 ms when the bus is idle takes a second or more while other requests
+    #   are queued.  An RTT learned from the *router* (3 ms) is useless for the
+    #   devices behind it, so routed requests get a floor.
+    # * The router has very few buffers for pending requests.  Flood it with a
+    #   dozen concurrent reads and it silently drops the overflow -- the
+    #   "two of five VAVs are unreadable, and Diagnose works" symptom.  Routed
+    #   traffic is therefore throttled per device and per router.
+    # * A reply that arrives after its rung's share of the timeout must still
+    #   count.  Discarding it and re-sending is what turned a slow device into
+    #   an "unreadable" one.
+    ROUTED_MIN_TIMEOUT = 2.5
+    ROUTED_DEVICE_CONCURRENCY = 1
+    ROUTER_CONCURRENCY = 2
+
+    # A routed device that has just timed out is probably offline.  Its
+    # requests still go out (it may come back), but through a single slot of
+    # their own, so a handful of dead VAVs on a trunk can never occupy every
+    # router slot and starve the healthy controllers beside them.
+    SUSPECT_SECONDS = 60.0
+
+    def _device_key(self, address, route):
+        try:
+            base = (str(address[0]), int(address[1]))
+        except (TypeError, IndexError, ValueError):
+            return None
+        return base + (route.get("snet"), bytes(route.get("sadr") or b""))
+
+    def _mark_suspect(self, address, route, suspect: bool) -> None:
+        key = self._device_key(address, route)
+        if key is None:
+            return
+        with self._gate_lock:
+            if suspect:
+                self._suspects[key] = time.time() + self.SUSPECT_SECONDS
+            else:
+                self._suspects.pop(key, None)
+
+    def _device_gate(self, address, route):
+        """The per-device semaphore for a routed device (None if unknown)."""
+        device_key = self._device_key(address, route)
+        if device_key is None:
+            return None
+        with self._gate_lock:
+            gate = self._gates.get(device_key)
+            if gate is None:
+                gate = self._gates[device_key] = threading.BoundedSemaphore(
+                    self.ROUTED_DEVICE_CONCURRENCY)
+            return gate
+
+    def _router_gate(self, address, route):
+        """The router slot this request should use, decided *now*.
+
+        Chosen only once the request is at the head of its device's queue: a
+        device that timed out while this request was waiting has become a
+        suspect in the meantime, and its request must go to the suspect slot,
+        not take a slot the healthy devices need.
+        """
+        device_key = self._device_key(address, route)
+        if device_key is None:
+            return None
+        base = device_key[:2]
+        with self._gate_lock:
+            suspect = self._suspects.get(device_key, 0) > time.time()
+            router_key = base + ("suspect",) if suspect else base
+            gate = self._gates.get(router_key)
+            if gate is None:
+                gate = self._gates[router_key] = threading.BoundedSemaphore(
+                    1 if suspect else self.ROUTER_CONCURRENCY)
+            return gate
+
+    def has_route(self, address, device) -> bool:
+        """Has this exact device announced how to reach it (an I-Am)?"""
+        key = self._route_key(address, device)
+        if key is None or device is None:
+            return False
+        with self._route_lock:
+            return key in self._routes
+
+    def is_routed(self, address, device) -> bool:
+        """Is this device known to sit behind a BACnet router at *address*?"""
+        key = self._route_key(address, device)
+        if key is None or device is None:
+            return False
+        with self._route_lock:
+            entry = self._routes.get(key)
+        return bool(entry and entry.get("snet") is not None and entry.get("sadr"))
+
+    def locate(self, address, device: int, timeout: float = 2.0) -> bool:
+        """Ask the host at *address* where device *device* lives.
+
+        Used when a read is aimed at an instance we have no I-Am for -- a
+        controller opened from the saved inventory before any scan, for
+        example.  If the instance sits behind a router at that address, a
+        plain unicast is answered by the router's own device ("unknown
+        object"), so we send a Who-Is for exactly that instance, both locally
+        and as a global broadcast through the router, and learn the route from
+        the I-Am that comes back.
+        """
+        try:
+            host, port, device = str(address[0]), int(address[1]), int(device)
+        except (TypeError, IndexError, ValueError):
+            return False
+        key = (host, port, device)
+        apdu = bytes([0x10, 0x08]) + enc.ctx_uint(0, device) + enc.ctx_uint(1, device)
+        frames = [self._bvlc(BVLC_UNICAST, self._npdu(apdu, dnet=0xFFFF, dadr=b"")),
+                  self._bvlc(BVLC_UNICAST, self._npdu(apdu))]
+        recv = next((e for e in self.socks if e.get("role") == "recv"), None)
+        # Ask from the adapter's own socket as well as the receiver: on a PC
+        # that also runs a BMS server, unicast replies to 47808 go to it.
+        sockets = [s for s in (self._sender_for(host),
+                               recv["sock"] if recv else self.sock) if s is not None]
+        if len(sockets) == 2 and sockets[0] is sockets[1]:
+            sockets = sockets[:1]
+        started = time.time()
+        deadline = started + timeout
+        next_send = started
+        while time.time() < deadline:
+            if time.time() >= next_send:
+                for sock in sockets:
+                    for frame in frames:
+                        try:
+                            sock.sendto(frame, (host, port))
+                        except OSError:
+                            pass
+                next_send = time.time() + max(0.5, timeout / 3.0)
+            with self._route_lock:
+                entry = self._routes.get(key)
+            if entry and (entry.get("seen") or 0) >= started:
+                return True
+            time.sleep(0.03)
+        return False
+
+    @staticmethod
+    def _locatable(exc: Exception) -> bool:
+        """Could this failure mean "you asked the router, not the device"?"""
+        if isinstance(exc, BacnetTimeout):
+            return True
+        return (isinstance(exc, BacnetError)
+                and getattr(exc, "error_class", None) == 1
+                and getattr(exc, "error_code", None) == 31)
+
     def _transact(self, build_apdu, address, timeout: float, retries: int,
-                  label: str, segment_parser=None, device=None):
+                  label: str, device=None,
+                  _located: bool = False, identity_only: bool = False):
         """Send a confirmed request, walking the route ladder until one answers.
 
         Returns the slot value: ``{"ok": True}`` for a SimpleACK, the parsed
         ComplexACK, or ``{"rpm": [...]}`` for ReadPropertyMultiple.  Raises the
         last error if every strategy and retry fails.
+
+        ``identity_only`` is true when the request only touches the Device
+        object of ``device`` itself.  Such a request is safe to send to an
+        address without knowing the route: any other device answers "unknown
+        object" rather than acting on it.
         """
+        if (device is not None and not _located
+                and not self.has_route(address, device)
+                and self.routes_devices(address)):
+            # A controller we have no I-Am for, at an address that routes to
+            # other controllers.  Sent without a route, the request would reach
+            # the router's own device -- which may well have an object with
+            # the same type and number, so a read returns the wrong value and
+            # a write changes the wrong controller.  Ask where it is first.
+            self.locate(address, device)
+            if not self.has_route(address, device) and not identity_only:
+                raise BacnetError(
+                    f"Device {device} has not been located at {address[0]}:"
+                    f"{address[1]}, which routes to other controllers. bacpro "
+                    "will not send a request it cannot address to the right "
+                    "controller. Scan for this device, then try again.")
+        route = self.route_for(address, device)
+        routed = route.get("snet") is not None and bool(route.get("sadr"))
+        if routed:
+            timeout = max(float(timeout), self.ROUTED_MIN_TIMEOUT)
+        held = []
+        try:
+            if routed:
+                # Device first, then router: a request never holds a router
+                # slot while it queues behind another request to the same
+                # device.  Each wait is bounded -- a wedged request must never
+                # block every later read -- and past the bound we send anyway.
+                bound = max(15.0, timeout * 4)
+                for pick in (self._device_gate, self._router_gate):
+                    gate = pick(address, route)
+                    if gate is not None and gate.acquire(timeout=bound):
+                        held.append(gate)
+            result = self._transact_once(build_apdu, address, timeout, retries,
+                                         label, device)
+            if routed:
+                self._mark_suspect(address, route, False)
+            return result
+        except BacnetError as exc:
+            if routed:
+                # Any answer (even an Error) proves the device is alive.
+                self._mark_suspect(address, route,
+                                   isinstance(exc, BacnetTimeout))
+            if (_located or device is None or not self._locatable(exc)
+                    or self.has_route(address, device)):
+                raise
+            for gate in reversed(held):
+                gate.release()
+            held = []
+            # No I-Am for this instance, and the address did not answer for
+            # it.  Find out whether it is behind a router there, and if so try
+            # once more with the route we just learned.
+            if not self.locate(address, device):
+                raise
+            return self._transact(build_apdu, address, timeout, retries, label,
+                                  device, _located=True,
+                                  identity_only=identity_only)
+        finally:
+            for gate in reversed(held):
+                gate.release()
+
+    def _transact_once(self, build_apdu, address, timeout: float, retries: int,
+                       label: str, device=None):
         last_error: Optional[Exception] = None
         plan, pinned = self._send_plan(address, device)
         if not plan:
             plan = [(self.sock, tuple(address), {})]
             pinned = False
 
-        for attempt in range(max(0, retries) + 1):
-            # The ladder must not multiply the timeout.  A silent device with
-            # four candidate routes has to cost the same wall-clock as one with
-            # a single route, or a scan of 500 devices becomes unusable.  Each
-            # rung gets an equal share of what is left, with a floor so a rung
-            # is never so short that a slow-but-alive device is written off.
-            # The exception is a pinned rung: it has already answered, so it
-            # gets the whole timeout and only falls back to the ladder if it
-            # goes quiet.
-            deadline = time.time() + timeout
-            for index, (sock, dest, kwargs) in enumerate(plan):
-                invoke = self._next_invoke()
-                slot = {"event": threading.Event(), "value": None,
-                        "error": None}
-                if segment_parser is not None:
-                    slot["segment_parser"] = segment_parser
-                with self._pending_lock:
-                    self._pending[invoke] = slot
+        # Every request sent for this transaction stays registered until the
+        # transaction ends, and they all share one event.  A reply to an
+        # earlier rung (or an earlier retry) that arrives late is still a
+        # perfectly good answer -- on an MS/TP segment it is the normal case.
+        shared = threading.Event()
+        outstanding: list[dict] = []
 
-                apdu = build_apdu(invoke)
-                npdu = self._npdu(apdu, expecting_reply=True, **kwargs)
-                frame = self._bvlc(BVLC_UNICAST, npdu)
-                strategy = self._strategy_name(kwargs)
-                started = time.time()
-                try:
-                    sock.sendto(frame, dest)
-                except OSError as exc:
+        def settled():
+            shared.clear()
+            for rec in outstanding:
+                slot = rec["slot"]
+                if slot["value"] is not None or slot["error"] is not None:
+                    return rec
+            return None
+
+        def await_reply(wait: float):
+            end = time.time() + wait
+            while True:
+                rec = settled()
+                if rec is not None:
+                    return rec
+                remaining = end - time.time()
+                if remaining <= 0:
+                    return None
+                shared.wait(remaining)
+
+        try:
+            for attempt in range(max(0, retries) + 1):
+                # The ladder must not multiply the timeout.  A silent device
+                # with several candidate routes has to cost the same wall-clock
+                # as one with a single route, or a scan of 500 devices becomes
+                # unusable.  Each rung gets an equal share of what is left, with
+                # a floor so a rung is never so short that a slow-but-alive
+                # device is written off.  A pinned rung has already answered, so
+                # it gets the whole timeout and only falls back to the ladder if
+                # it goes quiet.
+                deadline = time.time() + timeout
+                for index, (sock, dest, kwargs) in enumerate(plan):
+                    invoke = self._next_invoke()
+                    slot = {"event": shared, "value": None, "error": None}
                     with self._pending_lock:
-                        self._pending.pop(invoke, None)
-                    last_error = BacnetError(f"Send failed: {exc}")
+                        self._pending[invoke] = slot
+
+                    apdu = build_apdu(invoke)
+                    npdu = self._npdu(apdu, expecting_reply=True, **kwargs)
+                    frame = self._bvlc(BVLC_UNICAST, npdu)
+                    strategy = self._strategy_name(kwargs)
+                    started = time.time()
+                    try:
+                        sock.sendto(frame, dest)
+                    except OSError as exc:
+                        with self._pending_lock:
+                            self._pending.pop(invoke, None)
+                        last_error = BacnetError(f"Send failed: {exc}")
+                        self._record_attempt(address, strategy, False,
+                                             (time.time() - started) * 1000)
+                        continue
+                    outstanding.append({"invoke": invoke, "slot": slot,
+                                        "sock": sock, "dest": dest,
+                                        "kwargs": kwargs, "strategy": strategy,
+                                        "started": started})
+
+                    remaining = max(0.0, deadline - time.time())
+                    if pinned and index == 0:
+                        wait = remaining
+                    else:
+                        rungs_left = max(1, len(plan) - index)
+                        wait = remaining if rungs_left == 1 else max(
+                            0.25, remaining / rungs_left)
+                    rec = await_reply(wait)
+                    if rec is not None:
+                        answered = rec["slot"]
+                        self._record_attempt(address, rec["strategy"], True,
+                                             (time.time() - rec["started"]) * 1000)
+                        if answered["error"] is not None:
+                            # The device answered the request itself -- an
+                            # Error, Reject or Abort is definitive.  Asking the
+                            # same question another way only costs time (and,
+                            # through a router, reaches a different device).
+                            raise answered["error"]
+                        self._pin_route(address, rec["sock"], rec["dest"],
+                                        rec["kwargs"], device)
+                        return answered["value"]
+
                     self._record_attempt(address, strategy, False,
                                          (time.time() - started) * 1000)
-                    continue
-
-                remaining = max(0.0, deadline - time.time())
-                if pinned and index == 0:
-                    wait = remaining
-                else:
-                    rungs_left = max(1, len(plan) - index)
-                    wait = remaining if rungs_left == 1 else max(0.25,
-                                                                 remaining / rungs_left)
-                if slot["event"].wait(wait):
-                    with self._pending_lock:
-                        self._pending.pop(invoke, None)
-                    self._record_attempt(address, strategy, True,
-                                         (time.time() - started) * 1000)
-                    if slot["error"]:
-                        last_error = slot["error"]
-                        # A Reject or Abort is the device answering the service
-                        # itself -- definitive for this address, so do not spend
-                        # another rung (and another 250 ms) asking the same
-                        # question a different way.  A plain Error PDU is left
-                        # to walk the ladder: on a routed segment it can mean
-                        # "wrong DNET on this rung", which the next rung fixes.
-                        message = str(slot["error"]).lower()
-                        if "reject" in message or "abort" in message:
-                            break
-                        continue
-                    self._pin_route(address, sock, dest, kwargs, device)
-                    result = slot["value"]
-                    if isinstance(result, dict) and result.get("ok"):
-                        return result
-                    return result
-
-                with self._pending_lock:
-                    self._pending.pop(invoke, None)
-                self._record_attempt(address, strategy, False,
-                                     (time.time() - started) * 1000)
-                last_error = BacnetTimeout(
-                    f"No reply from {address[0]}:{address[1]} for {label} "
-                    f"({strategy})"
-                )
-                if pinned and index == 0:
-                    # The pinned route has gone quiet.  Drop it and walk the
-                    # full ladder on the next pass rather than trusting it.
-                    self._clear_pin(address, device)
-                    plan, pinned = self._send_plan(address, device)
-                    deadline = time.time() + timeout
+                    last_error = BacnetTimeout(
+                        f"No reply from {address[0]}:{address[1]} for {label} "
+                        f"({strategy})"
+                    )
+                    if pinned and index == 0:
+                        # The pinned route has gone quiet.  Drop it and walk the
+                        # full ladder on the next pass rather than trusting it.
+                        self._clear_pin(address, device)
+                        plan, pinned = self._send_plan(address, device)
+                        deadline = time.time() + timeout
+            # One last look: a reply may have landed while we were deciding.
+            rec = settled()
+            if rec is not None:
+                if rec["slot"]["error"] is not None:
+                    raise rec["slot"]["error"]
+                self._pin_route(address, rec["sock"], rec["dest"], rec["kwargs"],
+                                device)
+                return rec["slot"]["value"]
+        finally:
+            with self._pending_lock:
+                for rec in outstanding:
+                    self._pending.pop(rec["invoke"], None)
 
         raise last_error or BacnetTimeout(f"{label} timed out")
 
     def _resolve_route_key(self, address, device=None):
-        """The key of the route actually stored for this device/address."""
+        """The route key a confirmed request for this device belongs to.
+
+        For a known instance that is its own key, created on demand when the
+        device never sent an I-Am.  Falling back to "the newest route at this
+        address" pinned a working rung onto a *different* controller's route,
+        after which that controller's requests -- writes included -- went to
+        the router directly.  Without an instance it is the local device.
+        """
         key = self._route_key(address, device)
-        if key is None:
-            return None
-        with self._route_lock:
-            if key in self._routes:
-                return key
-            if device is not None and key[:2] in self._routes:
-                return key[:2]
-        matches = self._routes_for_address(address)
-        return matches[0][0] if matches else key
+        if key is None or device is not None:
+            return key
+        return self._unqualified_key(address) or key
 
     def _pin_route(self, address, sock, dest, kwargs, device=None) -> None:
         """Remember the rung that just carried a confirmed request."""
@@ -1236,7 +1648,7 @@ class BacnetClient:
         """
         route = self.route_for(address, instance)
         results = []
-        plan, _pinned = self._send_plan(address, instance)
+        plan, _pinned = self._send_plan(address, instance, include_direct=True)
         for sock, dest, kwargs in plan:
             invoke = self._next_invoke()
             slot = {"event": threading.Event(), "value": None, "error": None}
@@ -1254,7 +1666,12 @@ class BacnetClient:
                 sock.sendto(frame, dest)
                 # One second per rung: the operator is watching this run, and
                 # a device that is going to answer at all answers in far less.
-                if slot["event"].wait(min(1.0, max(0.5, self.timeout))):
+                # A routed rung is the exception -- an MS/TP or ARCNET device
+                # waits for the token, so it gets the routed floor.
+                rung_wait = min(1.0, max(0.5, self.timeout))
+                if kwargs.get("dnet") is not None:
+                    rung_wait = self.ROUTED_MIN_TIMEOUT
+                if slot["event"].wait(rung_wait):
                     if slot["error"]:
                         outcome = str(slot["error"])
                     else:
@@ -1295,10 +1712,14 @@ class BacnetClient:
                     "this subnet. Replies must go back through the BBMD."
                     % (route["via"][0], route["via"][1]))
         if route.get("snet") is not None:
-            return ("This device sits on BACnet network %s behind a router at "
-                    "%s:%s. It answered Who-Is, but the router is not "
-                    "forwarding our unicast reply." % (route["snet"],
-                                                       address[0], address[1]))
+            mac = route.get("sadr")
+            mac_text = (" MAC %s" % mac.hex()) if isinstance(mac, (bytes, bytearray)) else ""
+            return ("This device sits on BACnet network %s%s behind a router at "
+                    "%s:%s. It answered Who-Is, but did not answer the routed "
+                    "read in time. The device may be offline or still booting, "
+                    "or the segment behind the router busy. Retry it, or open "
+                    "it and press Diagnose." % (route["snet"], mac_text,
+                                                address[0], address[1]))
         if attempts:
             tried = ", ".join(sorted({a["strategy"] for a in attempts}))
             return ("Answered Who-Is but ignored every read we sent (%s). "
@@ -1314,8 +1735,15 @@ class BacnetClient:
     # ------------------------------------------------------------------
     def _bvlc_request(self, bbmd, function: int, payload: bytes,
                       expect: int, timeout: float = 3.0) -> bytes:
-        """Send a BVLC request and wait for the matching BVLC reply."""
-        self.sock.sendto(self._bvlc(function, payload), bbmd)
+        """Send a BVLC request and wait for the matching BVLC reply.
+
+        Sent from the adapter's own socket, like every confirmed request: on a
+        PC that also runs a BMS server, a reply to the shared 47808 receiver is
+        delivered to the server instead.  A foreign-device registration made
+        from this socket also makes the BBMD forward broadcasts to a port only
+        bacpro owns.
+        """
+        self._bbmd_sock(bbmd).sendto(self._bvlc(function, payload), bbmd)
         deadline = time.time() + timeout
         while time.time() < deadline:
             try:
@@ -1375,7 +1803,20 @@ class BacnetClient:
 
     def distribute_broadcast(self, bbmd, npdu: bytes):
         """Ask a BBMD to distribute an NPDU to its broadcast domain."""
-        self.sock.sendto(self._bvlc(BVLC_DISTRIBUTE_BROADCAST, npdu), bbmd)
+        self._bbmd_sock(bbmd).sendto(self._bvlc(BVLC_DISTRIBUTE_BROADCAST, npdu),
+                                     bbmd)
+
+    def _bbmd_sock(self, bbmd):
+        """The socket for talking to a BBMD: bacpro's own, if one fits.
+
+        Registration, renewals and Distribute-Broadcast-To-Network all use the
+        same socket, so the BBMD's foreign-device entry stays the address the
+        forwarded broadcasts must reach.
+        """
+        try:
+            return self._sender_for(str(bbmd[0])) or self.sock
+        except (TypeError, IndexError):
+            return self.sock
 
     def start_foreign_registration(self, bbmd, ttl: int = 300) -> dict:
         """Register and keep the registration alive in the background."""
@@ -1431,8 +1872,15 @@ class BacnetClient:
             tag, context, length, offset = enc.read_tag(apdu, offset)
             error_code, offset = enc.decode_app(tag, apdu, offset, length)
             label = ERROR_CODES.get(error_code, f"code {error_code}")
+            klass = ERROR_CLASSES.get(error_class, f"class {error_class}")
+            # Deliberately not worded as a "reject": an Error-PDU is a normal
+            # answer about one object or property (unknown-object, unknown-
+            # property ...).  Callers look for "reject"/"abort" to decide that
+            # a *service* is unsupported, and calling an Error a rejection made
+            # one unknown-object answer demote a whole router to single reads.
             return BacnetError(
-                f"Device rejected request: {label} (class {error_class}, code {error_code})",
+                f"Device returned error: {label} ({klass} error, "
+                f"class {error_class}, code {error_code})",
                 error_class=error_class, error_code=error_code,
             )
         except Exception:
@@ -1648,18 +2096,34 @@ class BacnetClient:
     # ReadProperty
     # ------------------------------------------------------------------
     def _next_invoke(self) -> int:
-        with self._pending_lock:
-            for _ in range(255):
-                self._invoke = (self._invoke % 255) + 1
-                if self._invoke not in self._pending:
-                    return self._invoke
-        return random.randint(1, 255)
+        # Invoke IDs are one octet.  Handing out one that is still pending
+        # would let a reply complete the wrong request, so when every ID is in
+        # use (a very large parallel load) wait briefly for one to free up.
+        deadline = time.time() + 2.0
+        while True:
+            with self._pending_lock:
+                for _ in range(255):
+                    self._invoke = (self._invoke % 255) + 1
+                    if self._invoke not in self._pending:
+                        # Reserve it now: two threads must never be handed the
+                        # same ID between choosing it and registering a slot.
+                        self._pending[self._invoke] = {
+                            "event": threading.Event(), "value": None,
+                            "error": None}
+                        return self._invoke
+            if time.time() >= deadline:
+                return random.randint(1, 255)
+            time.sleep(0.01)
 
     def read_property(self, address: tuple, obj_type: int, instance: int,
                       prop_id: int, array_index: Optional[int] = None,
                       timeout: Optional[float] = None, retries: int = 1,
                       device: Optional[int] = None):
         timeout = self.timeout if timeout is None else timeout
+        if device is None and obj_type == 8:
+            # A read of a Device object names its own controller.  Using it
+            # keeps the request on the right route behind a shared router.
+            device = instance
 
         def build(invoke):
             apdu = bytes([0x00, 0x05, invoke, 0x0C])  # Confirmed-Request, ReadProperty
@@ -1672,7 +2136,9 @@ class BacnetClient:
         result = self._transact(
             build, address, timeout, retries,
             f"ReadProperty {obj_type}:{instance} property {prop_id}",
-            device=device)
+            device=device,
+            identity_only=(obj_type == 8 and device is not None
+                           and int(instance) == int(device)))
         return result["value"] if isinstance(result, dict) else result
 
     def read_property_multiple(self, address: tuple, specs,
@@ -1687,12 +2153,18 @@ class BacnetClient:
         required to implement RPM.
         """
         timeout = self.timeout if timeout is None else timeout
+        if device is None:
+            dev_objs = {inst for obj_type, inst, _props in specs if obj_type == 8}
+            if len(dev_objs) == 1:
+                device = dev_objs.pop()
 
         result = self._transact(
             lambda invoke: encode_rpm(invoke, specs), address, timeout, retries,
             "ReadPropertyMultiple",
-            segment_parser=lambda data: {"rpm": parse_rpm_ack(data)},
-            device=device)
+            device=device,
+            identity_only=device is not None and all(
+                obj_type == 8 and int(inst) == int(device)
+                for obj_type, inst, _props in specs))
         entries = result.get("rpm") if isinstance(result, dict) else None
         if entries is None:
             raise BacnetError("Malformed ReadPropertyMultiple-ACK")
@@ -1722,6 +2194,8 @@ class BacnetClient:
                        device: Optional[int] = None):
         """Write a property.  ``value=None`` relinquishes the priority slot."""
         timeout = self.timeout if timeout is None else timeout
+        if device is None and obj_type == 8:
+            device = instance
 
         def build(invoke):
             apdu = bytes([0x00, 0x05, invoke, 0x0F])
@@ -1736,5 +2210,7 @@ class BacnetClient:
 
         self._transact(build, address, timeout, retries,
                        f"WriteProperty {obj_type}:{instance} property {prop_id}",
-                       device=device)
+                       device=device,
+                       identity_only=(obj_type == 8 and device is not None
+                                      and int(instance) == int(device)))
         return True

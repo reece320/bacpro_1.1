@@ -57,7 +57,7 @@ P_RELINQUISH_DEFAULT = 104
 
 COMMANDABLE = (1, 2, 4, 5, 14, 19)   # AO, AV, BO, BV, MO, MSV
 
-from .constants import ANALOG_TYPES, VALUE_TYPES  # noqa: F401  (re-exported)
+from .constants import VALUE_TYPES
 
 
 
@@ -318,8 +318,12 @@ class BacnetSimulator:
                  site_device: bool = False,
                  latency: float = 0.0,
                  silent_unknown_property: bool = False,
-                 router_net: int = 0):
+                 router_net: int = 0,
+                 host: str = "127.0.0.1"):
         self.port = port
+        # Loopback by default: the demo controllers answer reads and writes, so
+        # they must not appear on the site network the laptop is plugged into.
+        self.host = host
         self.devices = _build_devices(large_points, site_device)
         # Router role.  When ``router_net`` is set the simulator also stands in
         # for a BACnet router with a downstream ARCNET segment carrying three
@@ -366,7 +370,7 @@ class BacnetSimulator:
         self.sock = socket.socket(socket.AF_INET, socket.SOCK_DGRAM)
         self.sock.setsockopt(socket.SOL_SOCKET, socket.SO_REUSEADDR, 1)
         self.sock.setsockopt(socket.SOL_SOCKET, socket.SO_BROADCAST, 1)
-        self.sock.bind(("0.0.0.0", self.port))
+        self.sock.bind((getattr(self, "host", "127.0.0.1"), self.port))
         self.port = self.sock.getsockname()[1]
         self.sock.settimeout(0.25)
         self._running = True
@@ -773,6 +777,9 @@ class BacnetSimulator:
             # A routed request that names no reachable device is dropped, just
             # as a real router would.  A local request is unscoped (owner None).
             return
+        if getattr(self, "drop_rpm", False):
+            # Some devices (Carel pCOWeb) neither answer nor reject RPM.
+            return
         if self.refuse_rpm:
             self._send_reject(invoke, 0x0E, addr, reason=9)   # unrecognized-service
             return
@@ -1069,7 +1076,7 @@ class BacnetSimulator:
         if prop_id != P_PRESENT_VALUE or obj_type not in COMMANDABLE:
             # write-access-denied
             self._send_error(invoke, obj_type, obj_instance, prop_id, addr,
-                             error_class=2, code=9, service=0x0F)
+                             error_class=2, code=40, service=0x0F)
             self._log_write(device, point, value, priority, "denied")
             return
 

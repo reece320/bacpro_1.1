@@ -49,15 +49,47 @@ class TcpTransport(ModbusTransport):
         self._sock = sock
 
     def exchange(self, adu: bytes) -> bytes:
+        """Send one ADU and return the reply carrying the same transaction id.
+
+        Two field failures are handled here.  Many gateways and PLCs close an
+        idle TCP connection after a minute or so; the old code kept the dead
+        socket and every later read failed until the operator reconnected.
+        And a reply that arrives after we gave up on it used to be read as the
+        answer to the *next* request -- the wrong registers, silently.  Now any
+        failure drops the connection (the next attempt reconnects), and a
+        reply with a stale transaction id is discarded.
+        """
+        want = struct.unpack(">H", adu[:2])[0] if len(adu) >= 2 else None
         with self._lock:
-            self._connect()
-            self._sock.sendall(adu)
-            header = self._recv_exact(7)
-            if len(header) < 7:
-                raise mc.ModbusError("connection closed before MBAP header")
-            _txn, _proto, length, _unit = struct.unpack(">HHHB", header)
-            body = self._recv_exact(max(0, length - 1))
-            return header + body
+            try:
+                for attempt in range(2):
+                    self._connect()
+                    try:
+                        self._sock.sendall(adu)
+                    except OSError:
+                        # The peer closed the idle connection.  Reconnect once.
+                        self.close()
+                        if attempt:
+                            raise
+                        continue
+                    break
+                deadline = time.monotonic() + self.timeout
+                while True:
+                    header = self._recv_exact(7)
+                    if len(header) < 7:
+                        raise mc.ModbusError("connection closed before MBAP header")
+                    txn, _proto, length, _unit = struct.unpack(">HHHB", header)
+                    body = self._recv_exact(max(0, length - 1))
+                    if len(body) < max(0, length - 1):
+                        raise mc.ModbusError("connection closed mid-frame")
+                    if want is None or txn == want:
+                        return header + body
+                    # A late reply to an earlier, abandoned request.
+                    if time.monotonic() >= deadline:
+                        raise mc.ModbusError("timed out waiting for the slave")
+            except Exception:
+                self.close()
+                raise
 
     def exchange_many(self, adus: list[bytes], timeout: float | None = None) -> list[bytes | None]:
         """Send several ADUs back to back, then collect the replies.
@@ -74,9 +106,10 @@ class TcpTransport(ModbusTransport):
             self._connect()
             try:
                 self._sock.sendall(b"".join(adus))
-            except OSError:
+            except OSError as exc:
+                # The connection is gone, which says nothing about the units.
                 self.close()
-                return [None] * len(adus)
+                raise ConnectionResetError(f"send failed ({exc})") from exc
             wanted = {}
             for adu in adus:
                 if len(adu) >= 2:
@@ -87,24 +120,51 @@ class TcpTransport(ModbusTransport):
                 if remaining <= 0:
                     break
                 try:
-                    self._sock.settimeout(min(remaining, 0.25))
+                    # Wait for the *whole* remaining budget.  The old 0.25 s
+                    # slices looked like a polling loop, but _recv_exact turns
+                    # a socket timeout into ModbusError, which escaped it -- so
+                    # any unit slower than 250 ms (typical behind a TCP-to-RTU
+                    # gateway) was reported absent.
+                    self._sock.settimeout(max(0.01, remaining))
                     header = self._recv_exact(7)
-                except (socket.timeout, OSError):
-                    if time.monotonic() >= deadline:
-                        break
-                    continue
+                except (mc.ModbusError, socket.timeout):
+                    break                       # the deadline passed
+                except OSError as exc:
+                    # Reset / aborted.  Windows reports a gateway that is out
+                    # of client slots this way (Linux sees a clean close).
+                    self.close()
+                    if not results:
+                        raise ConnectionResetError(
+                            f"connection closed by the slave ({exc})") from exc
+                    break
                 if len(header) < 7:
+                    if not results and not header:
+                        # The peer closed the connection without answering
+                        # anything -- a gateway out of client slots does
+                        # exactly this.  That is a connection failure, not an
+                        # absent unit.
+                        self.close()
+                        raise ConnectionResetError("connection closed by the slave")
                     break
                 txn, _proto, length, _unit = struct.unpack(">HHHB", header)
-                body = self._recv_exact(max(0, length - 1))
+                try:
+                    body = self._recv_exact(max(0, length - 1))
+                except (mc.ModbusError, OSError):
+                    break
                 if len(body) < max(0, length - 1):
                     break
                 if txn in wanted:
                     results[txn] = header + body
-            try:
-                self._sock.settimeout(self.timeout)
-            except OSError:
-                pass
+            if len(results) < len(wanted):
+                # Something is still in flight (or half-read).  Drop the
+                # connection so a late reply can never be taken as the answer
+                # to the next request on this socket.
+                self.close()
+            else:
+                try:
+                    self._sock.settimeout(self.timeout)
+                except OSError:
+                    pass
         return [results.get(struct.unpack(">H", a[:2])[0]) if len(a) >= 2 else None
                 for a in adus]
 
@@ -138,11 +198,10 @@ class RtuTransport(ModbusTransport):
     def __init__(self, port: str, baudrate: int = 9600, parity: str = "N",
                  stopbits: int = 1, bytesize: int = 8, timeout: float = 1.0):
         try:
-            import serial  # noqa: F401
+            import serial
         except ImportError as exc:  # pragma: no cover
             raise mc.ModbusError(
                 "pyserial is required for Modbus RTU; install pyserial") from exc
-        import serial
 
         self.port = port
         self.baudrate = int(baudrate)
@@ -181,9 +240,34 @@ class RtuTransport(ModbusTransport):
             elif function in (mc.FC_READ_COILS, mc.FC_READ_DISCRETE_INPUTS,
                               mc.FC_READ_HOLDING_REGISTERS, mc.FC_READ_INPUT_REGISTERS):
                 tail = self._read_exact(head[2] + 2)
+            elif function == 0x2B:
+                # Read Device Identification has no length octet: the frame
+                # ends at the first silent interval.  Reading a fixed five
+                # bytes cut it short, so identification never worked on RTU.
+                tail = self._read_until_silence()
             else:
                 tail = self._read_exact(5)
             return head + tail
+
+    def _read_until_silence(self, limit: int = 256) -> bytes:
+        """Read until the line goes quiet for a few character times."""
+        chunks = bytearray()
+        quiet = max(0.02, self._frame_gap * 3)
+        deadline = time.time() + max(0.05, self.timeout)
+        last = time.time()
+        old_timeout = self._serial.timeout
+        try:
+            self._serial.timeout = quiet
+            while len(chunks) < limit and time.time() < deadline:
+                chunk = self._serial.read(limit - len(chunks))
+                if chunk:
+                    chunks.extend(chunk)
+                    last = time.time()
+                elif chunks and time.time() - last >= quiet:
+                    break
+        finally:
+            self._serial.timeout = old_timeout
+        return bytes(chunks)
 
     def _read_exact(self, count: int) -> bytes:
         chunks = bytearray()
@@ -401,14 +485,23 @@ class ModbusMaster:
                 raws = self.transport.exchange_many(adus, timeout=timeout)
             except Exception as exc:  # noqa: BLE001
                 result["error"] = str(exc)
+                # The connection itself failed (refused, reset, too many
+                # clients).  That says nothing about the unit, so the sweep
+                # asks again on a connection it already has.
+                result["conn_error"] = isinstance(exc, OSError)
                 result["ms"] = round((time.perf_counter() - started) * 1000)
                 return result
             first_error = None
+            # A unit that answered nothing at all is not logged frame by frame:
+            # a 247-unit sweep would otherwise fill the Traffic panel with
+            # ~1,000 timeouts and push every real transaction out of it.
+            heard = any(raw is not None for raw in raws)
             for index, ((name, pdu), raw) in enumerate(zip(pdus, raws)):
                 # Log the probe like any other transaction, so a sweep shows up
                 # in the Traffic panel instead of the panel looking dead.
-                self._record(adus[index], raw or b"", unit, pdu, started,
-                             None if raw else "timeout")
+                if heard:
+                    self._record(adus[index], raw or b"", unit, pdu, started,
+                                 None if raw else "timeout")
                 if raw is None:
                     continue
                 try:
@@ -489,6 +582,10 @@ class ModbusMaster:
         """Ask one unit id whether it exists (single explicit read)."""
         old_timeout = self.timeout
         self.timeout = timeout
+        # The wait happens in the transport, so that is where the timeout must
+        # go (setting only the master's attribute had no effect at all).
+        transport_timeout = getattr(self.transport, "timeout", None)
+        self._set_transport_timeout(timeout)
         started = time.time()
         try:
             values = self.read(function, address, count, unit=unit)
@@ -504,6 +601,20 @@ class ModbusMaster:
                     "error": str(exc), "ms": round((time.time() - started) * 1000)}
         finally:
             self.timeout = old_timeout
+            if transport_timeout is not None:
+                self._set_transport_timeout(transport_timeout)
+
+    def _set_transport_timeout(self, timeout: float) -> None:
+        transport = self.transport
+        if not hasattr(transport, "timeout"):
+            return
+        transport.timeout = timeout
+        sock = getattr(transport, "_sock", None)        # an open TCP connection
+        if sock is not None:
+            try:
+                sock.settimeout(timeout)
+            except OSError:
+                pass
 
     def _spawn(self):
         """A throwaway master on its own TCP connection, for parallel scans."""
@@ -542,18 +653,39 @@ class ModbusMaster:
                 results.append(self.probe_unit(unit, timeout))
             return results
 
-        with ThreadPoolExecutor(max_workers=max(1, workers)) as pool:
-            futures = {
-                pool.submit(self._probe_isolated, unit, timeout, identify): unit
-                for unit in units
-            }
-            for future in as_completed(futures):
-                try:
-                    results.append(future.result())
-                except Exception as exc:  # noqa: BLE001
-                    results.append({"unit": futures[future], "online": False,
+        def sweep(batch, width):
+            out = []
+            with ThreadPoolExecutor(max_workers=max(1, width)) as pool:
+                futures = {
+                    pool.submit(self._probe_isolated, unit, timeout, identify): unit
+                    for unit in batch
+                }
+                for future in as_completed(futures):
+                    try:
+                        out.append(future.result())
+                    except Exception as exc:  # noqa: BLE001
+                        out.append({"unit": futures[future], "online": False,
                                     "response": "error", "status": "error",
-                                    "error": str(exc)})
+                                    "error": str(exc), "conn_error": True})
+            return out
+
+        results = sweep(units, workers)
+        # Many gateways, VFDs and meters accept only a handful of TCP clients
+        # (four is common, some accept one).  A 32-wide sweep then gets most of
+        # its connections refused and reported every unit behind them as
+        # absent.  Ask again for just those units -- first a few connections
+        # wide, then one at a time over the connection we already hold -- so a
+        # strict device is found instead of silently missed.
+        for width in (4, 0):
+            failed = [r["unit"] for r in results if r.get("conn_error")]
+            if not failed:
+                break
+            keep = [r for r in results if not r.get("conn_error")]
+            if width:
+                retried = sweep(failed, width)
+            else:
+                retried = [self.probe_unit(unit, timeout) for unit in failed]
+            results = keep + retried
         results.sort(key=lambda item: item["unit"])
         return results
 

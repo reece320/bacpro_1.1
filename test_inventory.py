@@ -13,7 +13,6 @@ so the tests assert the state machine rather than the radio.
 from __future__ import annotations
 
 import os
-import sys
 import tempfile
 import time
 
@@ -170,6 +169,10 @@ def test_scan_engine():
     def fake_summary(address, iam):
         instance = iam["device_instance"]
         port = iam.get("port")
+        # A real device read takes a round trip.  Answering instantly let the
+        # background phase finish before the "rows start as probing" check
+        # looked, which made that check fail intermittently.
+        time.sleep(0.2)
         if instance == 1002:
             raise TimeoutError("no ReadProperty reply")
         return {
@@ -227,7 +230,10 @@ def test_scan_engine():
         job2 = server.scan_payload(server.start_scan(server._scan_params(
             {"transport": "ip", "timeout": 1, "reverify": "0", "missing": "0"})))
         server.SCANS[job2["id"]]["cancelled"] = True
-        time.sleep(0.2)
+        settle = time.time() + 2.0
+        while (server.SCANS[job2["id"]]["phase"] not in ("cancelled", "done")
+               and time.time() < settle):
+            time.sleep(0.05)
         payload2 = server.scan_payload(server.SCANS[job2["id"]])
         check("cancel flips the phase", payload2["phase"] in ("cancelled", "done"),
               payload2["phase"])

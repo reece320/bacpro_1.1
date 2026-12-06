@@ -288,27 +288,51 @@ def decode_context(tag: int, data: bytes, offset: int, length: int, hint=None):
     return raw
 
 
+def _decode_constructed(data: bytes, pos: int, hint=None):
+    """Decode the values inside an opening tag; return ``(items, next_pos)``.
+
+    ``next_pos`` is just past the matching closing tag.  Nested constructed
+    values (a BACnetDateTime inside a list, a priority value that is itself
+    constructed, a vendor's proprietary structure) recurse.  The old loop
+    called decode_property_value as if it returned a position as well as a
+    value, so any nesting crashed the decoder -- and with it the whole
+    ReadPropertyMultiple reply the value was part of.
+    """
+    items = []
+    while pos < len(data):
+        t, c, l, p = read_tag(data, pos)
+        if c and l == 7:                              # closing tag
+            return items, p
+        if c and l == 6:                              # nested opening tag
+            sub, pos = _decode_constructed(data, p, hint)
+            items.append(sub[0] if len(sub) == 1 else sub)
+            continue
+        if c:
+            items.append(decode_context(t, data, p, l, hint))
+            pos = p + l
+        else:
+            value, pos = decode_app(t, data, p, l)
+            items.append(value)
+    return items, pos
+
+
 def decode_property_value(data: bytes, offset: int, hint=None):
-    """Decode a property value: a single primitive or a constructed list."""
+    """Decode a property value: a single primitive or a constructed list.
+
+    Malformed or truncated input raises ``ValueError`` -- never struct.error or
+    IndexError -- so callers can rely on one exception type for "bad bytes".
+    """
+    try:
+        return _decode_property_value(data, offset, hint)
+    except (struct.error, IndexError) as exc:
+        raise ValueError(f"malformed property value: {exc}") from exc
+
+
+def _decode_property_value(data: bytes, offset: int, hint=None):
     tag, context, length, voff = read_tag(data, offset)
 
     if context and length == 6:                       # opening tag
-        items = []
-        pos = voff
-        while pos < len(data):
-            t, c, l, p = read_tag(data, pos)
-            if c and l == 7:                          # closing tag
-                break
-            if c and l == 6:
-                sub, pos = decode_property_value(data, pos, hint)
-                items.append(sub)
-                continue
-            if c:
-                items.append(decode_context(t, data, p, l, hint))
-                pos = p + l
-            else:
-                value, pos = decode_app(t, data, p, l)
-                items.append(value)
+        items, _end = _decode_constructed(data, voff, hint)
         # A single value is wrapped in an opening/closing pair by most stacks
         # (``[3] &Type``); unwrap it so callers see a scalar, not a 1-list.
         if len(items) == 1:
