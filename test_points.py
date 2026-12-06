@@ -599,7 +599,10 @@ def test_disk_cache_round_trip():
     import json as _json
     import os as _os
     import shutil as _shutil
-    cache_root = _os.path.expanduser("~/.local/share/bacpro/devices")
+    # Ask the app where it keeps its data: %LOCALAPPDATA%\bacpro on Windows,
+    # ~/.local/share/bacpro on Linux.  A hard-coded Linux path made this test
+    # crash on Windows.
+    cache_root = _os.path.join(server._data_dir(), "devices")
     _shutil.rmtree(cache_root, ignore_errors=True)
     sim = BacnetSimulator(port=47866, site_device=True, latency=0.01)
     sim.start()
