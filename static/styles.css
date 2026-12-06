@@ -471,6 +471,10 @@ body.dw-resizing .shell { transition: none; }
 }
 .toast.error { border-left-color: var(--red); }
 .toast.info { border-left-color: #4aa3e8; }
+/* "ok" and "warn" are used by the app (refresh, settings, scan summary) but
+   had no rule, so a warning looked exactly like a success. */
+.toast.ok { border-left-color: #3ddc84; }
+.toast.warn { border-left-color: #f0b44c; }
 @keyframes slide-in { from { transform: translateY(8px); opacity: 0; } to { transform: none; opacity: 1; } }
 
 /* status bar */

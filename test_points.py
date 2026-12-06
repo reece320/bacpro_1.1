@@ -833,6 +833,60 @@ def test_one_lost_rpm_does_not_demote():
         sim.stop()
 
 
+def test_retry_unreadable_endpoint():
+    print("== Retry unreadable (/api/devices/recheck) ==")
+    sim = BacnetSimulator(port=47868)
+    sim.start()
+    time.sleep(0.3)
+    server.ip_client.demo_target = False
+    client = server.app.test_client()
+    try:
+        params = server._scan_params({"targets": "127.0.0.1:47868", "timeout": 1})
+        params["report_missing"] = False
+        job = server.start_scan(params)
+        deadline = time.time() + 30
+        while job["finished"] is None and time.time() < deadline:
+            time.sleep(0.05)
+        row = next(r for r in job["rows"].values() if r["instance"] == 2002)
+        # Pretend the scan had missed it, as a busy trunk would.
+        row.update(status="unreadable", detail="missed", name="Device-2002")
+        res = client.post("/api/devices/recheck",
+                          json={"devices": [server.json_safe(row)]})
+        data = res.get_json()
+        check("recheck answers", res.status_code == 200, res.status_code)
+        check("the controller is read again",
+              data["recovered"] == 1 and data["devices"][0]["status"] == "identified",
+              data)
+        check("its real name comes back",
+              data["devices"][0]["name"] == "VAV-2-14", data["devices"][0]["name"])
+        check("the scan's row is updated too", row["status"] == "identified",
+              row["status"])
+        check("the scan's counts follow", job["counts"]["unreadable"] == 0,
+              job["counts"])
+        bad = client.post("/api/devices/recheck", json={})
+        check("an empty request is rejected", bad.status_code == 400, bad.status_code)
+    finally:
+        sim.stop()
+
+
+def test_unreadable_explanations():
+    print("== unreadable explanations ==")
+    real = server._port_sharers
+    addr = ("192.0.2.77", 47808)
+    try:
+        server._port_sharers = lambda: [{"name": "WebCTRL.exe", "pid": 1}]
+        text = server._unreachable_detail(addr, 4242)
+        check("with a BMS server on this PC, 'offline' is named first",
+              "offline" in text and text.index("offline") < text.index("47808"), text)
+        check("and the BMS server is named", "WebCTRL.exe" in text, text)
+        server._port_sharers = lambda: []
+        text = server._unreachable_detail(addr, 4242)
+        check("without one, the port explanation is not given",
+              "WebCTRL" not in text and "owns" not in text, text)
+    finally:
+        server._port_sharers = real
+
+
 def main():
     test_all_nine_types()
     test_writes_to_every_commandable_type()
@@ -856,6 +910,8 @@ def main():
     test_device_that_ignores_rpm()
     test_ignores_rpm_opened_without_scan()
     test_one_lost_rpm_does_not_demote()
+    test_retry_unreadable_endpoint()
+    test_unreadable_explanations()
     print(f"\n{PASS} passed, {FAIL} failed")
     return 1 if FAIL else 0
 

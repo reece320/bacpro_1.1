@@ -583,6 +583,10 @@ class ModbusMaster:
         """Ask one unit id whether it exists (single explicit read)."""
         old_timeout = self.timeout
         self.timeout = timeout
+        # The wait happens in the transport, so that is where the timeout must
+        # go (setting only the master's attribute had no effect at all).
+        transport_timeout = getattr(self.transport, "timeout", None)
+        self._set_transport_timeout(timeout)
         started = time.time()
         try:
             values = self.read(function, address, count, unit=unit)
@@ -598,6 +602,20 @@ class ModbusMaster:
                     "error": str(exc), "ms": round((time.time() - started) * 1000)}
         finally:
             self.timeout = old_timeout
+            if transport_timeout is not None:
+                self._set_transport_timeout(transport_timeout)
+
+    def _set_transport_timeout(self, timeout: float) -> None:
+        transport = self.transport
+        if not hasattr(transport, "timeout"):
+            return
+        transport.timeout = timeout
+        sock = getattr(transport, "_sock", None)        # an open TCP connection
+        if sock is not None:
+            try:
+                sock.settimeout(timeout)
+            except OSError:
+                pass
 
     def _spawn(self):
         """A throwaway master on its own TCP connection, for parallel scans."""

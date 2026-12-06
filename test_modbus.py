@@ -458,6 +458,24 @@ def test_tcp_field_quirks():
         gw.stop()
 
 
+def test_probe_honours_its_timeout():
+    section("8. probe() timeout")
+    gw = _RawGateway(unit=5, delay=2.0)          # answers, but only after 2 s
+    master = ModbusMaster(TcpTransport("127.0.0.1", gw.port, timeout=3.0),
+                          unit=5, timeout=3.0, retries=0)
+    try:
+        started = time.time()
+        result = master.probe(5, timeout=0.4)
+        took = time.time() - started
+        check("probe gives up after its own timeout, not the connection's",
+              took < 1.2 and not result["online"], f"{took:.2f}s {result}")
+        check("the connection's timeout is restored afterwards",
+              master.transport.timeout == 3.0, master.transport.timeout)
+    finally:
+        master.close()
+        gw.stop()
+
+
 def main():
     started = time.time()
     test_codec()
@@ -466,6 +484,7 @@ def main():
     test_rtu()
     test_pymodbus_server()
     test_tcp_field_quirks()
+    test_probe_honours_its_timeout()
     elapsed = time.time() - started
     print(f"\n{PASS} passed, {FAIL} failed  ({elapsed:.1f}s)")
     if FAILURES:

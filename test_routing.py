@@ -765,6 +765,31 @@ def test_adapter_choice_for_off_subnet_hosts():
           client._sender_for("10.20.30.40") is None)
 
 
+def test_invoke_ids_are_never_shared():
+    print("\n-- request IDs: never handed out twice, waits when all are in use --")
+    client = bc.BacnetClient(port=0, timeout=1.0, demo_target=False)
+    try:
+        ids = [client._next_invoke() for _ in range(255)]
+        check("255 requests get 255 different IDs", len(set(ids)) == 255,
+              len(set(ids)))
+        got = {}
+
+        def take():
+            got["id"] = client._next_invoke()
+        thread = threading.Thread(target=take)
+        thread.start()
+        time.sleep(0.2)
+        check("with every ID in use, the next request waits", "id" not in got)
+        with client._pending_lock:
+            client._pending.pop(ids[100], None)
+        thread.join(3)
+        check("and gets the ID that was freed", got.get("id") == ids[100], got)
+    finally:
+        with client._pending_lock:
+            client._pending.clear()
+        client.close()
+
+
 def test_alc_router_locate_without_scan():
     print("\n-- ALC router: open a VAV that was never scanned --")
     router = FakeAlcRouter(delay=0.2, buffers=4)
@@ -868,6 +893,7 @@ if __name__ == "__main__":
     test_routed_write_lands_on_its_own_controller()
     test_slow_vav_gets_each_request_once()
     test_adapter_choice_for_off_subnet_hosts()
+    test_invoke_ids_are_never_shared()
     test_alc_router_locate_without_scan()
     test_late_reply_is_accepted()
     print(f"\n{PASS} passed, {FAIL} failed")

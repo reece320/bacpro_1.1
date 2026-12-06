@@ -23,7 +23,7 @@ import inventory as inv
 import settings
 
 APP_NAME = "bacpro"
-APP_VERSION = "1.8.5"
+APP_VERSION = "1.8.6"
 
 
 def _data_dir() -> str:
@@ -1158,12 +1158,14 @@ def _unreachable_detail(address, device=None) -> str:
         if (sharing and not ip_client.is_routed(addr, device)
                 and not ip_client.route_for(addr, device).get("via")):
             names = ", ".join(sorted({o["name"] for o in sharing}))
-            return (f"Answered Who-Is but not any read. This PC also runs {names}, "
-                    f"which owns UDP 47808 here. Some controllers always send their "
-                    f"reply to port 47808 rather than to the port the request came "
-                    f"from, so on this PC their replies go to {names} instead of "
-                    f"bacpro. bacpro also asked from its own port and got no answer. "
-                    f"Read this controller from another PC, or check it in {names}.")
+            # Offline first: it is by far the more common cause, and the port
+            # explanation used to be given for every silent controller on a
+            # BMS server -- dead ones included.
+            return (f"Answered Who-Is but not any read. Most likely the controller "
+                    f"is offline, busy or still booting: check it in {names} or "
+                    f"press Try again. If {names} can read it and bacpro cannot, "
+                    f"the controller probably sends every reply to UDP 47808, which "
+                    f"{names} owns on this PC; read it from another PC.")
         return ip_client.explain(addr, device)
     except Exception:  # noqa: BLE001 - never let diagnostics break a scan
         return ("Answered Who-Is but did not answer ReadProperty. Usually a "
@@ -2898,7 +2900,10 @@ def api_read():
         obj_type = int(body["object_type"])
         instance = int(body["instance"])
         prop = int(body.get("property", PROPERTIES["present-value"]))
-        device = body.get("device_instance") or body.get("device")
+        # Instance 0 is a valid device, so test for "missing", not falsiness.
+        device = body.get("device_instance")
+        if device in (None, ""):
+            device = body.get("device")
         device = int(device) if device not in (None, "") else None
     except (ValueError, KeyError, TypeError) as exc:
         return jsonify({"error": f"bad request: {exc}"}), 400
@@ -2955,7 +2960,9 @@ def api_write():
         device_instance = int(body.get("device_instance") or 0)
         # Behind a router several controllers share one address, so a write
         # must name its controller or it can land on a neighbouring VAV.
-        device = device_instance or None
+        # Instance 0 is a valid device: only a missing field means "unknown".
+        device = (device_instance
+                  if body.get("device_instance") not in (None, "") else None)
     except (ValueError, KeyError, TypeError) as exc:
         return jsonify({"error": f"bad request: {exc}"}), 400
 

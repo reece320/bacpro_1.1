@@ -2,14 +2,28 @@
 // and the Modbus simulator, failing on any page error or failed API call.
 //
 //   python run.py --headless --port 5099 --keep-alive   (in another terminal)
-//   node tools/ui_check.js <screenshot-dir>
+//   BACPRO_UI_CHECK=1 node tools/ui_check.js <screenshot-dir>
 //
 // Needs Node and Playwright (npm i playwright).
+//
+// Safety: this script writes to points and changes settings, so it refuses to
+// run unless BACPRO_UI_CHECK=1 is set.  Its BACnet scan is limited to the
+// built-in demo network (127.0.0.1:47809) and its Modbus traffic goes to the
+// built-in simulator, so even an instance on a live site network only ever
+// writes to simulated equipment.  Settings -> Reset (which wipes the operator's
+// configuration) is exercised only when BACPRO_UI_CHECK_RESET=1 is also set.
 // Full UI walk: every view and action, recording page errors and failed API calls.
 const { chromium } = require('playwright');
 const dir = process.argv[2] || '.';
 const base = process.env.BACPRO_URL || 'http://localhost:5099/';
 const results = [];
+const DEMO_TARGET = '127.0.0.1:47809';
+if (process.env.BACPRO_UI_CHECK !== '1') {
+  console.error('ui_check writes to points and changes settings. It only touches the ' +
+    'built-in demo network and Modbus simulator, but set BACPRO_UI_CHECK=1 to confirm ' +
+    'you mean to run it against ' + base);
+  process.exit(2);
+}
 function ok(name, cond, detail) { results.push({ name, pass: !!cond, detail: detail || '' }); }
 (async () => {
   const b = await chromium.launch();
@@ -36,6 +50,8 @@ function ok(name, cond, detail) { results.push({ name, pass: !!cond, detail: det
     ok('demo network starts', (await p.textContent('#simDetail')).includes('device'), await p.textContent('#simDetail'));
   });
   await step('scan finds demo devices', async () => {
+    // Only the demo network: never discover (and later write to) site equipment.
+    await p.fill('#targetsInput', DEMO_TARGET);
     await p.click('#scanBtn');
     await p.waitForFunction(() => !document.querySelector('#scanBtn').disabled && document.querySelector('#scFound').textContent !== '0', null, { timeout: 30000 });
     await p.waitForTimeout(1500);
@@ -178,8 +194,12 @@ function ok(name, cond, detail) { results.push({ name, pass: !!cond, detail: det
     if (save) { await save.click(); await p.waitForTimeout(800); }
     const reset = await p.$('#settingsReset');
     ok('settings has a reset button', !!reset);
-    if (reset) { await reset.click(); await p.waitForTimeout(1000); }
-    ok('settings survive a reset', /setting/i.test(await p.textContent('#main')));
+    if (process.env.BACPRO_UI_CHECK_RESET === '1') {
+      if (reset) { await reset.click(); await p.waitForTimeout(1000); }
+      ok('settings survive a reset', /setting/i.test(await p.textContent('#main')));
+    } else {
+      console.log('SKIP settings reset (set BACPRO_UI_CHECK_RESET=1 to include it)');
+    }
   });
   await step('bbmd panel', async () => {
     await p.click('.rail-btn[data-view="network"]'); await p.waitForTimeout(800);

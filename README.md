@@ -448,6 +448,24 @@ single-shot tool misses.
 > falls back to an ephemeral port rather than pretending the network is empty — but in
 > that state only directed/unicast targets will answer.
 
+### Remaining audit fixes (1.8.6)
+
+* **Explanations:** on a PC that shares UDP 47808 with a BMS server, a controller that does
+  not answer is described as most likely offline first; the "replies go to the BMS server"
+  explanation is the second possibility, not the only one.
+* **Decoder:** a property value containing a nested structure no longer makes the whole
+  ReadPropertyMultiple reply unreadable.
+* **Segmented replies:** bacpro never offers segmentation, so the unused (and non-standard)
+  reassembly code is gone. A device that sends a segmented reply anyway now fails the request
+  at once with a clear error, and batched reads halve themselves to fit.
+* **Device instance 0** is treated as a real device in the API and the route table.
+* **Modbus:** `probe()` honours its timeout.
+* **`tools/ui_check.js`** refuses to run without `BACPRO_UI_CHECK=1`, scans only the demo
+  network, and exercises Settings -> Reset only with `BACPRO_UI_CHECK_RESET=1`.
+* Removed two stale files (a root-level copy of the BACnet client and of the build workflow).
+* New tests: Retry unreadable, explanation wording, request-ID exhaustion, probe timeout,
+  segmented-reply handling.
+
 ### Pre-release audit fixes (1.8.5)
 
 * **Requests only ever use their own controller's route.** When bacpro had no route for the

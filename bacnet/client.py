@@ -274,8 +274,7 @@ def parse_rpm_ack(payload: bytes) -> list[dict]:
     Returns ``[{object_type, object_instance, properties: {pid: value}}]`` plus a
     parallel ``errors`` map, so one bad property (a device that does not
     implement ``description``, say) never discards the rest of the response.
-    Raises ``ValueError`` when the buffer is incomplete, which is how a
-    segmented response knows it still needs more octets.
+    Raises ``ValueError`` when the buffer is incomplete or malformed.
     """
     results: list[dict] = []
     pos = 0
@@ -853,10 +852,20 @@ class BacnetClient:
             self._handle_iam(apdu, addr, info, via, local_port)
             return
 
-        if pdu_type == 0x30 and (apdu[0] & 0x08) and len(apdu) >= 4:
-            # Segmented ComplexACK: the service choice is replaced by a sequence
-            # number and window size, and the payload arrives over several APDUs.
-            self._handle_segment(apdu, addr, info)
+        if pdu_type == 0x30 and (apdu[0] & 0x08) and len(apdu) >= 2:
+            # A segmented ComplexACK.  bacpro never offers segmentation (the
+            # "segmented response accepted" bit is clear in every request), so
+            # a compliant device never sends one.  If one arrives anyway, fail
+            # the request at once with a clear error instead of waiting out a
+            # timeout: a batched read then halves its request, and the smaller
+            # replies fit unsegmented.
+            with self._pending_lock:
+                slot = self._pending.get(apdu[1])
+            if slot is not None and slot.get("value") is None and slot.get("error") is None:
+                slot["error"] = BacnetError(
+                    "Device sent a segmented reply although segmentation was not "
+                    "offered; the reply is too large for one message")
+                slot["event"].set()
             return
 
         if pdu_type in (0x20, 0x30, 0x50, 0x60, 0x70) and len(apdu) >= 2:
@@ -890,65 +899,6 @@ class BacnetClient:
             else:
                 slot["error"] = BacnetError("Request aborted by device")
             slot["event"].set()
-
-    def _handle_segment(self, apdu: bytes, addr, info=None):
-        """Accumulate one segment of a segmented ComplexACK and acknowledge it.
-
-        The last segment is recognised by asking the request's own parser whether
-        the buffer is now a complete APDU.  BACnet has no explicit "final
-        segment" flag -- the receiver is expected to know the shape of what it
-        asked for -- and for RPM the closing tags make that unambiguous.
-        """
-        invoke, seq, window = apdu[1], apdu[2], apdu[3]
-        payload = apdu[4:]
-        with self._pending_lock:
-            slot = self._pending.get(invoke)
-            if slot is None:
-                return
-            buf = slot.get("segments")
-            if buf is None:
-                buf = slot["segments"] = {"next": 0, "data": b""}
-        # A segment from a device behind a router carries SNET/SADR; the
-        # SegmentACK has to go back with the matching DNET/DADR or the router
-        # drops it and the device aborts the transfer.
-        route = {}
-        if info and info.get("snet") is not None and info.get("sadr"):
-            route = {"dnet": info["snet"], "dadr": info["sadr"]}
-        elif slot.get("route_kwargs"):
-            route = dict(slot["route_kwargs"])
-        sock = slot.get("reply_sock")
-        if seq == buf["next"]:
-            buf["data"] += payload
-            buf["next"] = seq + 1
-        elif seq > buf["next"]:
-            # Out of order: re-acknowledge the last good segment and wait.
-            self._send_segment_ack(addr, invoke, buf["next"] - 1, 1, route, sock)
-            return
-
-        self._send_segment_ack(addr, invoke, seq, 1, route, sock)
-
-        parser = slot.get("segment_parser")
-        if parser is None:
-            return
-        try:
-            result = parser(buf["data"])
-        except Exception:  # noqa: BLE001 - incomplete buffer, keep waiting
-            return
-        slot["value"] = result
-        slot["event"].set()
-
-    def _send_segment_ack(self, addr, invoke: int, seq: int, window: int,
-                          route=None, sock=None):
-        # SegmentACK: PDU type 4, server bit clear (we are the client),
-        # negative-ack clear, then invoke-id / sequence-number / window-size.
-        ack = bytes([0x40, invoke & 0xFF, seq & 0xFF, window & 0xFF])
-        route = route or {}
-        npdu = self._npdu(ack, dnet=route.get("dnet"), dadr=route.get("dadr"),
-                          snet=0 if route.get("dnet") is not None else None)
-        try:
-            (sock or self.sock).sendto(self._bvlc(BVLC_UNICAST, npdu), addr)
-        except OSError:
-            pass
 
     def iams(self) -> list[dict]:
         """Snapshot of the I-Am records seen since the last Who-Is."""
@@ -1038,10 +988,13 @@ class BacnetClient:
             base = (str(address[0]), int(address[1]))
         except (TypeError, IndexError, ValueError):
             return None
+        # "No device" gets its own key (None), never 0: instance 0 is a valid
+        # BACnet device, and sharing its key let an unqualified request use,
+        # or pin, device 0's route.
         try:
-            inst = int(device) if device is not None else 0
+            inst = int(device) if device is not None else None
         except (TypeError, ValueError):
-            inst = 0
+            inst = None
         return base + (inst,)
 
     def _routes_for_address(self, address):
@@ -1443,7 +1396,7 @@ class BacnetClient:
                 and getattr(exc, "error_code", None) == 31)
 
     def _transact(self, build_apdu, address, timeout: float, retries: int,
-                  label: str, segment_parser=None, device=None,
+                  label: str, device=None,
                   _located: bool = False, identity_only: bool = False):
         """Send a confirmed request, walking the route ladder until one answers.
 
@@ -1488,7 +1441,7 @@ class BacnetClient:
                     if gate is not None and gate.acquire(timeout=bound):
                         held.append(gate)
             result = self._transact_once(build_apdu, address, timeout, retries,
-                                         label, segment_parser, device)
+                                         label, device)
             if routed:
                 self._mark_suspect(address, route, False)
             return result
@@ -1509,14 +1462,14 @@ class BacnetClient:
             if not self.locate(address, device):
                 raise
             return self._transact(build_apdu, address, timeout, retries, label,
-                                  segment_parser, device, _located=True,
+                                  device, _located=True,
                                   identity_only=identity_only)
         finally:
             for gate in reversed(held):
                 gate.release()
 
     def _transact_once(self, build_apdu, address, timeout: float, retries: int,
-                       label: str, segment_parser=None, device=None):
+                       label: str, device=None):
         last_error: Optional[Exception] = None
         plan, pinned = self._send_plan(address, device)
         if not plan:
@@ -1563,11 +1516,6 @@ class BacnetClient:
                 for index, (sock, dest, kwargs) in enumerate(plan):
                     invoke = self._next_invoke()
                     slot = {"event": shared, "value": None, "error": None}
-                    if segment_parser is not None:
-                        slot["segment_parser"] = segment_parser
-                        slot["route_kwargs"] = {k: v for k, v in kwargs.items()
-                                                if k in ("dnet", "dadr")}
-                        slot["reply_sock"] = sock
                     with self._pending_lock:
                         self._pending[invoke] = slot
 
@@ -2195,7 +2143,6 @@ class BacnetClient:
         result = self._transact(
             lambda invoke: encode_rpm(invoke, specs), address, timeout, retries,
             "ReadPropertyMultiple",
-            segment_parser=lambda data: {"rpm": parse_rpm_ack(data)},
             device=device,
             identity_only=device is not None and all(
                 obj_type == 8 and int(inst) == int(device)
