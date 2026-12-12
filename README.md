@@ -448,6 +448,69 @@ single-shot tool misses.
 > falls back to an ephemeral port rather than pretending the network is empty — but in
 > that state only directed/unicast targets will answer.
 
+### Discovery and point loads at site scale (1.8.1)
+
+A system review measured discovery and point loads from one controller up to 250, with slow,
+silent and routed devices mixed in. Several of the results were bugs, not slowness, and they
+are fixed.
+
+**Silent controllers no longer freeze the app.** Each silent controller held a worker thread
+while waiting on another worker from the same pool. About 16 of them starved the pool for
+around 30 seconds, and 32 deadlocked it outright. After that, every later scan reported
+healthy controllers as unreadable until the app was restarted. Work is now split across pools
+that never wait on each other. A scan's device summaries share one 3.5 s budget, and at most
+16 run per address at once. Forty silent controllers now cost one budget, not a queue.
+
+**Every controller behind a router can be opened.** The point list, the RTT model, the circuit
+breaker and RPM support were all keyed by the router's address. As a result, only the last
+controller to answer a Who-Is could be opened, a B-ASC box without RPM demoted its neighbours
+to single reads, and one dead controller quarantined all the others. All of these are now
+kept per controller. Writes and the priority-array view also name the device they are for.
+
+**An offline controller costs one timeout.** A 300-point controller that went offline after it
+was loaded made the next poll take 142 s and send about 4,000 requests. At 3,000 points the
+poll never finished. Now a controller counts as silent only after two timed-out requests
+*and* two seconds with no reply. After that, each poll sends one probe and keeps the last
+values on screen, and the status bar reads **Not answering · last values HH:MM:SS** until the
+controller answers again. A timeout no longer shrinks the learned batch size either; that
+shrinkage used to make polls seven times slower after the controller came back.
+
+**Late I-Ams are found.** A scan used to end one second after the first reply, whatever the
+timeout, so a device behind an MS/TP trunk or a remote BBMD that answered after 1.2 s was
+dropped. Now the scan waits for a quiet period of half the timeout (at least 0.35 s, at most
+4 s), and only new devices restart that wait. A Device IP scan ends 0.5 s after every named
+address has answered. The I-Am receive buffer is raised to 4 MB, so a 250-device reply burst
+no longer overflows it.
+
+**Narrow RPM, real max APDU.** A controller that accepts only two or three properties per
+object used to be demoted to single reads for the whole session. Now its requests are split
+into narrower passes. Requests are also sized from the device's own *Max APDU Length
+Accepted* (from its I-Am or its Device object), and learned limits expire after an hour.
+Reject-PDU reasons were also read from the wrong byte, so a "too big" reject could be taken
+for "not supported"; that is fixed.
+
+| Scenario | Before | After |
+|---|---|---|
+| Scan with 32 silent and 5 healthy controllers | deadlock; later scans unreadable | 4.6 s; later scans fine |
+| Poll a 300-point controller that went offline | 142 s, ~4,000 requests | 2.0 s, 12 requests |
+| Poll a 3,000-point controller that went offline | did not finish (> 180 s) | 2.9 s, 12 requests |
+| Polls after a brief outage | 7× the requests | unchanged |
+| Device IP scan, one controller | 1.0 s | 0.5 s |
+| 250 controllers at 50 ms latency | 242–247 found | 250 found, 3 of 3 runs |
+| Devices answering after 1.2 s, 3 s timeout | half found | all found |
+| Two-properties-per-object controller: open / poll | 8.0 s / 3.1 s, 3,000 requests | 2.0 s / 0.4 s, 32 requests |
+
+Covered by 59 new checks: 40 silent controllers in one scan, late responders, routed
+controllers loaded, written and demoted independently, an offline controller and its
+recovery, a two-properties-per-object controller, per-device max APDU, and the Reject reason.
+44 of them fail against the code before this change; the other 15 pin down behaviour that
+already worked, such as plain routed reads, so it cannot regress.
+
+One trade-off: a broadcast scan of a small, fast site with the default 3 s timeout now takes
+about 1.5 s instead of 1.0 s, because the scan has to wait out the quiet period. Raise the
+timeout for sites whose devices answer slowly. A device that answers later than half the
+timeout can still be missed.
+
 ### Scan a controller by its IP address, back in the main bar (1.8.1)
 
 The directed-target box had been tucked inside the *Advanced routing* disclosure, so on a
@@ -1361,14 +1424,14 @@ python test_mstp.py         # 24 passed, 0 failed
 python test_bbmd.py         # 23 passed, 0 failed
 python test_modbus.py       # 54 passed, 0 failed
 python test_modbus_api.py   # 45 passed, 0 failed
-python test_discovery.py    # 166 passed, 0 failed
+python test_discovery.py    # 177 passed, 0 failed
 python test_inventory.py    # 64 passed, 0 failed
-python test_routing.py      # 51 passed, 0 failed
-python test_points.py       # 144 passed, 0 failed
+python test_routing.py      # 75 passed, 0 failed
+python test_points.py       # 168 passed, 0 failed
 python test_ui.py           # 61 passed, 0 failed (needs Node; skipped without it)
 ```
 
-664 checks in total, and CI runs every file. `test_ui.py` runs the console's Device IP
+723 checks in total, and CI runs every file. `test_ui.py` runs the console's Device IP
 validator under Node and checks it accepts, refuses and counts exactly what the server
 does, so the hint can never promise a scan the server will not run. `test_points.py` covers all nine standard point types end to end and
 asserts the speed guarantees directly: a 3,000-object device must load in under ten
@@ -1449,7 +1512,10 @@ Another program holds UDP 47808 or TCP 5001. Close other BACnet tools, or start 
 
 **Values don't update**
 Live polling is on by default; check the **LIVE** pill in the points toolbar. If a device is
-slow, increase the Who-Is timeout and re-scan — some controllers drop reads while busy.
+slow, increase the Who-Is timeout and re-scan — some controllers drop reads while busy. If the
+status bar reads **Not answering · last values**, the controller has stopped replying. The
+table keeps its last values, and each poll sends one cheap probe until the controller
+answers again.
 
 **Write returns "write access denied"**
 The point is an input (AI/BI/MSI), the device is in a locked/handoff state, or your BACnet

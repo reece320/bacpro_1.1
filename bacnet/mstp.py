@@ -557,7 +557,15 @@ class MstpClient:
                             for e in entries}
                 last_error = BacnetError("unexpected service in MS/TP ComplexACK")
                 continue
-            if pdu_type in (0x50, 0x60, 0x70):
+            if pdu_type == 0x60:
+                # Same wording as the IP client, so the server can tell "RPM is
+                # not implemented" (reason 9) from "that request was too big".
+                reason = response[2] if len(response) > 2 else None
+                raise BacnetError(
+                    f"Request rejected by device (reason {reason}) over MS/TP")
+            if pdu_type == 0x70:
+                raise BacnetError("Request aborted by device over MS/TP")
+            if pdu_type == 0x50:
                 raise BacnetError("device refused ReadPropertyMultiple over MS/TP")
             last_error = BacnetError(f"unexpected APDU type 0x{pdu_type:02X}")
         raise last_error or BacnetTimeout("MS/TP ReadPropertyMultiple timed out")

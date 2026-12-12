@@ -599,7 +599,9 @@ def test_disk_cache_round_trip():
     import json as _json
     import os as _os
     import shutil as _shutil
-    cache_root = _os.path.expanduser("~/.local/share/bacpro/devices")
+    # The app's own data directory: ~/.local/share was only right on Linux
+    # with XDG_DATA_HOME unset, so on Windows CI this test crashed outright.
+    cache_root = _os.path.join(server._data_dir(), "devices")
     _shutil.rmtree(cache_root, ignore_errors=True)
     sim = BacnetSimulator(port=47866, site_device=True, latency=0.01)
     sim.start()
@@ -650,40 +652,56 @@ def test_batch_sizing_follows_the_apdu():
     time.sleep(0.4)
     server.ip_client.demo_target = False
     addr = ("127.0.0.1", 47867)
-    key = "ip:('127.0.0.1', 47867)"
+    # Capabilities are learned per device, not per address.  The old key here
+    # (the address alone) is no longer written, so checks against it passed
+    # whatever happened.
+    key = "ip:('127.0.0.1', 47867)/4004"
     real = server.link_rpm
-    calls = {"n": 0, "rej": 0}
+    calls = {"n": 0, "rej": 0, "typed": 0}
 
-    def picky(address, specs, timeout=4.0):
+    def picky(address, specs, timeout=4.0, device=None):
         calls["n"] += 1
+        calls["typed"] += device == 4004
         if len(specs) > 20:
             calls["rej"] += 1
-            raise BacnetError("Reject: request too big")
-        return real(address, specs, timeout=timeout)
+            raise BacnetError("Request rejected by device (reason 7: buffer-overflow)")
+        return real(address, specs, timeout=timeout, device=device)
 
+    import os as _os
     try:
-        server.LEARNED_BATCH.clear()
-        server.RPM_UNSUPPORTED.discard(key)
-        server.RPM_STRIKES.pop(key, None)
-        narrow = server._apdu_batch_size(addr, [85, 111], 48)
-        wide = server._apdu_batch_size(addr, [77, 28, 85, 111, 117], 48)
+        _forget_devices()
+        # Start cold: a cache file left by an earlier run restores the object
+        # list, which moves the first live sweep (and its rejects) forward.
+        try:
+            _os.remove(server._device_cache_path(key))
+        except OSError:
+            pass
+        narrow = server._apdu_batch_size(addr, [85, 111], 48, device=4004)
+        wide = server._apdu_batch_size(addr, [77, 28, 85, 111, 117], 48, device=4004)
         check("a narrow request packs more objects than a wide one",
               narrow > wide, (narrow, wide))
         check("the default is sized for a full BACnet/IP APDU",
               narrow >= 40, narrow)
 
         server.link_rpm = picky
+        # The cold walk reads names and values together; the next load is the
+        # first narrow live sweep.  Both are sized too big for this device.
+        server.load_device(addr, 4004, refresh=True)
         data = server.load_device(addr, 4004, refresh=True)
         points = [o for o in data["objects"] if o["type"] != 8]
         check("every point is still read after the rejects",
               len(points) == 300 and
               all(o["present_value"] is not None for o in points),
               len(points))
+        check("every RPM names the device it is for",
+              calls["typed"] == calls["n"], calls)
+        check("the rejects were seen", calls["rej"] > 0, calls)
         check("the device is not demoted to single reads",
-              key not in server.RPM_UNSUPPORTED)
-        check("the accepted width was learned",
-              any(k.startswith(key) for k in server.LEARNED_BATCH),
-              list(server.LEARNED_BATCH))
+              key not in server.RPM_UNSUPPORTED, sorted(server.RPM_UNSUPPORTED))
+        check("the accepted size was learned for this device",
+              any(k.startswith(key + "|") and v <= 20
+                  for k, v in server.LEARNED_BATCH.items()),
+              dict(server.LEARNED_BATCH))
 
         calls["n"] = calls["rej"] = 0
         server.load_device(addr, 4004, refresh=True)
@@ -691,9 +709,183 @@ def test_batch_sizing_follows_the_apdu():
               calls["rej"] == 0, calls["rej"])
     finally:
         server.link_rpm = real
-        server.LEARNED_BATCH.clear()
+        _forget_devices()
         sim.stop()
 
+
+def _forget_devices():
+    """Forget everything earlier loads taught the server about devices."""
+    for name in ("RPM_UNSUPPORTED", "RPM_WORKS", "LEARNED_BATCH", "LEARNED_AT",
+                 "LEARNED_WIDTH", "MAX_APDU", "CACHE", "MERGED_UNSUPPORTED",
+                 "RPM_STRIKES", "NO_VALUE_TYPES", "_GOOD_BATCH", "_LIVENESS"):
+        getattr(server, name).clear()
+    server.inv._BREAKERS.clear()
+    server.inv._RTT.clear()
+
+
+class _Switchable(BacnetSimulator):
+    """A controller that can be powered off (it stops answering reads)."""
+    mute = False
+
+    def _handle_read_property(self, apdu, addr, route=None):
+        if not self.mute:
+            return super()._handle_read_property(apdu, addr, route)
+
+    def _handle_rpm(self, apdu, addr, route=None):
+        if not self.mute:
+            return super()._handle_rpm(apdu, addr, route)
+
+
+def _timed_load(addr, instance, limit, **kw):
+    """load_device on a thread, so a regression shows as a failed check rather
+    than a test run that never ends."""
+    import threading
+    box = {}
+
+    def run():
+        started = time.time()
+        try:
+            box["data"] = server.load_device(addr, instance, **kw)
+        except Exception as exc:  # noqa: BLE001
+            box["error"] = exc
+        box["took"] = time.time() - started
+
+    thread = threading.Thread(target=run, daemon=True)
+    thread.start()
+    thread.join(limit)
+    if thread.is_alive():
+        box["took"] = limit
+        box["error"] = TimeoutError(f"still running after {limit:.0f}s")
+    return box
+
+
+def test_an_offline_device_costs_one_timeout():
+    """A controller powered off after it was loaded made the next poll take
+    142 s (300 points) and send ~4,000 requests: every batch was retried,
+    halved, then read one property at a time.  The outage also shrank the
+    learned batch size, so polls stayed seven times slower once it was back."""
+    print("== a loaded device goes offline ==")
+    _forget_devices()
+    sim = _Switchable(port=47868, large_points=300)
+    sim.start()
+    time.sleep(0.3)
+    server.ip_client.demo_target = False
+    addr = ("127.0.0.1", 47868)
+    try:
+        server.load_device(addr, 4004, refresh=True)
+        sim.requests = 0
+        server.load_device(addr, 4004, refresh=True)
+        poll_requests = sim.requests
+        learned = dict(server.LEARNED_BATCH)
+
+        sim.mute = True
+        sim.requests = 0
+        box = _timed_load(addr, 4004, 60, refresh=True)
+        data = box.get("data")
+        check("the first poll of an offline device ends quickly",
+              data is not None and box["took"] < 10.0,
+              f"{box['took']:.1f}s {box.get('error')}")
+        check("it costs a handful of requests, not thousands",
+              sim.requests < 60, sim.requests)
+        check("the poll says the values are stale",
+              bool(data and data["stats"].get("stale")),
+              data and data.get("stats"))
+        valued = [o for o in (data or {}).get("objects", [])
+                  if o["type"] != 8 and o.get("present_value") is not None]
+        check("the last values are kept on screen", len(valued) == 300, len(valued))
+
+        sim.requests = 0
+        box = _timed_load(addr, 4004, 30, refresh=False)
+        check("the next poll is a single cheap probe",
+              box.get("data") is not None and box["took"] < 3.0 and sim.requests <= 6,
+              f"{box['took']:.2f}s, {sim.requests} requests")
+
+        sim.mute = False
+        box = _timed_load(addr, 4004, 30, refresh=True)
+        data = box.get("data")
+        check("the device is read again as soon as it answers",
+              data is not None and not data["stats"].get("stale"),
+              box.get("error") or data["stats"])
+        sim.requests = 0
+        server.load_device(addr, 4004, refresh=True)
+        check("the outage did not shrink the learned batch size",
+              server.LEARNED_BATCH == learned,
+              (learned, dict(server.LEARNED_BATCH)))
+        check("polls cost the same number of requests as before",
+              sim.requests <= poll_requests, (poll_requests, sim.requests))
+    finally:
+        sim.stop()
+        _forget_devices()
+
+
+def test_width_limited_device_keeps_rpm():
+    """A controller that accepts only two properties per object in an RPM was
+    demoted to single reads for the session: halving the object count never
+    helps a request that is too *wide*."""
+    print("== RPM limited to two properties per object ==")
+    _forget_devices()
+    sim = BacnetSimulator(port=47869, large_points=300, max_props_per_object=2)
+    sim.start()
+    time.sleep(0.3)
+    server.ip_client.demo_target = False
+    addr = ("127.0.0.1", 47869)
+    key = "ip:('127.0.0.1', 47869)/4004"
+    try:
+        sim.requests = 0
+        box = _timed_load(addr, 4004, 60, refresh=True)
+        data = box.get("data") or {"objects": []}
+        points = [o for o in data["objects"] if o["type"] != 8]
+        check("every point loads", len(points) == 300 and all(
+            o.get("present_value") is not None for o in points),
+            box.get("error") or len(points))
+        check("the device keeps ReadPropertyMultiple",
+              key not in server.RPM_UNSUPPORTED, sorted(server.RPM_UNSUPPORTED))
+        check("the width limit is learned", server.LEARNED_WIDTH.get(key) == 2,
+              dict(server.LEARNED_WIDTH))
+        check("the first open is a few hundred requests, not thousands",
+              sim.requests < 1000, sim.requests)
+        sim.requests = 0
+        started = time.time()
+        server.load_device(addr, 4004, refresh=True)
+        took = time.time() - started
+        check("a poll stays batched", sim.requests < 100, sim.requests)
+        check("a poll is quick", took < 2.0, f"{took:.2f}s")
+        check("RTT is recorded under the device key",
+              key in server.inv._RTT, sorted(server.inv._RTT))
+    finally:
+        sim.stop()
+        _forget_devices()
+
+
+def test_batch_size_follows_the_devices_max_apdu():
+    """The I-Am list only knows addresses and is cleared by every Who-Is, so a
+    routed or rescanned device was sized for 1,476 octets whatever it said."""
+    print("== batch size from a device's own max APDU ==")
+    _forget_devices()
+    addr = ("127.0.0.1", 47999)
+    props = [77, 28, 85, 111, 117]
+    default = server._apdu_batch_size(addr, props, 48, device=1)
+    server._note_max_apdu(server._dev_key(addr, 1), 480)
+    small = server._apdu_batch_size(addr, props, 48, device=1)
+    check("a 480-octet device gets five objects per request", small == 5, small)
+    check("its neighbour keeps the full-size batch",
+          server._apdu_batch_size(addr, props, 48, device=2) == default, default)
+    server._note_max_apdu(server._dev_key(addr, 3), 30)
+    check("an illegal max APDU (< 50) is ignored",
+          server._apdu_batch_size(addr, props, 48, device=3) == default)
+    server.LEARNED_WIDTH[server._dev_key(addr, 1)] = 2
+    narrow = server._apdu_batch_size(addr, props, 48, device=1)
+    check("a narrowed request is sized from its widest properties",
+          narrow == (480 - 32) // (12 + 26 + 26), narrow)
+
+    lkey = server._dev_key(addr, 4) + "|5"
+    server._set_learned(lkey, 6)
+    check("a learned size applies", server._learned_size(lkey) == 6)
+    server.LEARNED_AT[lkey] = time.time() - server.LEARN_TTL - 1
+    check("a learned size expires", server._learned_size(lkey) is None)
+    check("an expired size no longer limits the batch",
+          server._apdu_batch_size(addr, props, 48, device=4) == default)
+    _forget_devices()
 
 
 def main():
@@ -715,6 +907,9 @@ def main():
     test_written_badge_tracks_operator_writes()
     test_disk_cache_round_trip()
     test_batch_sizing_follows_the_apdu()
+    test_an_offline_device_costs_one_timeout()
+    test_width_limited_device_keeps_rpm()
+    test_batch_size_follows_the_devices_max_apdu()
     print(f"\n{PASS} passed, {FAIL} failed")
     return 1 if FAIL else 0
 

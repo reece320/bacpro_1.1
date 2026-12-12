@@ -1050,6 +1050,152 @@ def test_scan_safeguards():
     check("GET can no longer start a scan",
           client.get("/api/scan/start?targets=10.9.0.5").status_code != 200)
 
+def test_discovery_speed_and_completeness():
+    """Discovery at site scale: silent controllers, late responders, early exit."""
+    print("\nDiscovery speed and completeness")
+    import os as _os
+    import socket as _socket
+    import tempfile as _tempfile
+    import server as S
+    from bacnet.simulator import BacnetSimulator
+
+    # These scans see 45 simulated controllers.  Keep them out of the
+    # operator's real device inventory: the registry is written to a scratch
+    # file from here on (this test runs last, so nothing else is affected).
+    S.inv.configure(_os.path.join(_tempfile.mkdtemp(prefix="bacpro-test-inv-"),
+                                  "inventory.json"))
+
+    class OneDevice(BacnetSimulator):
+        """One controller with its own instance; ``mute`` answers Who-Is only."""
+
+        def __init__(self, port, instance, mute=False, latency=0.0):
+            super().__init__(port=port, latency=latency)
+            dev = dict(self.devices[1001])
+            dev["instance"] = instance
+            dev["name"] = f"DEV-{instance}"
+            self.devices = {instance: dev}
+            self.mute = mute
+
+        def _handle_read_property(self, apdu, addr, route=None):
+            if not self.mute:
+                return super()._handle_read_property(apdu, addr, route)
+
+        def _handle_rpm(self, apdu, addr, route=None):
+            if not self.mute:
+                return super()._handle_rpm(apdu, addr, route)
+
+    def fleet(base, count, first, **kw):
+        sims = [OneDevice(base + i, first + i, **kw) for i in range(count)]
+        for sim in sims:
+            sim.start()
+        return sims
+
+    def scan(sims, limit=40):
+        params = S._scan_params({"targets": ", ".join(f"127.0.0.1:{s.port}" for s in sims),
+                                 "timeout": 3})
+        params["report_missing"] = False
+        params["reverify"] = False
+        started = time.time()
+        job = S.start_scan(params)
+        while job["finished"] is None and time.time() - started < limit:
+            time.sleep(0.05)
+        return job, time.time() - started
+
+    old_demo = S.ip_client.demo_target
+    S.ip_client.demo_target = False
+    muted = fleet(48200, 40, 300000, mute=True)
+    healthy = fleet(48260, 5, 310000)
+    time.sleep(0.4)
+    try:
+        # 40 controllers that answer Who-Is but ignore reads used to deadlock
+        # the shared pool: healthy devices in the same scan, and every device
+        # in every later scan, were reported unreadable until a restart.
+        job, took = scan(muted + healthy)
+        status = {row["instance"]: row["status"] for row in job["rows"].values()}
+        check("healthy controllers are identified despite 40 silent ones",
+              all(status.get(310000 + i) == "identified" for i in range(5)),
+              {k: v for k, v in status.items() if k >= 310000})
+        check("the silent ones are reported unreadable",
+              sum(1 for k, v in status.items() if k < 310000 and v == "unreadable") == 40,
+              sorted(set(status.values())))
+        check("40 silent controllers cost one summary budget, not a queue",
+              took < 12.0, f"{took:.1f}s")
+        try:
+            S.EXECUTOR.submit(lambda: 1).result(timeout=5)
+            S.READ_POOL.submit(lambda: 1).result(timeout=5)
+            responsive = True
+        except Exception:  # noqa: BLE001
+            responsive = False
+        check("the shared pools are still responsive afterwards", responsive)
+        job, took = scan(healthy)
+        check("a later scan still identifies healthy controllers",
+              sum(1 for r in job["rows"].values() if r["status"] == "identified") == 5,
+              [r["status"] for r in job["rows"].values()])
+
+        # A Device IP scan ends once every named target has answered.
+        job, _ = scan(healthy[:1])
+        check("a Device IP scan returns without waiting out the settle window",
+              job["presence_ms"] is not None and job["presence_ms"] < 800,
+              job["presence_ms"])
+    finally:
+        for sim in muted + healthy:
+            sim.stop()
+
+    fast = fleet(48300, 10, 320000)
+    late = fleet(48320, 10, 330000, latency=1.2)
+    time.sleep(0.4)
+    targets = [("127.0.0.1", s.port) for s in fast + late]
+    try:
+        # Devices that answer 1.2 s after the Who-Is (an MS/TP trunk, a remote
+        # BBMD) were dropped: the scan stopped at 1.0 s whatever the timeout.
+        for label, unicast in (("broadcast scan", False), ("Device IP scan", True)):
+            found = S.ip_client.who_is(targets=targets, timeout=3, unicast_only=unicast,
+                                       auto_broadcast=False, global_broadcast=False)
+            late_ids = {r["device_instance"] for r in found if r["device_instance"] >= 330000}
+            check(f"{label}: late responders inside the window are found",
+                  len(late_ids) == 10, len(late_ids))
+    finally:
+        for sim in fast + late:
+            sim.stop()
+
+    slow = fleet(48340, 10, 340000, latency=2.0)
+    spread = fleet(48360, 10, 350000, latency=0.3)
+    time.sleep(0.4)
+    try:
+        # Repeat I-Ams from the retry bursts must not keep resetting the quiet
+        # timer: that made a spread-out site sit out the whole timeout. (This
+        # runs first: the 2 s devices below still answer earlier bursts late.)
+        started = time.time()
+        found = S.ip_client.who_is(targets=[("127.0.0.1", s.port) for s in spread],
+                                   timeout=6, auto_broadcast=False,
+                                   global_broadcast=False)
+        took = time.time() - started
+        check("repeat I-Ams do not hold the scan open", len(found) == 10 and took < 4.5,
+              f"{len(found)} in {took:.2f}s")
+        found = S.ip_client.who_is(targets=[("127.0.0.1", s.port) for s in slow],
+                                   timeout=6, auto_broadcast=False,
+                                   global_broadcast=False)
+        check("raising the timeout finds devices that answer after 2 s",
+              len(found) == 10, len(found))
+    finally:
+        for sim in slow + spread:
+            sim.stop()
+        S.ip_client.demo_target = old_demo
+
+    # The I-Am storm of a large site overflows a default receive buffer.
+    recv = next((e for e in S.ip_client.socks if e.get("role") == "recv"), None)
+    cap = None
+    try:
+        with open("/proc/sys/net/core/rmem_max") as fh:
+            cap = int(fh.read().strip())
+    except (OSError, ValueError):
+        pass
+    if recv is None or (cap is not None and cap < 1024 * 1024):
+        print("  SKIP  receive buffer check (OS caps it below 1 MiB)")
+    else:
+        size = recv["sock"].getsockopt(_socket.SOL_SOCKET, _socket.SO_RCVBUF)
+        check("the I-Am receive buffer is enlarged", size >= 1024 * 1024, size)
+
 
 def main():
     test_parser()
@@ -1068,6 +1214,7 @@ def main():
     test_scan_by_ip()
     test_scan_by_ip_edges()
     test_scan_safeguards()
+    test_discovery_speed_and_completeness()
     print(f"\n{PASS} passed, {FAIL} failed")
     return 1 if FAIL else 0
 

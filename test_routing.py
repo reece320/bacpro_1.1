@@ -395,6 +395,214 @@ def test_arcnet_simulator_router():
         sim.stop()
 
 
+def _server_reset(server):
+    """Forget everything a previous load taught the server about devices."""
+    for name in ("RPM_UNSUPPORTED", "RPM_WORKS", "LEARNED_BATCH", "LEARNED_AT",
+                 "LEARNED_WIDTH", "MAX_APDU", "CACHE", "MERGED_UNSUPPORTED",
+                 "RPM_STRIKES", "NO_VALUE_TYPES", "_GOOD_BATCH", "_LIVENESS"):
+        getattr(server, name).clear()
+    server.inv._BREAKERS.clear()
+    server.inv._RTT.clear()
+
+
+def _routed_router(port, no_rpm=(), dead=()):
+    """The simulator's router, with only the three ARCNET controllers behind
+    it.  Like a real router it drops a request that carries no DNET, so the
+    controllers can only be reached by addressing them properly.  ``no_rpm``
+    controllers reject ReadPropertyMultiple; ``dead`` ones answer Who-Is (the
+    router does) but never a read."""
+    from bacnet.simulator import BacnetSimulator
+
+    class Router(BacnetSimulator):
+        def __init__(self):
+            super().__init__(port=port, router_net=100)
+            self.no_rpm = set(no_rpm)
+            self.dead = set(dead)
+            self.rpm_seen = {}
+
+        def _who(self, route):
+            dev = self._target_device(route)
+            return dev["instance"] if dev else None
+
+        def _handle_read_property(self, apdu, addr, route=None):
+            inst = self._who(route)
+            if inst is None or inst in self.dead:
+                return
+            return super()._handle_read_property(apdu, addr, route)
+
+        def _handle_rpm(self, apdu, addr, route=None):
+            inst = self._who(route)
+            self.rpm_seen[inst] = self.rpm_seen.get(inst, 0) + 1
+            if inst is None or inst in self.dead:
+                return
+            if inst in self.no_rpm:
+                # Reject, reason 9: unrecognized-service (no RPM at all).
+                self._send(bytes([0x60, apdu[2], 9]), addr, self._target_device(route))
+                return
+            return super()._handle_rpm(apdu, addr, route)
+
+    return Router()
+
+
+def _point_count(data):
+    return sum(1 for o in data["objects"] if o["type"] != 8)
+
+
+def test_routed_devices_load_through_the_server():
+    """Three controllers answer from one router IP.  Every point-list load
+    used to key the route by address alone, so only the last controller to
+    answer a Who-Is could be opened; the others timed out."""
+    print("\n-- server: point lists of controllers behind one router --")
+    import server
+    port = 48710
+    sim = _routed_router(port)
+    sim.start()
+    old_demo = server.ip_client.demo_target
+    server.ip_client.demo_target = False
+    addr = ("127.0.0.1", port)
+    try:
+        time.sleep(0.3)
+        _server_reset(server)
+        server.ip_client.who_is(targets=[addr], timeout=1.5)
+        for inst in (7001, 7002, 7003):
+            server.CACHE.clear()
+            started = time.time()
+            try:
+                data = server.load_device(addr, inst, refresh=True)
+                count, valued = _point_count(data), sum(
+                    1 for o in data["objects"]
+                    if o["type"] != 8 and o.get("present_value") is not None)
+                error = None
+            except Exception as exc:  # noqa: BLE001
+                count, valued, error = 0, 0, str(exc)
+            took = time.time() - started
+            check(f"routed controller {inst} loads all nine points",
+                  count == 9 and valued == 9, error or (count, valued))
+            check(f"routed controller {inst} loads in under 3 s", took < 3.0,
+                  f"{took:.2f}s")
+            name = server.safe_read(addr, 8, inst, 77)
+            check(f"controller {inst} answers as itself",
+                  isinstance(name, str) and name.startswith("ARCNET-"), name)
+
+        key = f"ip:{addr}/7002"
+        check("RTT is learned per routed controller",
+              key in server.inv._RTT, sorted(server.inv._RTT))
+
+        client = server.app.test_client()
+        before = server.link_read(addr, 1, 1, 85, device=7001)
+        res = client.post("/api/write", json={
+            "address": f"127.0.0.1:{port}", "object_type": 1, "instance": 1,
+            "value": 66.5, "priority": 8, "device_instance": 7002,
+        })
+        check("a write to a routed controller succeeds", res.status_code == 200,
+              (res.status_code, res.get_json()))
+        written = server.link_read(addr, 1, 1, 85, device=7002)
+        after = server.link_read(addr, 1, 1, 85, device=7001)
+        check("the write lands on the controller it names", written == 66.5, written)
+        check("its neighbour behind the same router is untouched",
+              after is not None and abs(after - before) < 3.0, (before, after))
+
+        res = client.get("/api/priority", query_string={
+            "address": f"127.0.0.1:{port}", "object_type": 1, "instance": 1,
+            "device": 7002})
+        arr = (res.get_json() or {}).get("priority_array") or []
+        check("the priority array is read from the named controller",
+              res.status_code == 200 and len(arr) == 16 and arr[7] == 66.5,
+              (res.status_code, arr[:9]))
+        client.post("/api/write", json={
+            "address": f"127.0.0.1:{port}", "object_type": 1, "instance": 1,
+            "relinquish": True, "priority": 8, "device_instance": 7002,
+        })
+    finally:
+        server.ip_client.demo_target = old_demo
+        sim.stop()
+
+
+def test_one_controller_does_not_poison_its_neighbours():
+    """RPM support, the breaker and learned sizes belong to a controller, not
+    to the router's address."""
+    print("\n-- server: per-controller capabilities behind one router --")
+    import server
+    port = 48711
+    sim = _routed_router(port, no_rpm={7001})
+    sim.start()
+    old_demo = server.ip_client.demo_target
+    server.ip_client.demo_target = False
+    addr = ("127.0.0.1", port)
+    try:
+        time.sleep(0.3)
+        _server_reset(server)
+        server.ip_client.who_is(targets=[addr], timeout=1.5)
+        data = server.load_device(addr, 7001, refresh=True)
+        check("a controller without RPM still loads", _point_count(data) == 9,
+              _point_count(data))
+        check("that controller is demoted to single reads",
+              f"ip:{addr}/7001" in server.RPM_UNSUPPORTED,
+              sorted(server.RPM_UNSUPPORTED))
+        sim.rpm_seen.clear()
+        server.CACHE.clear()
+        data = server.load_device(addr, 7002, refresh=True)
+        check("its neighbour keeps ReadPropertyMultiple",
+              sim.rpm_seen.get(7002, 0) > 0 and
+              f"ip:{addr}/7002" not in server.RPM_UNSUPPORTED,
+              (sim.rpm_seen, sorted(server.RPM_UNSUPPORTED)))
+        check("the neighbour's points all load", _point_count(data) == 9,
+              _point_count(data))
+    finally:
+        server.ip_client.demo_target = old_demo
+        sim.stop()
+
+    port = 48712
+    sim = _routed_router(port, dead={7001})
+    sim.start()
+    server.ip_client.demo_target = False
+    addr = ("127.0.0.1", port)
+    try:
+        time.sleep(0.3)
+        _server_reset(server)
+        server.ip_client.who_is(targets=[addr], timeout=1.5)
+        for _attempt in range(3):
+            server.CACHE.clear()
+            started = time.time()
+            try:
+                server.load_device(addr, 7001, refresh=True)
+                failed = False
+            except Exception:  # noqa: BLE001
+                failed = True
+            took = time.time() - started
+        check("a dead controller fails its load", failed)
+        check("and fails it quickly", took < 8.0, f"{took:.2f}s")
+        for inst in (7002, 7003):
+            server.CACHE.clear()
+            try:
+                count = _point_count(server.load_device(addr, inst, refresh=True))
+            except Exception as exc:  # noqa: BLE001
+                count = str(exc)
+            check(f"controller {inst} still loads beside a dead neighbour",
+                  count == 9, count)
+    finally:
+        server.ip_client.demo_target = old_demo
+        sim.stop()
+
+
+def test_reject_reason_is_reported():
+    """A Reject-PDU is [0x60, invoke, reason].  The reason used to be read from
+    the invoke-ID byte, so every reject named a meaningless reason."""
+    print("\n-- client: Reject-PDU reason --")
+    client = bc.BacnetClient(port=0, timeout=1.0, demo_target=False)
+    try:
+        invoke = 9
+        slot = {"event": threading.Event(), "value": None, "error": None}
+        with client._pending_lock:
+            client._pending[invoke] = slot
+        client._process_npdu(bytes([0x01, 0x00, 0x60, invoke, 7]), ("127.0.0.1", 47808))
+        err = str(slot.get("error") or "")
+        check("the reject names its reason", "reason 7" in err, err)
+        check("the invoke ID is not mistaken for the reason", "reason 9" not in err, err)
+    finally:
+        client.close()
+
+
 if __name__ == "__main__":
     test_npdu_roundtrip()
     test_routed_discovery_and_read()
@@ -402,5 +610,8 @@ if __name__ == "__main__":
     test_plain_device_unchanged()
     test_zero_length_dadr_encoding()
     test_arcnet_simulator_router()
+    test_routed_devices_load_through_the_server()
+    test_one_controller_does_not_poison_its_neighbours()
+    test_reject_reason_is_reported()
     print(f"\n{PASS} passed, {FAIL} failed")
     raise SystemExit(1 if FAIL else 0)

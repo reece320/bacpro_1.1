@@ -89,6 +89,8 @@
     history: new Map(),      // "type:instance" -> [numbers]
     bannerDismissed: false,
     lastUpdated: null,
+    lastUpdatedLabel: "",    // clock text of the last fresh poll
+    deviceStale: false,      // the selected device stopped answering
     modbus: null,
     modbusTimer: null,
     bbmd: null,
@@ -818,6 +820,8 @@
       key: deviceKey(device),
       device,
     };
+    state.deviceStale = false;
+    state.lastUpdatedLabel = "";    // never show another device's time
     state.point = null;
     state.priority = null;
     state.tab = cfg("disp_tab") === "info" ? "info" : "points";
@@ -981,14 +985,34 @@ async function loadDevice(refresh) {
       const data = await api("/api/device?" + params.toString());
       if (seq !== loadSeq) return;   // superseded by a newer request
       state.data = data;
-      recordHistory(data.objects || []);
-      state.lastUpdated = new Date();
-      $("#statusUpdated").textContent =
-        `Updated ${data.loaded_at || state.lastUpdated.toLocaleTimeString()}`;
+      // A device that stopped answering comes back in one probe with its last
+      // values, flagged stale.  Say so, and keep those repeats out of the
+      // trend history, instead of quietly showing old numbers as current.
+      const stale = !!(data.stats && data.stats.stale);
+      const deviceName = (state.selected.device && state.selected.device.name) ||
+        `Device ${state.selected.instance}`;
+      if (stale && !state.deviceStale) {
+        toast(`${deviceName} is not answering \u2014 showing last values`, "error", 4000);
+      } else if (!stale && state.deviceStale) {
+        toast(`${deviceName} is answering again`, "ok", 2000);
+      }
+      state.deviceStale = stale;
+      if (!stale) {
+        recordHistory(data.objects || []);
+        state.lastUpdated = new Date();
+        // The same clock text both ways, so "last values" matches the
+        // "Updated" time the operator saw before the device went quiet.
+        state.lastUpdatedLabel = data.loaded_at || state.lastUpdated.toLocaleTimeString();
+      }
+      $("#statusUpdated").textContent = stale
+        ? `Not answering \u00b7 last values ${state.lastUpdatedLabel || ""}`.trim()
+        : `Updated ${state.lastUpdatedLabel}`;
       renderMain();
       renderDevices();
       updateAlarmBanner();
-      if (refresh) {
+      if (refresh && stale) {
+        // Handled by the toast above; "Refreshed 300 points" would be untrue.
+      } else if (refresh) {
         const all = data.objects || [];
         const n = refreshTypes
           ? all.filter((o) => refreshTypes.includes(o.type)).length
@@ -2088,6 +2112,8 @@ async function loadDevice(refresh) {
         address: state.selected.address,
         object_type: o.type,
         instance: o.instance,
+        // Names the controller: behind a router every device shares one IP.
+        device: state.selected.instance,
       });
       const data = await api("/api/priority?" + params.toString());
       state.priority = data.priority_array || null;
