@@ -7,6 +7,7 @@ the router carries no destination network, so the router drops it silently and
 the console reports a timeout.  These tests build exactly that topology and
 assert that bacpro now addresses the reply correctly.
 """
+import testenv  # noqa: F401  (first: a private data folder for this run)
 import socket
 import struct
 import threading

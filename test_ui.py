@@ -9,6 +9,7 @@ input.
 
 Run:  PYTHONPATH=. python3 test_ui.py      (skipped when node is not installed)
 """
+import testenv  # noqa: F401  (first: a private data folder for this run)
 import json
 import os
 import shutil

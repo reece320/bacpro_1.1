@@ -11,6 +11,7 @@ Covers the Who-Is device-instance-range path end to end:
 
 Run:  PYTHONPATH=. python3 test_discovery.py
 """
+import testenv  # noqa: F401  (first: a private data folder for this run)
 import time
 
 from bacnet import encoding as enc
@@ -1053,17 +1054,9 @@ def test_scan_safeguards():
 def test_discovery_speed_and_completeness():
     """Discovery at site scale: silent controllers, late responders, early exit."""
     print("\nDiscovery speed and completeness")
-    import os as _os
     import socket as _socket
-    import tempfile as _tempfile
     import server as S
     from bacnet.simulator import BacnetSimulator
-
-    # These scans see 45 simulated controllers.  Keep them out of the
-    # operator's real device inventory: the registry is written to a scratch
-    # file from here on (this test runs last, so nothing else is affected).
-    S.inv.configure(_os.path.join(_tempfile.mkdtemp(prefix="bacpro-test-inv-"),
-                                  "inventory.json"))
 
     class OneDevice(BacnetSimulator):
         """One controller with its own instance; ``mute`` answers Who-Is only."""

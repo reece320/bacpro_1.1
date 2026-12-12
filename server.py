@@ -32,8 +32,16 @@ APP_VERSION = "1.8.1"
 
 
 def _data_dir() -> str:
-    """Per-user writable directory, matching run.py's app_data_dir()."""
-    if sys.platform.startswith("win"):
+    """Per-user writable directory, matching run.py's app_data_dir().
+
+    ``BACPRO_DATA_DIR`` overrides it.  The test suite sets it to a throwaway
+    folder (see testenv.py) so a test run never touches an operator's device
+    inventory, settings or cached point lists.
+    """
+    override = os.environ.get("BACPRO_DATA_DIR")
+    if override:
+        path = override
+    elif sys.platform.startswith("win"):
         base = os.environ.get("LOCALAPPDATA") or os.environ.get("APPDATA")
         if not base:
             base = os.path.join(os.path.expanduser("~"), "AppData", "Local")

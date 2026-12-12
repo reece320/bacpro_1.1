@@ -95,6 +95,11 @@ python server.py              # console only, then open http://127.0.0.1:5001
 | `--idle-timeout 180` | Seconds without a live page before exiting, when the window process cannot be tracked |
 | `--verbose` | Debug-level logging |
 
+Set the `BACPRO_DATA_DIR` environment variable to keep the inventory, settings, device
+cache and logs in a folder of your choosing instead of the per-user data folder (for
+example a portable install on a USB stick). The test suite uses it to run in a throwaway
+folder.
+
 bacpro is single-instance: launching it a second time just re-opens the window on the
 already-running service.
 
@@ -1425,13 +1430,15 @@ python test_bbmd.py         # 23 passed, 0 failed
 python test_modbus.py       # 54 passed, 0 failed
 python test_modbus_api.py   # 45 passed, 0 failed
 python test_discovery.py    # 177 passed, 0 failed
-python test_inventory.py    # 64 passed, 0 failed
+python test_inventory.py    # 70 passed, 0 failed
 python test_routing.py      # 75 passed, 0 failed
 python test_points.py       # 168 passed, 0 failed
 python test_ui.py           # 61 passed, 0 failed (needs Node; skipped without it)
 ```
 
-723 checks in total, and CI runs every file. `test_ui.py` runs the console's Device IP
+729 checks in total, and CI runs every file. Every test file imports `testenv` first,
+which points the run at its own temporary data folder (`BACPRO_DATA_DIR`) and deletes it
+at exit, so the suite never reads or writes your real inventory, settings or device cache. `test_ui.py` runs the console's Device IP
 validator under Node and checks it accepts, refuses and counts exactly what the server
 does, so the hint can never promise a scan the server will not run. `test_points.py` covers all nine standard point types end to end and
 asserts the speed guarantees directly: a 3,000-object device must load in under ten

@@ -7,6 +7,7 @@ four-minute sequential walk.
 
 Run:  PYTHONPATH=. python3 test_points.py
 """
+import testenv  # noqa: F401  (first: a private data folder for this run)
 import sys
 import time
 
@@ -337,7 +338,9 @@ def test_settings_filter_object_types():
     import settings
     import tempfile
     import os as _os
-    settings.configure(_os.path.join(tempfile.mkdtemp(), "settings.json"))
+    settings.configure(_os.path.join(
+        tempfile.mkdtemp(prefix="settings-", dir=_os.environ["BACPRO_DATA_DIR"]),
+        "settings.json"))
     sim = BacnetSimulator(port=47860, site_device=True, latency=0.01)
     sim.start()
     time.sleep(0.4)
@@ -599,8 +602,9 @@ def test_disk_cache_round_trip():
     import json as _json
     import os as _os
     import shutil as _shutil
-    # The app's own data directory: ~/.local/share was only right on Linux
-    # with XDG_DATA_HOME unset, so on Windows CI this test crashed outright.
+    # The run's private data folder (testenv.py), never the operator's: this
+    # test deletes the whole device cache.  It used to hard-code
+    # ~/.local/share, which wiped a real cache and crashed on Windows CI.
     cache_root = _os.path.join(server._data_dir(), "devices")
     _shutil.rmtree(cache_root, ignore_errors=True)
     sim = BacnetSimulator(port=47866, site_device=True, latency=0.01)

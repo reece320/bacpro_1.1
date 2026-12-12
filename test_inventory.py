@@ -12,6 +12,7 @@ so the tests assert the state machine rather than the radio.
 """
 from __future__ import annotations
 
+import testenv  # noqa: F401  (first: a private data folder for this run)
 import os
 import sys
 import tempfile
@@ -37,6 +38,37 @@ def check(name, condition, detail=""):
 
 def section(title):
     print(f"\n{title}")
+
+
+# ----------------------------------------------------------------------
+# 0. The suite's own data folder
+# ----------------------------------------------------------------------
+def test_data_folder_is_private():
+    section("0. Tests never touch the real bacpro data folder")
+    import tempfile
+
+    import run
+    import server
+    import settings
+    import testenv
+
+    folder = os.path.realpath(testenv.DATA_DIR)
+    temp = os.path.realpath(tempfile.gettempdir())
+
+    def inside(path):
+        return bool(path) and os.path.realpath(path).startswith(folder + os.sep)
+
+    check("the run has its own folder under the system temp directory",
+          folder.startswith(temp + os.sep) and os.path.isdir(folder), folder)
+    check("the server keeps its data there",
+          os.path.realpath(server._data_dir()) == folder, server._data_dir())
+    check("the launcher's logs and window profile go there too",
+          os.path.realpath(run.app_data_dir()) == folder, run.app_data_dir())
+    check("the device inventory was loaded from it", inside(inv._STORE_PATH),
+          inv._STORE_PATH)
+    check("settings were loaded from it", inside(settings._PATH), settings._PATH)
+    check("device caches are written into it",
+          inside(server._device_cache_path("ip:('127.0.0.1', 47808)/1")))
 
 
 # ----------------------------------------------------------------------
@@ -103,7 +135,8 @@ def test_breaker():
 # ----------------------------------------------------------------------
 def test_identity():
     section("3. Stable identity keyed on instance")
-    tmp = tempfile.mkdtemp(prefix="bacpro-inv-")
+    # Inside the run's data folder, so it is removed with it at exit.
+    tmp = tempfile.mkdtemp(prefix="inv-", dir=os.environ["BACPRO_DATA_DIR"])
     path = os.path.join(tmp, "inventory.json")
     inv.configure(path)
     inv.IDENTITY.clear()
@@ -342,6 +375,7 @@ def test_modbus_identification():
 
 
 def main():
+    test_data_folder_is_private()
     test_rtt_model()
     test_breaker()
     test_identity()

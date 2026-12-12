@@ -6,6 +6,7 @@ broadcasts.  Also proves the object-list loader no longer stops at 250.
 
 Run:  PYTHONPATH=. python3 test_bbmd.py
 """
+import testenv  # noqa: F401  (first: a private data folder for this run)
 import time
 
 from bacnet.client import BacnetClient

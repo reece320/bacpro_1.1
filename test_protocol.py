@@ -2,6 +2,7 @@
 
 Run:  PYTHONPATH=. python3 test_protocol.py
 """
+import testenv  # noqa: F401  (first: a private data folder for this run)
 import time
 
 from bacnet import BacnetClient, BacnetError, BacnetSimulator
