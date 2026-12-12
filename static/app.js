@@ -422,6 +422,8 @@
   /* The customiser can hide the Device IP field.  A hidden value must not keep
    * narrowing every scan to one controller with nothing on screen to say so. */
   function targetsActive() {
+    // The field lives on the BACnet/IP tab; the server refuses it for MS/TP.
+    if (state.transport === "mstp") return false;
     const wrap = $('.sb-field[data-field="targets"]');
     return !(wrap && wrap.classList.contains("hide"));
   }
@@ -609,6 +611,7 @@
       toast($("#targetsNote").textContent, "error");
       return;
     }
+    setSidebarSheet(false);
     setScanBusy(true);
     setConnPill("warn", "Scanning");
     if (state.scanTimer) clearInterval(state.scanTimer);
@@ -808,6 +811,7 @@
   }
 
   async function selectDevice(device) {
+    setSidebarSheet(false);
     state.selected = {
       address: deviceAddress(device),
       instance: device.instance,
@@ -1470,9 +1474,13 @@ async function loadDevice(refresh) {
     main.innerHTML =
       '<div class="empty"><div class="empty-mark">' + icon("building") + "</div>" +
       "<h3>No device selected</h3>" +
-      "<p>Run a Who-Is scan from the sidebar, or start the demo network to explore " +
-      "the console with a simulated building. Every read and write goes through the " +
-      "same BACnet services used on a live job.</p></div>";
+      "<p>Run a Who-Is scan from the connection panel, or start the demo network to " +
+      "explore the console with a simulated building. Every read and write goes " +
+      "through the same BACnet services used on a live job.</p>" +
+      '<button class="btn primary open-panel" type="button">' + icon("menu") +
+      " Open connection panel</button></div>";
+    const open = main.querySelector(".open-panel");
+    if (open) open.addEventListener("click", () => setSidebarSheet(true));
   }
 
   /* ---------------------------------------------------------------- points */
@@ -3939,6 +3947,9 @@ async function loadDevice(refresh) {
     });
 
     if (show) show.hidden = !(panel && ui.collapsed);
+    const sheetBtn = $("#sbMobileBtn");
+    if (sheetBtn) sheetBtn.hidden = !panel;
+    if (!panel) setSidebarSheet(false);
 
     $$(".sb-field", sidebar).forEach((node) => {
       const key = node.dataset.field;
@@ -3962,6 +3973,34 @@ async function loadDevice(refresh) {
     }
   }
 
+  /* Tablet portrait and phones: the connection panel is a sheet over the page,
+   * opened from the top bar.  It closes when a scan starts or a device is
+   * picked, so the result is the next thing the operator sees. */
+  const SMALL_SCREEN = window.matchMedia("(max-width: 820px)");
+
+  function setSidebarSheet(open) {
+    const shell = $(".shell");
+    const sidebar = $("#sidebar");
+    if (!shell || !sidebar) return;
+    const btn = $("#sbMobileBtn");
+    const backdrop = $("#sbBackdrop");
+    const on = !!open && SMALL_SCREEN.matches;
+    const was = shell.classList.contains("sb-mobile-open");
+    if (on === was) return;
+    shell.classList.toggle("sb-mobile-open", on);
+    if (btn) btn.setAttribute("aria-expanded", String(on));
+    if (backdrop) backdrop.hidden = !on;
+    if (on) {
+      // Land on the form, not the panel's header buttons.
+      const panel = $(".sb-panel:not([hidden]) .sb-body", sidebar);
+      const first = panel && Array.from(panel.querySelectorAll("button, input, select, textarea"))
+        .find((node) => !node.disabled && node.offsetParent !== null);
+      if (first) requestAnimationFrame(() => first.focus());
+    } else if (btn && sidebar.contains(document.activeElement)) {
+      btn.focus();
+    }
+  }
+
   function setSidebarCollapsed(collapsed) {
     uiState().collapsed = !!collapsed;
     saveUi();
@@ -3977,6 +4016,13 @@ async function loadDevice(refresh) {
     const customBtn = $("#sbCustomBtn");
 
     if (collapse) collapse.addEventListener("click", () => setSidebarCollapsed(true));
+    const sheetBtn = $("#sbMobileBtn");
+    if (sheetBtn) sheetBtn.addEventListener("click", () =>
+      setSidebarSheet(sheetBtn.getAttribute("aria-expanded") !== "true"));
+    const backdrop = $("#sbBackdrop");
+    if (backdrop) backdrop.addEventListener("click", () => setSidebarSheet(false));
+    // Rotating a tablet to landscape brings the docked sidebar back.
+    SMALL_SCREEN.addEventListener("change", () => setSidebarSheet(false));
     if (collapseMod) collapseMod.addEventListener("click", () => setSidebarCollapsed(true));
     if (show) show.addEventListener("click", () => setSidebarCollapsed(false));
 
@@ -4314,7 +4360,11 @@ async function loadDevice(refresh) {
       })
     );
     document.addEventListener("keydown", (event) => {
-      if (event.key === "Escape") closeDrawer();
+      if (event.key === "Escape") {
+        const shell = $(".shell");
+        if (shell && shell.classList.contains("sb-mobile-open")) setSidebarSheet(false);
+        else closeDrawer();
+      }
       if (event.key === "Enter" && !event.isComposing &&
           (event.target.id === "targetsInput" ||
            event.target.id === "instanceInput")) discover();

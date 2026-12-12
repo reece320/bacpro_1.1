@@ -39,7 +39,7 @@ jobs:
           python -m pip install --upgrade pip
           python -m pip install -r requirements.txt
 
-      - name: Run protocol tests
+      - name: Run tests
         run: |
           python test_protocol.py
           python test_mstp.py
@@ -47,6 +47,10 @@ jobs:
           python test_modbus.py
           python test_modbus_api.py
           python test_discovery.py
+          python test_inventory.py
+          python test_routing.py
+          python test_points.py
+          python test_ui.py
 
       - name: Generate icon
         run: python tools/make_icon.py

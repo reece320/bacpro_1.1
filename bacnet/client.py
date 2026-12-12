@@ -6,6 +6,7 @@ pool without racing on recvfrom().
 """
 from __future__ import annotations
 
+import functools
 import logging
 import os
 import queue
@@ -369,6 +370,20 @@ class BacnetTimeout(BacnetError):
     pass
 
 
+def _one_who_is_at_a_time(method):
+    """Serialise Who-Is calls on one client.
+
+    Each call clears the shared I-Am list and then reads it back, so two
+    overlapping scans (a second browser tab, an API caller) would empty or
+    swap each other's results.  The second caller waits instead.
+    """
+    @functools.wraps(method)
+    def wrapper(self, *args, **kwargs):
+        with self._who_is_lock:
+            return method(self, *args, **kwargs)
+    return wrapper
+
+
 class BacnetClient:
     def __init__(self, port: int = DEFAULT_PORT, timeout: float = 4.0,
                  demo_target: bool = True, local_ip: str = ""):
@@ -395,6 +410,10 @@ class BacnetClient:
         self._pending_lock = threading.Lock()
         self._iams: list[dict] = []
         self._iam_lock = threading.Lock()
+        self._who_is_lock = threading.Lock()
+        # {"sent", "failed", "error"} for the most recent Who-Is, so a caller
+        # can report datagrams the OS refused instead of reporting "no devices".
+        self.last_who_is: Optional[dict] = None
         # What we learned about how to *reach* a device, keyed on the address it
         # answered from.  A device behind a BACnet router answers Who-Is with a
         # source-network/source-address in the NPCI; a plain unicast back to the
@@ -1441,6 +1460,7 @@ class BacnetClient:
     # ------------------------------------------------------------------
     # Discovery
     # ------------------------------------------------------------------
+    @_one_who_is_at_a_time
     def who_is(self, targets: Optional[Iterable[tuple]] = None,
                low: Optional[int] = None, high: Optional[int] = None,
                ranges: Optional[Iterable[tuple]] = None,
@@ -1449,7 +1469,8 @@ class BacnetClient:
                auto_broadcast: bool = True,
                networks: Optional[Iterable[int]] = None,
                global_broadcast: bool = True,
-               unicast_only: bool = False) -> list[dict]:
+               unicast_only: bool = False,
+               distribute: Optional[bool] = None) -> list[dict]:
         """Send Who-Is and collect I-Am replies.
 
         ``unicast_only`` sends the Who-Is to ``targets`` and nowhere else: no
@@ -1457,6 +1478,12 @@ class BacnetClient:
         this IP" case -- a technician who knows the controller's address should
         get an answer from that controller without the whole VLAN hearing the
         request (and without waiting for a hundred other I-Ams).
+
+        ``distribute`` asks a BBMD this client is registered with (as a foreign
+        device) to distribute the Who-Is on its subnet.  It defaults to on for a
+        broadcast scan and off for ``unicast_only``.  A caller turns it on for a
+        unicast scan that found nothing directly: behind NAT or a VPN, the BBMD
+        can be the only way to reach the named address.
 
         ``ranges`` is a list of inclusive (low, high) device-instance ranges.
         Each range is sent as its own Who-Is with the optional
@@ -1479,6 +1506,8 @@ class BacnetClient:
         ARCNET bridges do not) and the operator knows the network number.
         """
         timeout = self.timeout if timeout is None else timeout
+        if distribute is None:
+            distribute = not unicast_only
         request_ranges: list[tuple[int, int]] = []
         if ranges:
             request_ranges.extend((int(lo), int(hi)) for lo, hi in ranges)
@@ -1578,14 +1607,25 @@ class BacnetClient:
         with self._iam_lock:
             self._iams.clear()
 
-        log.info("Who-Is plan: %s",
-                 ", ".join(f"{sock.getsockname()[0]}:{sock.getsockname()[1]}"
-                           f"->{dest[0]}:{dest[1]}" for sock, dest in plan))
+        def describe(entry):
+            sock, dest = entry
+            return (f"{sock.getsockname()[0]}:{sock.getsockname()[1]}"
+                    f"->{dest[0]}:{dest[1]}")
+
+        # A swept /22 is ~4,000 entries: log the shape, not every destination.
+        if len(plan) <= 16:
+            log.info("Who-Is plan: %s", ", ".join(describe(e) for e in plan))
+        else:
+            log.info("Who-Is plan: %d destinations (%d hosts), first: %s ...",
+                     len(plan), len({dest for _, dest in plan}),
+                     ", ".join(describe(e) for e in plan[:4]))
         foreign = getattr(self, "_foreign", None)
+        stats = {"sent": 0, "failed": 0, "error": None}
+        self.last_who_is = stats
 
         def burst():
             for npdu in npdus:
-                if foreign and not unicast_only:
+                if foreign and distribute:
                     # A foreign device cannot broadcast on the BBMD's subnet; it
                     # asks the BBMD to distribute the Who-Is on its behalf.
                     try:
@@ -1600,9 +1640,14 @@ class BacnetClient:
                                 if not unicast_only and (host == "255.255.255.255"
                                                          or host.endswith(".255"))
                                 else BVLC_UNICAST)
+                    stats["sent"] += 1
                     try:
                         sock.sendto(self._bvlc(function, npdu), dest)
-                    except OSError:
+                    except OSError as exc:
+                        # Counted, not swallowed: a refused datagram means that
+                        # destination was never asked, which is not "no device".
+                        stats["failed"] += 1
+                        stats["error"] = f"{dest[0]}:{dest[1]}: {exc}"
                         continue
 
         # UDP broadcast is lossy and devices are slow to answer a cold Who-Is.
@@ -1639,6 +1684,9 @@ class BacnetClient:
 
         with self._iam_lock:
             records = list(self._iams)
+        if stats["failed"]:
+            log.warning("Who-Is: %d of %d datagrams could not be sent (last: %s)",
+                        stats["failed"], stats["sent"], stats["error"])
 
         # De-duplicate by instance + address, keep the first reply.
         unique: dict[tuple, dict] = {}

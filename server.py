@@ -11,6 +11,7 @@ import threading
 import time
 from concurrent.futures import ThreadPoolExecutor, as_completed
 from typing import Optional
+from urllib.parse import urlsplit
 
 from flask import Flask, jsonify, request, send_from_directory
 
@@ -68,6 +69,45 @@ def _static_dir() -> str:
 STATIC_DIR = _static_dir()
 
 app = Flask(__name__, static_folder=STATIC_DIR, static_url_path="")
+
+
+_LOOPBACK_NAMES = {"127.0.0.1", "localhost", "::1"}
+
+
+@app.before_request
+def refuse_forged_requests():
+    """Serve the local console only, never a request another web page forged.
+
+    bacpro listens on loopback, but any page open in the technician's browser
+    can still aim requests at 127.0.0.1:5001 -- a scan, a write to a live
+    controller.  Two checks stop that:
+
+    * Host must be a loopback name.  A DNS-rebinding page reaches this server
+      under its own hostname and fails here.
+    * An /api/ request may not come from another site.  Browsers label those
+      ``Sec-Fetch-Site: cross-site`` and send an Origin that is not this
+      server (``null`` from a sandboxed frame).  The console's own calls, a
+      typed URL, curl and scripts send neither and pass.
+    """
+    try:
+        hostname = urlsplit("//" + (request.host or "")).hostname
+    except ValueError:
+        hostname = None
+    if hostname not in _LOOPBACK_NAMES:
+        return jsonify({"error": "bacpro only answers on localhost"}), 403
+    if not request.path.startswith("/api/"):
+        return None
+    if request.headers.get("Sec-Fetch-Site") == "cross-site":
+        return jsonify({"error": "cross-site request refused"}), 403
+    origin = request.headers.get("Origin")
+    if origin is not None:
+        try:
+            same = urlsplit(origin).netloc.lower() == (request.host or "").lower()
+        except ValueError:
+            same = False
+        if origin == "null" or not same:
+            return jsonify({"error": "cross-origin request refused"}), 403
+    return None
 
 
 @app.after_request
@@ -330,6 +370,15 @@ MSTP = {
 # ---------------------------------------------------------------------------
 def mstp_connected() -> bool:
     return bool(MSTP["connected"] and MSTP["transport"])
+
+
+def scan_uses_mstp(transport: str) -> bool:
+    """Whether a scan with this transport setting runs over MS/TP."""
+    return transport == "mstp" or (transport == "auto" and mstp_connected())
+
+
+MSTP_TARGETS_ERROR = ("Device IP applies to BACnet/IP scans, but this scan would run "
+                      "over MS/TP. Clear Device IP, or scan with transport=ip.")
 
 
 def resolve_address(value) -> tuple:
@@ -1737,6 +1786,16 @@ def _scan_log(job: dict, kind: str, message: str, **extra):
     del job["log"][:-400]
 
 
+def _log_unsent(job: dict) -> None:
+    """Put datagrams the OS refused in the scan log, rather than let a refused
+    send read as "no device there"."""
+    stats = getattr(ip_client, "last_who_is", None)
+    if stats and stats.get("failed"):
+        _scan_log(job, "warn",
+                  f"{stats['failed']} of {stats['sent']} Who-Is datagrams could not be "
+                  f"sent ({stats['error']}); those destinations were never asked.")
+
+
 def _row_key(instance: int, address: str, port: int, transport: str) -> str:
     return f"{instance}|{transport}:{address}:{port}"
 
@@ -1801,7 +1860,7 @@ def _presence(job: dict, params: dict) -> None:
     targets = params["targets"]
     previous = params["previous"]
 
-    if transport == "mstp" or (transport == "auto" and mstp_connected()):
+    if scan_uses_mstp(transport):
         if not mstp_connected():
             raise RuntimeError("MS/TP is not connected")
         found = MSTP["transport"].who_is(timeout=timeout)
@@ -1830,6 +1889,7 @@ def _presence(job: dict, params: dict) -> None:
                 explicit.append(item)
         routed = dict(networks=params.get("networks") or None,
                       global_broadcast=params.get("global", True))
+        ip_client.last_who_is = None
         found = ip_client.who_is(targets=explicit or None, ranges=ranges,
                                  timeout=timeout, broadcasts=params["broadcasts"] or None,
                                  unicast_only=by_ip, **routed)
@@ -1840,11 +1900,27 @@ def _presence(job: dict, params: dict) -> None:
                       + ("es" if len(targets) != 1 else "")
                       + (f" (capped at {MAX_TARGET_HOSTS:,})"
                          if len(targets) >= MAX_TARGET_HOSTS else ""))
+        _log_unsent(job)
+        foreign = ip_client.foreign_status()
+        if by_ip and not found and foreign:
+            # Registered with a BBMD: behind NAT or a VPN it can be the only way
+            # to that subnet.  Ask it to distribute the Who-Is (what 1.8.0 always
+            # did), and still keep only the named addresses' answers.
+            _scan_log(job, "phase", f"No direct answer; asking BBMD {foreign['bbmd']} "
+                                    "to distribute the Who-Is")
+            ip_client.last_who_is = None
+            found = ip_client.who_is(targets=explicit or None, ranges=ranges,
+                                     timeout=timeout, unicast_only=True,
+                                     distribute=True, **routed)
+            found = filter_to_targets(found, targets, by_ip)
+            _log_unsent(job)
         used = "ip"
         if not found and iface and not targets:
             ip_client.set_local_ip("")
+            ip_client.last_who_is = None
             found = ip_client.who_is(targets=None, ranges=ranges, timeout=timeout,
                                      broadcasts=params["broadcasts"] or None, **routed)
+            _log_unsent(job)
         if ranges:
             found = [iam for iam in found
                      if instance_in_ranges(iam.get("device_instance"), ranges)]
@@ -2101,6 +2177,10 @@ def _scan_params(source) -> dict:
         # A mistyped IP must not quietly become a broadcast of the whole site.
         raise ValueError(problem)
     targets = parse_targets(raw_targets)
+    if targets and scan_uses_mstp(source.get("transport", "auto")):
+        # An MS/TP Who-Is is a serial broadcast: the address would be ignored
+        # and the operator would get every MS/TP device instead of "only this".
+        raise ValueError(MSTP_TARGETS_ERROR)
     saved = settings.snapshot()
 
     def _flag(name, fallback):
@@ -2144,7 +2224,7 @@ def _scan_params(source) -> dict:
     }
 
 
-@app.route("/api/scan/start", methods=["POST", "GET"])
+@app.route("/api/scan/start", methods=["POST"])
 def api_scan_start():
     source = request.get_json(silent=True) or request.args
     try:
@@ -2330,7 +2410,9 @@ def api_discover():
                      "Use 1001 or 1001-1050."
         }), 400
 
-    if transport == "mstp" or (transport == "auto" and mstp_connected()):
+    if scan_uses_mstp(transport):
+        if (request.args.get("targets") or "").strip():
+            return jsonify({"error": MSTP_TARGETS_ERROR}), 400
         if not mstp_connected():
             return jsonify({"error": "MS/TP is not connected"}), 400
         try:
@@ -2371,6 +2453,13 @@ def api_discover():
                                      broadcasts=extra or None, unicast_only=by_ip,
                                      **routed)
             found = filter_to_targets(found, targets, by_ip)
+            if by_ip and not found and ip_client.foreign_status():
+                # Same fallback as the scan engine: the BBMD may be the only
+                # way in, so let it distribute, then keep only the named hosts.
+                found = ip_client.who_is(targets=targets, ranges=ranges,
+                                         timeout=timeout, unicast_only=True,
+                                         distribute=True, **routed)
+                found = filter_to_targets(found, targets, by_ip)
             # If an adapter was pinned and it found nothing, the pin is more
             # likely to be wrong than the whole network is empty: the saved
             # address may belong to a previous site, or the adapter may be the
@@ -2437,8 +2526,7 @@ def api_discover():
         "devices": devices,
         "instances": [[low, high] for low, high in ranges],
         "elapsed_ms": round((time.time() - started) * 1000),
-        "transport": "mstp" if (transport == "mstp" or
-                                (transport == "auto" and mstp_connected())) else "ip",
+        "transport": "mstp" if scan_uses_mstp(transport) else "ip",
         "demo_target": bool(simulator.running and ip_client.demo_target
                                 and not mstp_connected()),
     })

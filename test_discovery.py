@@ -877,6 +877,180 @@ def test_scan_by_ip_edges():
         demo.stop(); plain.stop()
 
 
+def test_scan_safeguards():
+    """Overlapping scans, unsent datagrams, BBMD fallback, MS/TP and the API guard."""
+    print("\nScan safeguards")
+    import logging
+    import threading
+    import server as S
+    from bacnet.client import BacnetClient as _Client
+
+    # --- client --------------------------------------------------------------
+    a = BacnetSimulator(port=47891); a.start()
+    b = BacnetSimulator(port=47892); b.start()
+    time.sleep(0.3)
+    shared = _Client(port=47893, demo_target=False)
+    results = {}
+
+    def scan(name, port, delay):
+        time.sleep(delay)
+        results[name] = shared.who_is(targets=[("127.0.0.1", port)], timeout=1.5,
+                                      auto_broadcast=False, unicast_only=True)
+
+    try:
+        # The second scan starts while the first is still collecting I-Ams.
+        threads = [threading.Thread(target=scan, args=("a", 47891, 0)),
+                   threading.Thread(target=scan, args=("b", 47892, 0.2))]
+        for thread in threads:
+            thread.start()
+        for thread in threads:
+            thread.join(10)
+        for name, port in (("a", 47891), ("b", 47892)):
+            got = results.get(name) or []
+            check(f"overlapping scans keep their own answers ({name})",
+                  got and all(r["port"] == port for r in got),
+                  sorted((r["device_instance"], r["port"]) for r in got))
+
+        real_bvlc = shared._bvlc
+        shared._bvlc = lambda function, payload: b"\x00" * 70000     # EMSGSIZE
+        try:
+            shared.who_is(targets=[("127.0.0.1", 47891)], timeout=0.4,
+                          auto_broadcast=False, unicast_only=True)
+        finally:
+            shared._bvlc = real_bvlc
+        stats = getattr(shared, "last_who_is", None) or {}
+        check("refused sends are counted, not swallowed",
+              stats.get("sent", 0) > 0 and stats.get("failed") == stats.get("sent")
+              and bool(stats.get("error")), stats)
+
+        records = []
+        handler = logging.Handler()
+        handler.emit = records.append
+        logger = logging.getLogger("bacnet.client")
+        old_level = logger.level
+        logger.addHandler(handler)
+        logger.setLevel(logging.INFO)
+        try:
+            shared.who_is(targets=S.parse_targets("127.0.1.0/26"), timeout=0.4,
+                          auto_broadcast=False, unicast_only=True)
+        finally:
+            logger.removeHandler(handler)
+            logger.setLevel(old_level)
+        plans = [r.getMessage() for r in records if r.getMessage().startswith("Who-Is plan")]
+        check("a swept block's plan is summarised, not listed",
+              plans and "destinations" in plans[-1] and len(plans[-1]) < 400,
+              plans[-1:] and plans[-1][:120])
+    finally:
+        shared.close()
+        a.stop(); b.stop()
+
+    # --- scan engine and HTTP ------------------------------------------------
+    calls = []
+    named = {"device_instance": 601, "address": ("10.9.0.5", 47808), "port": 47808,
+             "vendor_id": 999, "max_apdu": 480, "segmentation": 0}
+    other = {"device_instance": 602, "address": ("10.9.7.7", 47808), "port": 47808,
+             "vendor_id": 999, "max_apdu": 480, "segmentation": 0}
+
+    def fake_who_is(**kwargs):
+        calls.append(kwargs)
+        S.ip_client.last_who_is = {"sent": 4, "failed": 1,
+                                   "error": "10.9.0.5:47808: [Errno 101] Network is unreachable"}
+        # Nothing answers directly; through the BBMD the whole remote site does.
+        return [dict(named), dict(other)] if kwargs.get("distribute") else []
+
+    def fake_summary(address, iam):
+        raise TimeoutError("no ReadProperty reply")
+
+    def run_scan(**source):
+        job = S.start_scan(S._scan_params(dict(transport="ip", timeout=1, missing="0", **source)))
+        deadline = time.time() + 6
+        while job["phase"] not in ("done", "cancelled", "failed") and time.time() < deadline:
+            time.sleep(0.05)
+        return job
+
+    def flags(entries):
+        return [{k: c.get(k) for k in ("unicast_only", "distribute")} for c in entries]
+
+    original = (S.ip_client.who_is, S.read_device_summary,
+                S.ip_client.foreign_status, S.mstp_connected)
+    S.ip_client.who_is, S.read_device_summary = fake_who_is, fake_summary
+    client = S.app.test_client()
+    try:
+        S.ip_client.foreign_status = lambda: None
+        job = run_scan(targets="10.9.0.5")
+        check("without a BBMD a silent directed scan is not retried",
+              len(calls) == 1, flags(calls))
+        check("unsent datagrams are reported in the scan log",
+              any(e["kind"] == "warn" and "could not be sent" in e["message"]
+                  for e in job["log"]), [e["message"] for e in job["log"]])
+
+        calls.clear()
+        S.ip_client.foreign_status = lambda: {"bbmd": "10.9.0.1:47808", "ttl": 300, "age": 1.0}
+        job = run_scan(targets="10.9.0.5")
+        check("registered with a BBMD, a silent directed scan retries through it",
+              len(calls) == 2 and calls[1].get("distribute") is True
+              and calls[1].get("unicast_only") is True, flags(calls))
+        check("the BBMD retry still keeps only the named address",
+              sorted(r["instance"] for r in job["rows"].values()) == [601],
+              sorted(r["instance"] for r in job["rows"].values()))
+        check("the retry is explained in the scan log",
+              any("asking BBMD" in e["message"] for e in job["log"]),
+              [e["message"] for e in job["log"]])
+        calls.clear()
+        response = client.get("/api/discover?targets=10.9.0.5&timeout=1")
+        check("/api/discover retries through the BBMD as well",
+              response.status_code == 200 and len(calls) == 2
+              and calls[1].get("distribute") is True,
+              (response.status_code, flags(calls)))
+        check("/api/discover keeps only the named address after the retry",
+              [d["instance"] for d in (response.get_json() or {}).get("devices", [])] == [601],
+              response.get_json())
+
+        # MS/TP: a Device IP would be ignored by a serial broadcast, so refuse it.
+        def refused(source):
+            try:
+                S._scan_params(source)
+            except ValueError as exc:
+                return "Device IP" in str(exc)
+            return False
+
+        check("transport=mstp with a Device IP is refused",
+              refused({"transport": "mstp", "targets": "10.9.0.5"}))
+        S.mstp_connected = lambda: True
+        check("transport=auto with MS/TP connected and a Device IP is refused",
+              refused({"transport": "auto", "targets": "10.9.0.5"}))
+        check("transport=ip with a Device IP is still fine while MS/TP is connected",
+              not refused({"transport": "ip", "targets": "10.9.0.5"}))
+        S.mstp_connected = original[3]
+        response = client.get("/api/discover?transport=mstp&targets=10.9.0.5")
+        check("/api/discover refuses a Device IP for MS/TP",
+              response.status_code == 400 and "Device IP" in (response.get_json() or {}).get("error", ""),
+              (response.status_code, response.get_json()))
+    finally:
+        (S.ip_client.who_is, S.read_device_summary,
+         S.ip_client.foreign_status, S.mstp_connected) = original
+
+    # --- local API guard -------------------------------------------------------
+    check("a plain local request passes", client.get("/api/status").status_code == 200)
+    check("a foreign Host is refused (DNS rebinding)",
+          client.get("/api/status", headers={"Host": "attacker.example:5001"}).status_code == 403)
+    check("a foreign Host cannot load the console either",
+          client.get("/", headers={"Host": "attacker.example"}).status_code == 403)
+    check("a cross-site request is refused",
+          client.get("/api/status", headers={"Sec-Fetch-Site": "cross-site"}).status_code == 403)
+    check("a foreign Origin is refused",
+          client.post("/api/scan/cancel", json={"id": "x"},
+                      headers={"Origin": "https://attacker.example"}).status_code == 403)
+    check("Origin: null (sandboxed frame) is refused",
+          client.post("/api/scan/cancel", json={"id": "x"},
+                      headers={"Origin": "null"}).status_code == 403)
+    check("the console's own Origin passes",
+          client.post("/api/scan/cancel", json={"id": "x"},
+                      headers={"Origin": "http://localhost"}).status_code == 404)
+    check("GET can no longer start a scan",
+          client.get("/api/scan/start?targets=10.9.0.5").status_code != 200)
+
+
 def main():
     test_parser()
     test_encoding()
@@ -893,6 +1067,7 @@ def main():
     test_socket_layout()
     test_scan_by_ip()
     test_scan_by_ip_edges()
+    test_scan_safeguards()
     print(f"\n{PASS} passed, {FAIL} failed")
     return 1 if FAIL else 0
 

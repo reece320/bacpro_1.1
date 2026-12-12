@@ -1345,6 +1345,7 @@ test_modbus.py          54 assertions: codec, CRC, TCP/RTU master-slave, live py
 test_modbus_api.py      43 assertions: Modbus HTTP API end to end
 test_discovery.py       73 assertions: device-instance ranges, socket layout, live scan,
                         host-machine port busy, demo isolation, localised ipconfig
+test_ui.py              Console Device IP validator vs. server parser, run under Node
 ```
 
 Every API route is transport-agnostic. The server resolves a device reference to either an
@@ -1355,18 +1356,21 @@ touching the UI.
 ### Tests
 
 ```bash
-python test_protocol.py     # 31 passed, 0 failed
+python test_protocol.py     # 32 passed, 0 failed
 python test_mstp.py         # 24 passed, 0 failed
-python test_bbmd.py         # 19 passed, 0 failed
+python test_bbmd.py         # 23 passed, 0 failed
 python test_modbus.py       # 54 passed, 0 failed
-python test_modbus_api.py   # 43 passed, 0 failed
-python test_discovery.py    # 97 passed, 0 failed
+python test_modbus_api.py   # 45 passed, 0 failed
+python test_discovery.py    # 166 passed, 0 failed
 python test_inventory.py    # 64 passed, 0 failed
-python test_routing.py      # 32 passed, 0 failed
+python test_routing.py      # 51 passed, 0 failed
 python test_points.py       # 144 passed, 0 failed
+python test_ui.py           # 61 passed, 0 failed (needs Node; skipped without it)
 ```
 
-508 checks in total. `test_points.py` covers all nine standard point types end to end and
+664 checks in total, and CI runs every file. `test_ui.py` runs the console's Device IP
+validator under Node and checks it accepts, refuses and counts exactly what the server
+does, so the hint can never promise a scan the server will not run. `test_points.py` covers all nine standard point types end to end and
 asserts the speed guarantees directly: a 3,000-object device must load in under ten
 seconds, the indexed fallback must do the same, a live sweep must overlap rather than
 serialise, and every commandable type must accept a write in under a second while AI, BI
@@ -1394,6 +1398,12 @@ through. If a test passes, an independent stack agrees with our bytes.
 
 ### API reference
 
+The API only answers on a loopback host name (`127.0.0.1`, `localhost`, `::1`) and
+refuses requests a browser marks as coming from another site (`Sec-Fetch-Site:
+cross-site`, or an `Origin` other than bacpro itself). The console, curl and scripts are
+unaffected; a web page open in the same browser cannot drive a scan or a write.
+`targets` (Device IP) is refused with 400 when the scan would run over MS/TP.
+
 | Method | Route | Purpose |
 |---|---|---|
 | GET | `/api/status` | Transport, simulator, MS/TP link state |
@@ -1401,6 +1411,7 @@ through. If a test passes, an independent stack agrees with our bytes.
 | POST | `/api/modbus/traffic/clear` | Empty the traffic buffer |
 | GET | `/api/interfaces` | Local IPv4 adapters, netmasks and directed broadcast addresses |
 | GET | `/api/discover` | Who-Is scan (`transport`, `timeout`, `targets`, `instances`, `iface`) |
+| POST | `/api/scan/start` | Two-phase scan job, JSON body (same fields); poll `/api/scan/status?id=` |
 | GET | `/api/device` | Full object inventory for one device |
 | GET | `/api/read` | Read one property |
 | GET | `/api/priority` | Read a point's 16-slot priority array |
