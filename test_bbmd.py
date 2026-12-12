@@ -6,6 +6,7 @@ broadcasts.  Also proves the object-list loader no longer stops at 250.
 
 Run:  PYTHONPATH=. python3 test_bbmd.py
 """
+import testenv  # noqa: F401  (first: a private data folder for this run)
 import time
 
 from bacnet.client import BacnetClient
@@ -150,9 +151,49 @@ def test_load_pipeline():
         sim.stop()
 
 
+def test_directed_scan_via_bbmd():
+    """A unicast-only Who-Is goes through the BBMD only when asked to.
+
+    Behind NAT or a VPN the BBMD can be the only way to a subnet, so the server
+    retries a directed scan that found nothing with distribute=True.
+    """
+    print("== Directed scan through a BBMD ==")
+    from bacnet.client import BVLC_BROADCAST, BVLC_DISTRIBUTE_BROADCAST
+    sim = BacnetSimulator(port=47833)
+    sim.start()
+    client = BacnetClient(port=47821, demo_target=False)
+    time.sleep(0.3)
+    bbmd = ("127.0.0.1", 47833)
+    nowhere = [("127.0.0.1", 47998)]          # nothing listens here
+    functions = []
+    real_bvlc = client._bvlc
+    client._bvlc = lambda function, payload: (functions.append(function),
+                                              real_bvlc(function, payload))[1]
+    try:
+        result = client.start_foreign_registration(bbmd, ttl=60)
+        check("registered as a foreign device", result["ok"], result)
+        quiet = client.who_is(targets=nowhere, timeout=0.8, auto_broadcast=False,
+                              unicast_only=True)
+        check("unicast-only leaves the BBMD alone by default", quiet == [], quiet)
+        functions.clear()
+        found = client.who_is(targets=nowhere, timeout=1.5, auto_broadcast=False,
+                              unicast_only=True, distribute=True)
+        check("distribute=True reaches the devices behind the BBMD",
+              {r["device_instance"] for r in found} >= {1001, 2002, 3003},
+              sorted({r["device_instance"] for r in found}))
+        check("it asked the BBMD and broadcast nothing locally",
+              BVLC_DISTRIBUTE_BROADCAST in functions and BVLC_BROADCAST not in functions,
+              sorted(set(functions)))
+    finally:
+        client.stop_foreign_registration()
+        client.close()
+        sim.stop()
+
+
 if __name__ == "__main__":
     test_bbmd()
     test_large_device()
     test_load_pipeline()
+    test_directed_scan_via_bbmd()
     print(f"\n{PASS} passed, {FAIL} failed")
     raise SystemExit(1 if FAIL else 0)

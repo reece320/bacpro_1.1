@@ -5,6 +5,7 @@ Poll-For-Master, Who-Is, ReadProperty and WriteProperty to a slave.
 
 Run:  PYTHONPATH=. python3 test_mstp.py
 """
+import testenv  # noqa: F401  (first: a private data folder for this run)
 import time
 
 from bacnet.constants import PROPERTIES

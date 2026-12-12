@@ -95,6 +95,11 @@ python server.py              # console only, then open http://127.0.0.1:5001
 | `--idle-timeout 180` | Seconds without a live page before exiting, when the window process cannot be tracked |
 | `--verbose` | Debug-level logging |
 
+Set the `BACPRO_DATA_DIR` environment variable to keep the inventory, settings, device
+cache and logs in a folder of your choosing instead of the per-user data folder (for
+example a portable install on a USB stick). The test suite uses it to run in a throwaway
+folder.
+
 bacpro is single-instance: launching it a second time just re-opens the window on the
 already-running service.
 
@@ -448,6 +453,69 @@ single-shot tool misses.
 > falls back to an ephemeral port rather than pretending the network is empty — but in
 > that state only directed/unicast targets will answer.
 
+### Discovery and point loads at site scale (1.8.1)
+
+A system review measured discovery and point loads from one controller up to 250, with slow,
+silent and routed devices mixed in. Several of the results were bugs, not slowness, and they
+are fixed.
+
+**Silent controllers no longer freeze the app.** Each silent controller held a worker thread
+while waiting on another worker from the same pool. About 16 of them starved the pool for
+around 30 seconds, and 32 deadlocked it outright. After that, every later scan reported
+healthy controllers as unreadable until the app was restarted. Work is now split across pools
+that never wait on each other. A scan's device summaries share one 3.5 s budget, and at most
+16 run per address at once. Forty silent controllers now cost one budget, not a queue.
+
+**Every controller behind a router can be opened.** The point list, the RTT model, the circuit
+breaker and RPM support were all keyed by the router's address. As a result, only the last
+controller to answer a Who-Is could be opened, a B-ASC box without RPM demoted its neighbours
+to single reads, and one dead controller quarantined all the others. All of these are now
+kept per controller. Writes and the priority-array view also name the device they are for.
+
+**An offline controller costs one timeout.** A 300-point controller that went offline after it
+was loaded made the next poll take 142 s and send about 4,000 requests. At 3,000 points the
+poll never finished. Now a controller counts as silent only after two timed-out requests
+*and* two seconds with no reply. After that, each poll sends one probe and keeps the last
+values on screen, and the status bar reads **Not answering · last values HH:MM:SS** until the
+controller answers again. A timeout no longer shrinks the learned batch size either; that
+shrinkage used to make polls seven times slower after the controller came back.
+
+**Late I-Ams are found.** A scan used to end one second after the first reply, whatever the
+timeout, so a device behind an MS/TP trunk or a remote BBMD that answered after 1.2 s was
+dropped. Now the scan waits for a quiet period of half the timeout (at least 0.35 s, at most
+4 s), and only new devices restart that wait. A Device IP scan ends 0.5 s after every named
+address has answered. The I-Am receive buffer is raised to 4 MB, so a 250-device reply burst
+no longer overflows it.
+
+**Narrow RPM, real max APDU.** A controller that accepts only two or three properties per
+object used to be demoted to single reads for the whole session. Now its requests are split
+into narrower passes. Requests are also sized from the device's own *Max APDU Length
+Accepted* (from its I-Am or its Device object), and learned limits expire after an hour.
+Reject-PDU reasons were also read from the wrong byte, so a "too big" reject could be taken
+for "not supported"; that is fixed.
+
+| Scenario | Before | After |
+|---|---|---|
+| Scan with 32 silent and 5 healthy controllers | deadlock; later scans unreadable | 4.6 s; later scans fine |
+| Poll a 300-point controller that went offline | 142 s, ~4,000 requests | 2.0 s, 12 requests |
+| Poll a 3,000-point controller that went offline | did not finish (> 180 s) | 2.9 s, 12 requests |
+| Polls after a brief outage | 7× the requests | unchanged |
+| Device IP scan, one controller | 1.0 s | 0.5 s |
+| 250 controllers at 50 ms latency | 242–247 found | 250 found, 3 of 3 runs |
+| Devices answering after 1.2 s, 3 s timeout | half found | all found |
+| Two-properties-per-object controller: open / poll | 8.0 s / 3.1 s, 3,000 requests | 2.0 s / 0.4 s, 32 requests |
+
+Covered by 59 new checks: 40 silent controllers in one scan, late responders, routed
+controllers loaded, written and demoted independently, an offline controller and its
+recovery, a two-properties-per-object controller, per-device max APDU, and the Reject reason.
+44 of them fail against the code before this change; the other 15 pin down behaviour that
+already worked, such as plain routed reads, so it cannot regress.
+
+One trade-off: a broadcast scan of a small, fast site with the default 3 s timeout now takes
+about 1.5 s instead of 1.0 s, because the scan has to wait out the quiet period. Raise the
+timeout for sites whose devices answer slowly. A device that answers later than half the
+timeout can still be missed.
+
 ### Scan a controller by its IP address, back in the main bar (1.8.1)
 
 The directed-target box had been tucked inside the *Advanced routing* disclosure, so on a
@@ -463,7 +531,7 @@ ARCNET and MS/TP controllers are found too. A directed broadcast such as `10.0.5
 its old meaning and finds the whole subnet.
 
 **Ranges and subnets.** `192.168.1.10-20`, `192.168.1.10-192.168.1.20` and
-`192.168.1.0/24` all work, with an optional `:port`. Expansion is capped at 1,024 addresses
+`192.168.1.0/24` all work; a single address or a range takes an optional `:port`. Expansion is capped at 1,024 addresses
 so a typo cannot become a sweep of a /8.
 
 **Typos are caught, not broadcast.** A live hint under the box says what the scan is about to
@@ -1345,6 +1413,7 @@ test_modbus.py          54 assertions: codec, CRC, TCP/RTU master-slave, live py
 test_modbus_api.py      43 assertions: Modbus HTTP API end to end
 test_discovery.py       73 assertions: device-instance ranges, socket layout, live scan,
                         host-machine port busy, demo isolation, localised ipconfig
+test_ui.py              Console Device IP validator vs. server parser, run under Node
 ```
 
 Every API route is transport-agnostic. The server resolves a device reference to either an
@@ -1355,18 +1424,23 @@ touching the UI.
 ### Tests
 
 ```bash
-python test_protocol.py     # 31 passed, 0 failed
+python test_protocol.py     # 32 passed, 0 failed
 python test_mstp.py         # 24 passed, 0 failed
-python test_bbmd.py         # 19 passed, 0 failed
+python test_bbmd.py         # 23 passed, 0 failed
 python test_modbus.py       # 54 passed, 0 failed
-python test_modbus_api.py   # 43 passed, 0 failed
-python test_discovery.py    # 97 passed, 0 failed
-python test_inventory.py    # 64 passed, 0 failed
-python test_routing.py      # 32 passed, 0 failed
-python test_points.py       # 144 passed, 0 failed
+python test_modbus_api.py   # 45 passed, 0 failed
+python test_discovery.py    # 177 passed, 0 failed
+python test_inventory.py    # 70 passed, 0 failed
+python test_routing.py      # 75 passed, 0 failed
+python test_points.py       # 168 passed, 0 failed
+python test_ui.py           # 61 passed, 0 failed (needs Node; skipped without it)
 ```
 
-508 checks in total. `test_points.py` covers all nine standard point types end to end and
+729 checks in total, and CI runs every file. Every test file imports `testenv` first,
+which points the run at its own temporary data folder (`BACPRO_DATA_DIR`) and deletes it
+at exit, so the suite never reads or writes your real inventory, settings or device cache. `test_ui.py` runs the console's Device IP
+validator under Node and checks it accepts, refuses and counts exactly what the server
+does, so the hint can never promise a scan the server will not run. `test_points.py` covers all nine standard point types end to end and
 asserts the speed guarantees directly: a 3,000-object device must load in under ten
 seconds, the indexed fallback must do the same, a live sweep must overlap rather than
 serialise, and every commandable type must accept a write in under a second while AI, BI
@@ -1394,6 +1468,12 @@ through. If a test passes, an independent stack agrees with our bytes.
 
 ### API reference
 
+The API only answers on a loopback host name (`127.0.0.1`, `localhost`, `::1`) and
+refuses requests a browser marks as coming from another site (`Sec-Fetch-Site:
+cross-site`, or an `Origin` other than bacpro itself). The console, curl and scripts are
+unaffected; a web page open in the same browser cannot drive a scan or a write.
+`targets` (Device IP) is refused with 400 when the scan would run over MS/TP.
+
 | Method | Route | Purpose |
 |---|---|---|
 | GET | `/api/status` | Transport, simulator, MS/TP link state |
@@ -1401,6 +1481,7 @@ through. If a test passes, an independent stack agrees with our bytes.
 | POST | `/api/modbus/traffic/clear` | Empty the traffic buffer |
 | GET | `/api/interfaces` | Local IPv4 adapters, netmasks and directed broadcast addresses |
 | GET | `/api/discover` | Who-Is scan (`transport`, `timeout`, `targets`, `instances`, `iface`) |
+| POST | `/api/scan/start` | Two-phase scan job, JSON body (same fields); poll `/api/scan/status?id=` |
 | GET | `/api/device` | Full object inventory for one device |
 | GET | `/api/read` | Read one property |
 | GET | `/api/priority` | Read a point's 16-slot priority array |
@@ -1438,7 +1519,10 @@ Another program holds UDP 47808 or TCP 5001. Close other BACnet tools, or start 
 
 **Values don't update**
 Live polling is on by default; check the **LIVE** pill in the points toolbar. If a device is
-slow, increase the Who-Is timeout and re-scan — some controllers drop reads while busy.
+slow, increase the Who-Is timeout and re-scan — some controllers drop reads while busy. If the
+status bar reads **Not answering · last values**, the controller has stopped replying. The
+table keeps its last values, and each poll sends one cheap probe until the controller
+answers again.
 
 **Write returns "write access denied"**
 The point is an input (AI/BI/MSI), the device is in a locked/handoff state, or your BACnet

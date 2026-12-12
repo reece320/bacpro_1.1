@@ -7,6 +7,7 @@ agreeing with our own slave.
 """
 from __future__ import annotations
 
+import testenv  # noqa: F401  (first: a private data folder for this run)
 import struct
 import sys
 import time

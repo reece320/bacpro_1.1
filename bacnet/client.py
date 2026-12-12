@@ -6,6 +6,7 @@ pool without racing on recvfrom().
 """
 from __future__ import annotations
 
+import functools
 import logging
 import os
 import queue
@@ -369,6 +370,38 @@ class BacnetTimeout(BacnetError):
     pass
 
 
+# Receive buffer for the sockets that collect I-Am replies.  A Who-Is on a
+# large site makes hundreds of controllers answer within the same few tens of
+# milliseconds; the default buffer (208 KB on Linux, far less on Windows) drops
+# the overflow.  250 controllers answering together came back as 242-247 found
+# in six runs out of seven with the default, and 250 every time with 4 MB.
+RECV_BUFFER = 4 * 1024 * 1024
+
+
+def _grow_receive_buffer(sock, size: int = RECV_BUFFER) -> None:
+    """Best effort: the OS may cap the value (Linux rmem_max), never fail."""
+    for value in (size, size // 4):
+        try:
+            sock.setsockopt(socket.SOL_SOCKET, socket.SO_RCVBUF, value)
+            return
+        except (OSError, ValueError):
+            continue
+
+
+def _one_who_is_at_a_time(method):
+    """Serialise Who-Is calls on one client.
+
+    Each call clears the shared I-Am list and then reads it back, so two
+    overlapping scans (a second browser tab, an API caller) would empty or
+    swap each other's results.  The second caller waits instead.
+    """
+    @functools.wraps(method)
+    def wrapper(self, *args, **kwargs):
+        with self._who_is_lock:
+            return method(self, *args, **kwargs)
+    return wrapper
+
+
 class BacnetClient:
     def __init__(self, port: int = DEFAULT_PORT, timeout: float = 4.0,
                  demo_target: bool = True, local_ip: str = ""):
@@ -395,6 +428,10 @@ class BacnetClient:
         self._pending_lock = threading.Lock()
         self._iams: list[dict] = []
         self._iam_lock = threading.Lock()
+        self._who_is_lock = threading.Lock()
+        # {"sent", "failed", "error"} for the most recent Who-Is, so a caller
+        # can report datagrams the OS refused instead of reporting "no devices".
+        self.last_who_is: Optional[dict] = None
         # What we learned about how to *reach* a device, keyed on the address it
         # answered from.  A device behind a BACnet router answers Who-Is with a
         # source-network/source-address in the NPCI; a plain unicast back to the
@@ -520,6 +557,7 @@ class BacnetClient:
         # both would look broken.  A clean EADDRINUSE is far more useful: we fall
         # back to an ephemeral port and tell the operator why discovery is quiet.
         sock.setsockopt(socket.SOL_SOCKET, socket.SO_BROADCAST, 1)
+        _grow_receive_buffer(sock)
         bound = port
         # A previous receiver can take a moment to disappear after close() (its
         # reader thread has to leave recvfrom() first).  Retry briefly before
@@ -558,6 +596,9 @@ class BacnetClient:
             return None
         sock = socket.socket(socket.AF_INET, socket.SOCK_DGRAM)
         sock.setsockopt(socket.SOL_SOCKET, socket.SO_BROADCAST, 1)
+        # A device answers a Who-Is to the port it came from, so the senders
+        # take I-Am bursts too.
+        _grow_receive_buffer(sock)
         try:
             sock.bind((ip, 0))
         except OSError:
@@ -814,12 +855,13 @@ class BacnetClient:
             elif pdu_type == 0x50:
                 slot["error"] = self._parse_error(apdu)
             elif pdu_type == 0x60:
-                # The Reject-PDU carries a reason code in the octet after the
-                # PDU type.  Keeping it in the message lets the caller tell a
+                # Reject-PDU (clause 20.1.5): type, original invoke ID, reason.
+                # Keeping the reason in the message lets the caller tell a
                 # definitive "I do not implement this service" (reason 9) from
-                # a recoverable "that request was too big" (reason 7), instead
-                # of retrying both the same way.
-                reason = apdu[1] if len(apdu) > 1 else None
+                # a recoverable "that request was too big" (reason 7).  It is
+                # the *third* octet; reading the second one took the invoke ID
+                # for the reason, so the two were told apart at random.
+                reason = apdu[2] if len(apdu) > 2 else None
                 label = REJECT_REASONS.get(reason, "unknown")
                 slot["error"] = BacnetError(
                     f"Request rejected by device (reason {reason}: {label})")
@@ -1441,6 +1483,7 @@ class BacnetClient:
     # ------------------------------------------------------------------
     # Discovery
     # ------------------------------------------------------------------
+    @_one_who_is_at_a_time
     def who_is(self, targets: Optional[Iterable[tuple]] = None,
                low: Optional[int] = None, high: Optional[int] = None,
                ranges: Optional[Iterable[tuple]] = None,
@@ -1449,7 +1492,8 @@ class BacnetClient:
                auto_broadcast: bool = True,
                networks: Optional[Iterable[int]] = None,
                global_broadcast: bool = True,
-               unicast_only: bool = False) -> list[dict]:
+               unicast_only: bool = False,
+               distribute: Optional[bool] = None) -> list[dict]:
         """Send Who-Is and collect I-Am replies.
 
         ``unicast_only`` sends the Who-Is to ``targets`` and nowhere else: no
@@ -1457,6 +1501,12 @@ class BacnetClient:
         this IP" case -- a technician who knows the controller's address should
         get an answer from that controller without the whole VLAN hearing the
         request (and without waiting for a hundred other I-Ams).
+
+        ``distribute`` asks a BBMD this client is registered with (as a foreign
+        device) to distribute the Who-Is on its subnet.  It defaults to on for a
+        broadcast scan and off for ``unicast_only``.  A caller turns it on for a
+        unicast scan that found nothing directly: behind NAT or a VPN, the BBMD
+        can be the only way to reach the named address.
 
         ``ranges`` is a list of inclusive (low, high) device-instance ranges.
         Each range is sent as its own Who-Is with the optional
@@ -1479,6 +1529,8 @@ class BacnetClient:
         ARCNET bridges do not) and the operator knows the network number.
         """
         timeout = self.timeout if timeout is None else timeout
+        if distribute is None:
+            distribute = not unicast_only
         request_ranges: list[tuple[int, int]] = []
         if ranges:
             request_ranges.extend((int(lo), int(hi)) for lo, hi in ranges)
@@ -1578,14 +1630,38 @@ class BacnetClient:
         with self._iam_lock:
             self._iams.clear()
 
-        log.info("Who-Is plan: %s",
-                 ", ".join(f"{sock.getsockname()[0]}:{sock.getsockname()[1]}"
-                           f"->{dest[0]}:{dest[1]}" for sock, dest in plan))
-        foreign = getattr(self, "_foreign", None)
+        def describe(entry):
+            sock, dest = entry
+            return (f"{sock.getsockname()[0]}:{sock.getsockname()[1]}"
+                    f"->{dest[0]}:{dest[1]}")
 
-        def burst():
+        # A swept /22 is ~4,000 entries: log the shape, not every destination.
+        if len(plan) <= 16:
+            log.info("Who-Is plan: %s", ", ".join(describe(e) for e in plan))
+        else:
+            log.info("Who-Is plan: %d destinations (%d hosts), first: %s ...",
+                     len(plan), len({dest for _, dest in plan}),
+                     ", ".join(describe(e) for e in plan[:4]))
+        foreign = getattr(self, "_foreign", None)
+        stats = {"sent": 0, "failed": 0, "error": None}
+        self.last_who_is = stats
+
+        # A Device IP scan names its targets (host and port): once every one
+        # of them has answered there is nothing left to wait for.
+        def _endpoint(host, port):
+            try:
+                return (str(host), int(port))
+            except (TypeError, ValueError):
+                return (str(host), DEFAULT_PORT)
+
+        expect = ({_endpoint(dest[0], dest[1]) for dest in explicit}
+                  if unicast_only and explicit else set())
+        answered: set = set()
+
+        def burst(first: bool):
+            sent_now = 0
             for npdu in npdus:
-                if foreign and not unicast_only:
+                if foreign and distribute:
                     # A foreign device cannot broadcast on the BBMD's subnet; it
                     # asks the BBMD to distribute the Who-Is on its behalf.
                     try:
@@ -1594,48 +1670,97 @@ class BacnetClient:
                         pass
                 for sock, dest in plan:
                     host = dest[0]
+                    if (not first and unicast_only
+                            and _endpoint(host, dest[1]) in answered):
+                        # Already answered: a retry is for the hosts that have
+                        # not, and asking a /22 again in full is 4,000 frames.
+                        continue
+                    # unicast_only names devices, and 10.0.0.255 is an ordinary
+                    # host inside a /23: it gets an Original-Unicast like the rest.
                     function = (BVLC_BROADCAST
-                                if host == "255.255.255.255" or host.endswith(".255")
+                                if not unicast_only and (host == "255.255.255.255"
+                                                         or host.endswith(".255"))
                                 else BVLC_UNICAST)
+                    stats["sent"] += 1
                     try:
                         sock.sendto(self._bvlc(function, npdu), dest)
-                    except OSError:
+                    except OSError as exc:
+                        # Counted, not swallowed: a refused datagram means that
+                        # destination was never asked, which is not "no device".
+                        stats["failed"] += 1
+                        stats["error"] = f"{dest[0]}:{dest[1]}: {exc}"
                         continue
+                    sent_now += 1
+                    if sent_now % 256 == 0:
+                        # Pace a big sweep so the answers arrive spread out
+                        # instead of as one burst that overflows a buffer.
+                        time.sleep(0.002)
 
         # UDP broadcast is lossy and devices are slow to answer a cold Who-Is.
-        # Every mainstream tool repeats the request; three bursts over the
-        # timeout window is what turns "found 0" into "found 12" on a busy VLAN.
+        # Every mainstream tool repeats the request; repeated bursts over the
+        # timeout window are what turn "found 0" into "found 12" on a busy VLAN.
         #
-        # But a scan must not sit out the whole timeout once the network has
-        # gone quiet: that is what made a 5-second scan feel like a hang even
-        # when a dozen devices had already answered.  Once at least one I-Am has
-        # arrived and nothing new has come in for a short settling window, the
-        # scan ends.  The full timeout is still honoured when nothing answers,
-        # because "no reply yet" is not the same as "no devices".
-        burst()
+        # A scan must not sit out the whole timeout once the network has gone
+        # quiet, but it must not stop early either.  The rules:
+        #
+        # * "quiet" is measured from the last *new* device.  Repeat I-Ams from
+        #   the retry bursts used to reset it, so a site whose answers were
+        #   spread out always ran the full timeout.
+        # * The retry burst is always sent before a broadcast scan may finish:
+        #   it is what recovers an I-Am lost in the first storm.  It used to be
+        #   skipped whenever anything answered the first burst.
+        # * The quiet window is half the timeout (capped), so the operator's
+        #   timeout setting means something.  It used to be fixed at 0.7 s and
+        #   the scan stopped at 1.0 s even with a 6 s timeout, silently losing
+        #   every controller that answered after 1.2 s.
+        # * A Device IP scan ends as soon as every named host has answered and
+        #   the replies have settled (a router's downstream devices follow its
+        #   own I-Am).
+        # The full timeout is still honoured when nothing answers.
+        burst(True)
+        bursts = 1
         start = time.time()
         deadline = start + timeout
-        quiet = min(0.7, max(0.35, timeout / 4.0))
-        settle = min(1.0, timeout)
-        next_burst = time.time() + max(0.4, timeout / 3.0)
-        seen = 0
-        last_change = start
+        gap = max(0.4, timeout / 3.0)
+        quiet = min(4.0, max(0.35, timeout / 2.0))
+        after_burst = min(0.5, quiet)
+        target_grace = min(0.5, quiet)
+        next_burst = start + gap
+        last_burst = start
+        seen_keys: set = set()
+        processed = 0
+        last_new = start
         while time.time() < deadline:
-            time.sleep(0.05)
+            time.sleep(0.02)
             with self._iam_lock:
-                current = len(self._iams)
-            if current != seen:
-                seen = current
-                last_change = time.time()
+                fresh = self._iams[processed:]
+                processed = len(self._iams)
+            for record in fresh:
+                ident = (record.get("device_instance"), record.get("address"),
+                         record.get("port"))
+                if ident not in seen_keys:
+                    seen_keys.add(ident)
+                    last_new = time.time()
+                answered.add(_endpoint(record.get("address"), record.get("port")))
             now = time.time()
-            if seen and now - last_change >= quiet and now - start >= settle:
-                break
+            if seen_keys:
+                if expect and expect <= answered:
+                    if now - last_new >= target_grace:
+                        break
+                elif (bursts >= 2 and now - last_new >= quiet
+                      and now - last_burst >= after_burst):
+                    break
             if now >= next_burst and now < deadline - 0.15:
-                burst()
-                next_burst = now + max(0.4, timeout / 3.0)
+                burst(False)
+                bursts += 1
+                last_burst = now
+                next_burst = now + gap
 
         with self._iam_lock:
             records = list(self._iams)
+        if stats["failed"]:
+            log.warning("Who-Is: %d of %d datagrams could not be sent (last: %s)",
+                        stats["failed"], stats["sent"], stats["error"])
 
         # De-duplicate by instance + address, keep the first reply.
         unique: dict[tuple, dict] = {}

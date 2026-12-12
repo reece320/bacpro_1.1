@@ -5,7 +5,7 @@
 <meta name="viewport" content="width=device-width, initial-scale=1">
 <title>bacpro — BACnet Commissioning</title>
 <link rel="icon" href="favicon.svg">
-<link rel="stylesheet" href="styles.css?v=54">
+<link rel="stylesheet" href="styles.css?v=56">
 </head>
 <body>
 <svg width="0" height="0" style="position:absolute" aria-hidden="true">
@@ -30,6 +30,7 @@
   <symbol id="i-info" viewBox="0 0 24 24"><circle cx="12" cy="12" r="9" fill="none" stroke="currentColor" stroke-width="1.7"/><path d="M12 11v6" stroke="currentColor" stroke-width="1.9" stroke-linecap="round"/><circle cx="12" cy="7.6" r="1.15" fill="currentColor"/></symbol>
   <symbol id="i-expand" viewBox="0 0 24 24"><path d="M10 6l6 6-6 6M4 4v16" fill="none" stroke="currentColor" stroke-width="1.9" stroke-linecap="round" stroke-linejoin="round"/></symbol>
   <symbol id="i-gear" viewBox="0 0 24 24"><circle cx="12" cy="12" r="3.2" fill="none" stroke="currentColor" stroke-width="1.7"/><path d="M12 2.8v2.4M12 18.8v2.4M4.5 12H2.1M21.9 12h-2.4M6.7 6.7 5 5M19 19l-1.7-1.7M17.3 6.7 19 5M5 19l1.7-1.7" fill="none" stroke="currentColor" stroke-width="1.7" stroke-linecap="round"/></symbol>
+  <symbol id="i-menu" viewBox="0 0 24 24"><path d="M4 7h16M4 12h16M4 17h16" fill="none" stroke="currentColor" stroke-width="1.9" stroke-linecap="round"/></symbol>
 </svg>
 
 <header class="topbar">
@@ -44,6 +45,10 @@
     <span id="topbarPath" class="muted">No device selected</span>
   </div>
   <div class="topbar-right">
+    <button class="sb-mobile-btn" id="sbMobileBtn" type="button" aria-controls="sidebar"
+            aria-expanded="false" aria-label="Connection panel" title="Connection panel">
+      <svg class="ico" aria-hidden="true"><use href="#i-menu"></use></svg>
+    </button>
     <span class="transport-badge" id="transportBadge">BACnet/IP</span>
     <span class="clock" id="clock">--:--:--</span>
     <span class="conn-pill" id="connPill"><i></i><span>Connecting</span></span>
@@ -117,7 +122,7 @@
           <div class="sb-field" data-field="targets">
             <label class="field">
               <span>Device IP <em>single, range or subnet</em></span>
-              <input id="targetsInput" placeholder="192.168.1.10  or  192.168.1.10-20" autocomplete="off" spellcheck="false">
+              <input id="targetsInput" placeholder="192.168.1.10  or  192.168.1.10-20" autocomplete="off" spellcheck="false" aria-describedby="targetsNote">
             </label>
             <div class="iface-note" id="targetsNote">Leave blank to broadcast to the whole network.</div>
           </div>
@@ -314,6 +319,8 @@
     </section>
   </aside>
 
+  <div class="sb-backdrop" id="sbBackdrop" hidden></div>
+
   <button class="sb-show" id="sbShowBtn" hidden title="Show connection panel">
     <svg class="ico"><use href="#i-expand"></use></svg>
   </button>
@@ -332,6 +339,6 @@
   <span id="statusUpdated">Not scanned yet</span>
 </footer>
 
-<script src="app.js?v=61"></script>
+<script src="app.js?v=64"></script>
 </body>
 </html>

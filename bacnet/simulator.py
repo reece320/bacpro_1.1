@@ -774,11 +774,13 @@ class BacnetSimulator:
             # as a real router would.  A local request is unscoped (owner None).
             return
         if self.refuse_rpm:
-            self._send_reject(invoke, 0x0E, addr, reason=9)   # unrecognized-service
+            self._send_reject(invoke, 0x0E, addr, reason=9,   # unrecognized-service
+                              device=owner)
             return
         if self.max_props_per_object and any(
                 len(props) > self.max_props_per_object for _t, _i, props in specs):
-            self._send_reject(invoke, 0x0E, addr, reason=0)   # other
+            self._send_reject(invoke, 0x0E, addr, reason=0,   # other
+                              device=owner)
             return
         if self.silent_unknown_property:
             # Some controllers drop a request that names a property they do not
@@ -996,9 +998,15 @@ class BacnetSimulator:
         except OSError:
             pass
 
-    def _send_reject(self, invoke: int, service: int, addr, reason: int = 0):
-        """Reject-PDU (clause 20.1.5): pdu type 6, invoke id, service, reason."""
-        self._send(bytes([0x60, invoke, service, reason]), addr)
+    def _send_reject(self, invoke: int, service: int, addr, reason: int = 0,
+                     device=None):
+        """Reject-PDU (clause 20.1.5): pdu type 6, original invoke id, reason.
+
+        There is no service octet in a Reject (``service`` is accepted only so
+        existing callers keep working).  A routed device's reply carries its
+        source specifier like any other answer.
+        """
+        self._send(bytes([0x60, invoke, reason & 0xFF]), addr, device)
 
     def _send_error(self, invoke: int, obj_type: int, obj_instance: int,
                     prop: int, addr, error_class: int = 2, code: int = 32,

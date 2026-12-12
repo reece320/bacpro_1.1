@@ -40,8 +40,14 @@ log = logging.getLogger(APP_NAME)
 
 # --------------------------------------------------------------------------- paths
 def app_data_dir() -> str:
-    """Per-user writable directory for logs and the app-window profile."""
-    if sys.platform.startswith("win"):
+    """Per-user writable directory for logs and the app-window profile.
+
+    ``BACPRO_DATA_DIR`` overrides it, exactly as in server._data_dir().
+    """
+    override = os.environ.get("BACPRO_DATA_DIR")
+    if override:
+        path = override
+    elif sys.platform.startswith("win"):
         base = os.environ.get("LOCALAPPDATA") or os.environ.get("APPDATA")
         if not base:
             base = os.path.join(os.path.expanduser("~"), "AppData", "Local")

@@ -1,6 +1,7 @@
 """End-to-end test of the Modbus HTTP API and its UI-facing payloads."""
 from __future__ import annotations
 
+import testenv  # noqa: F401  (first: a private data folder for this run)
 import sys
 
 import server

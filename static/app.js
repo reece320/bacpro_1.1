@@ -89,6 +89,8 @@
     history: new Map(),      // "type:instance" -> [numbers]
     bannerDismissed: false,
     lastUpdated: null,
+    lastUpdatedLabel: "",    // clock text of the last fresh poll
+    deviceStale: false,      // the selected device stopped answering
     modbus: null,
     modbusTimer: null,
     bbmd: null,
@@ -135,9 +137,12 @@
   function toast(message, kind, ms) {
     if (!toastHost) {
       toastHost = el("div", "toasts");
+      // Toasts are the only feedback for a refused or empty scan: announce them.
+      toastHost.setAttribute("aria-live", "polite");
       document.body.appendChild(toastHost);
     }
     const node = el("div", "toast" + (kind ? " " + kind : ""), esc(message));
+    if (kind === "error") node.setAttribute("role", "alert");
     toastHost.appendChild(node);
     setTimeout(() => {
       node.style.opacity = "0";
@@ -317,10 +322,12 @@
     state.instanceQuery = instances;
     const networks = $("#networksInput") ? $("#networksInput").value.trim() : "";
     state.networksQuery = networks;
+    const targets = targetsActive() ? $("#targetsInput").value.trim() : "";
+    state.targetsQuery = targets;
     return {
       transport: state.transport,
       timeout: Number($("#timeoutSelect").value) || Number(cfg("disc_timeout")) || 3,
-      targets: $("#targetsInput").value.trim(),
+      targets,
       instances,
       networks,
       // The global broadcast is what reaches an ARCNET or MS/TP segment behind
@@ -333,28 +340,35 @@
 
   /* Explain, under the Device IP box, what the scan is about to do.  A typed
    * address changes the scan from "broadcast to the whole site" to "ask only
-   * these controllers", and that should never be a surprise. */
+   * these controllers", and that should never be a surprise.  The rules here
+   * mirror server.py (_target_chunks / _expand_target / scan_by_ip): anything
+   * this accepts the server must accept, or the operator gets a hint that
+   * says "ok" followed by a 400. */
+  const MAX_TARGET_HOSTS = 1024;
+
   function ipv4ToInt(text) {
     const parts = String(text).trim().split(".");
     if (parts.length !== 4) return null;
     let n = 0;
     for (const part of parts) {
-      if (!/^\d{1,3}$/.test(part) || Number(part) > 255) return null;
+      // No leading zeros: Python's ipaddress refuses "010.0.0.1" (octal-looking).
+      if (!/^(0|[1-9]\d{0,2})$/.test(part) || Number(part) > 255) return null;
       n = n * 256 + Number(part);
     }
     return n;
   }
 
   function describeTargets(raw) {
-    const chunks = String(raw || "").split(/[\s,;]+/).filter(Boolean);
+    const chunks = String(raw || "").replace(/\s*-\s*/g, "-").split(/[\s,;]+/).filter(Boolean);
     if (!chunks.length) return { ok: true, text: "Leave blank to broadcast to the whole network." };
-    let hosts = 0;
+    const localBroadcasts = state.broadcasts || [];
+    let requested = 0;
     let broadcast = false;
     for (const original of chunks) {
       let chunk = original;
       if ((chunk.match(/:/g) || []).length === 1 && !chunk.includes("/")) {
         const port = chunk.split(":")[1];
-        if (!/^\d{1,5}$/.test(port) || Number(port) > 65535) {
+        if (!/^\d{1,5}$/.test(port) || Number(port) < 1 || Number(port) > 65535) {
           return { ok: false, text: `'${original}' has an invalid port.` };
         }
         chunk = chunk.split(":")[0];
@@ -365,34 +379,55 @@
         if (ipv4ToInt(base) === null || !/^\d{1,2}$/.test(bits) || b > 32) {
           return { ok: false, text: `'${original}' is not a valid subnet.` };
         }
-        hosts += Math.min(1024, b >= 31 ? 2 ** (32 - b) : 2 ** (32 - b) - 2);
+        requested += b >= 31 ? 2 ** (32 - b) : 2 ** (32 - b) - 2;
       } else if (chunk.includes("-")) {
-        const [left, right] = chunk.split("-");
+        const parts = chunk.split("-");
+        const [left, right] = parts;
         const lo = ipv4ToInt(left);
-        const hi = right.includes(".")
+        const hi = parts.length !== 2 ? null : right.includes(".")
           ? ipv4ToInt(right)
           : ipv4ToInt(left.split(".").slice(0, 3).concat(right).join("."));
         if (lo === null || hi === null) {
           return { ok: false, text: `'${original}' is not a valid IP range.` };
         }
-        hosts += Math.min(1024, Math.abs(hi - lo) + 1);
+        requested += Math.abs(hi - lo) + 1;
       } else {
         if (ipv4ToInt(chunk) === null) {
           return { ok: false, text: `'${original}' is not an IP address.` };
         }
-        if (chunk.endsWith(".255")) broadcast = true;
-        hosts += 1;
+        // Only a lone address is a broadcast; x.x.0.255 inside a range is a host.
+        if (chunk.endsWith(".255") || localBroadcasts.includes(chunk)) broadcast = true;
+        requested += 1;
       }
     }
     if (broadcast) {
-      return { ok: true, text: "Directed broadcast \u2014 finds everything on that subnet." };
+      return {
+        ok: true,
+        text: "Includes a broadcast address — runs a normal scan of the whole network, not only these.",
+      };
+    }
+    if (requested > MAX_TARGET_HOSTS) {
+      return {
+        ok: true,
+        text: `Asks only the first ${MAX_TARGET_HOSTS.toLocaleString()} of ` +
+              `${requested.toLocaleString()} addresses, plus anything routed behind them.`,
+      };
     }
     return {
       ok: true,
-      text: hosts === 1
+      text: requested === 1
         ? "Asks only this address, plus anything routed behind it."
-        : `Asks only these ${Math.min(hosts, 1024)} addresses, plus anything routed behind them.`,
+        : `Asks only these ${requested} addresses, plus anything routed behind them.`,
     };
+  }
+
+  /* The customiser can hide the Device IP field.  A hidden value must not keep
+   * narrowing every scan to one controller with nothing on screen to say so. */
+  function targetsActive() {
+    // The field lives on the BACnet/IP tab; the server refuses it for MS/TP.
+    if (state.transport === "mstp") return false;
+    const wrap = $('.sb-field[data-field="targets"]');
+    return !(wrap && wrap.classList.contains("hide"));
   }
 
   function updateTargetsNote() {
@@ -404,7 +439,9 @@
     note.classList.toggle("bad", !result.ok);
     note.classList.toggle("pinned", result.ok && !!input.value.trim());
     input.classList.toggle("invalid", !result.ok);
-    return result.ok;
+    if (result.ok) input.removeAttribute("aria-invalid");
+    else input.setAttribute("aria-invalid", "true");
+    return result.ok || !targetsActive();
   }
 
   function setScanBusy(busy) {
@@ -537,7 +574,10 @@
         } else if (payload.cancelled) {
           toast("Scan cancelled \u2014 completed results kept", "info");
         } else if (!state.devices.length) {
-          toast("No BACnet devices answered the Who-Is", "error");
+          toast(state.targetsQuery
+            ? `Nothing answered at ${state.targetsQuery}. Check the address and port, ` +
+              "or clear Device IP to scan the whole network."
+            : "No BACnet devices answered the Who-Is", "error");
         } else {
           const unread = (counts.unreadable || 0) + (counts.refused || 0);
           toast(
@@ -563,12 +603,17 @@
   }
 
   async function discover() {
+    // Enter in the Device ID / Device IP boxes bypasses the disabled button;
+    // a second scan mid-flight would clear the first one's I-Am list.
+    const scanBtn = $("#scanBtn");
+    if (scanBtn && scanBtn.disabled) return;
     if (!updateTargetsNote()) {
       const input = $("#targetsInput");
       if (input) input.focus();
       toast($("#targetsNote").textContent, "error");
       return;
     }
+    setSidebarSheet(false);
     setScanBusy(true);
     setConnPill("warn", "Scanning");
     if (state.scanTimer) clearInterval(state.scanTimer);
@@ -768,12 +813,15 @@
   }
 
   async function selectDevice(device) {
+    setSidebarSheet(false);
     state.selected = {
       address: deviceAddress(device),
       instance: device.instance,
       key: deviceKey(device),
       device,
     };
+    state.deviceStale = false;
+    state.lastUpdatedLabel = "";    // never show another device's time
     state.point = null;
     state.priority = null;
     state.tab = cfg("disp_tab") === "info" ? "info" : "points";
@@ -937,14 +985,34 @@ async function loadDevice(refresh) {
       const data = await api("/api/device?" + params.toString());
       if (seq !== loadSeq) return;   // superseded by a newer request
       state.data = data;
-      recordHistory(data.objects || []);
-      state.lastUpdated = new Date();
-      $("#statusUpdated").textContent =
-        `Updated ${data.loaded_at || state.lastUpdated.toLocaleTimeString()}`;
+      // A device that stopped answering comes back in one probe with its last
+      // values, flagged stale.  Say so, and keep those repeats out of the
+      // trend history, instead of quietly showing old numbers as current.
+      const stale = !!(data.stats && data.stats.stale);
+      const deviceName = (state.selected.device && state.selected.device.name) ||
+        `Device ${state.selected.instance}`;
+      if (stale && !state.deviceStale) {
+        toast(`${deviceName} is not answering \u2014 showing last values`, "error", 4000);
+      } else if (!stale && state.deviceStale) {
+        toast(`${deviceName} is answering again`, "ok", 2000);
+      }
+      state.deviceStale = stale;
+      if (!stale) {
+        recordHistory(data.objects || []);
+        state.lastUpdated = new Date();
+        // The same clock text both ways, so "last values" matches the
+        // "Updated" time the operator saw before the device went quiet.
+        state.lastUpdatedLabel = data.loaded_at || state.lastUpdated.toLocaleTimeString();
+      }
+      $("#statusUpdated").textContent = stale
+        ? `Not answering \u00b7 last values ${state.lastUpdatedLabel || ""}`.trim()
+        : `Updated ${state.lastUpdatedLabel}`;
       renderMain();
       renderDevices();
       updateAlarmBanner();
-      if (refresh) {
+      if (refresh && stale) {
+        // Handled by the toast above; "Refreshed 300 points" would be untrue.
+      } else if (refresh) {
         const all = data.objects || [];
         const n = refreshTypes
           ? all.filter((o) => refreshTypes.includes(o.type)).length
@@ -1430,9 +1498,13 @@ async function loadDevice(refresh) {
     main.innerHTML =
       '<div class="empty"><div class="empty-mark">' + icon("building") + "</div>" +
       "<h3>No device selected</h3>" +
-      "<p>Run a Who-Is scan from the sidebar, or start the demo network to explore " +
-      "the console with a simulated building. Every read and write goes through the " +
-      "same BACnet services used on a live job.</p></div>";
+      "<p>Run a Who-Is scan from the connection panel, or start the demo network to " +
+      "explore the console with a simulated building. Every read and write goes " +
+      "through the same BACnet services used on a live job.</p>" +
+      '<button class="btn primary open-panel" type="button">' + icon("menu") +
+      " Open connection panel</button></div>";
+    const open = main.querySelector(".open-panel");
+    if (open) open.addEventListener("click", () => setSidebarSheet(true));
   }
 
   /* ---------------------------------------------------------------- points */
@@ -2040,6 +2112,8 @@ async function loadDevice(refresh) {
         address: state.selected.address,
         object_type: o.type,
         instance: o.instance,
+        // Names the controller: behind a router every device shares one IP.
+        device: state.selected.instance,
       });
       const data = await api("/api/priority?" + params.toString());
       state.priority = data.priority_array || null;
@@ -3899,6 +3973,9 @@ async function loadDevice(refresh) {
     });
 
     if (show) show.hidden = !(panel && ui.collapsed);
+    const sheetBtn = $("#sbMobileBtn");
+    if (sheetBtn) sheetBtn.hidden = !panel;
+    if (!panel) setSidebarSheet(false);
 
     $$(".sb-field", sidebar).forEach((node) => {
       const key = node.dataset.field;
@@ -3922,6 +3999,34 @@ async function loadDevice(refresh) {
     }
   }
 
+  /* Tablet portrait and phones: the connection panel is a sheet over the page,
+   * opened from the top bar.  It closes when a scan starts or a device is
+   * picked, so the result is the next thing the operator sees. */
+  const SMALL_SCREEN = window.matchMedia("(max-width: 820px)");
+
+  function setSidebarSheet(open) {
+    const shell = $(".shell");
+    const sidebar = $("#sidebar");
+    if (!shell || !sidebar) return;
+    const btn = $("#sbMobileBtn");
+    const backdrop = $("#sbBackdrop");
+    const on = !!open && SMALL_SCREEN.matches;
+    const was = shell.classList.contains("sb-mobile-open");
+    if (on === was) return;
+    shell.classList.toggle("sb-mobile-open", on);
+    if (btn) btn.setAttribute("aria-expanded", String(on));
+    if (backdrop) backdrop.hidden = !on;
+    if (on) {
+      // Land on the form, not the panel's header buttons.
+      const panel = $(".sb-panel:not([hidden]) .sb-body", sidebar);
+      const first = panel && Array.from(panel.querySelectorAll("button, input, select, textarea"))
+        .find((node) => !node.disabled && node.offsetParent !== null);
+      if (first) requestAnimationFrame(() => first.focus());
+    } else if (btn && sidebar.contains(document.activeElement)) {
+      btn.focus();
+    }
+  }
+
   function setSidebarCollapsed(collapsed) {
     uiState().collapsed = !!collapsed;
     saveUi();
@@ -3937,6 +4042,13 @@ async function loadDevice(refresh) {
     const customBtn = $("#sbCustomBtn");
 
     if (collapse) collapse.addEventListener("click", () => setSidebarCollapsed(true));
+    const sheetBtn = $("#sbMobileBtn");
+    if (sheetBtn) sheetBtn.addEventListener("click", () =>
+      setSidebarSheet(sheetBtn.getAttribute("aria-expanded") !== "true"));
+    const backdrop = $("#sbBackdrop");
+    if (backdrop) backdrop.addEventListener("click", () => setSidebarSheet(false));
+    // Rotating a tablet to landscape brings the docked sidebar back.
+    SMALL_SCREEN.addEventListener("change", () => setSidebarSheet(false));
     if (collapseMod) collapseMod.addEventListener("click", () => setSidebarCollapsed(true));
     if (show) show.addEventListener("click", () => setSidebarCollapsed(false));
 
@@ -4274,9 +4386,14 @@ async function loadDevice(refresh) {
       })
     );
     document.addEventListener("keydown", (event) => {
-      if (event.key === "Escape") closeDrawer();
-      if (event.key === "Enter" && (event.target.id === "targetsInput" ||
-                                    event.target.id === "instanceInput")) discover();
+      if (event.key === "Escape") {
+        const shell = $(".shell");
+        if (shell && shell.classList.contains("sb-mobile-open")) setSidebarSheet(false);
+        else closeDrawer();
+      }
+      if (event.key === "Enter" && !event.isComposing &&
+          (event.target.id === "targetsInput" ||
+           event.target.id === "instanceInput")) discover();
     });
   }
 

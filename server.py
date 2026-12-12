@@ -1,19 +1,24 @@
 """bacpro — local API + console for BACnet/IP and MS/TP commissioning."""
 from __future__ import annotations
 
+import ipaddress
+import itertools
 import json
 import os
+import re
 import sys
 import threading
 import time
 from concurrent.futures import ThreadPoolExecutor, as_completed
+from concurrent.futures import TimeoutError as FuturesTimeout
 from typing import Optional
+from urllib.parse import urlsplit
 
 from flask import Flask, jsonify, request, send_from_directory
 
 from bacnet import BacnetClient, BacnetSimulator, MstpClient, MstpTransport
 from bacnet import firewall, netinfo
-from bacnet.client import DEMO_PORT, BacnetTimeout
+from bacnet.client import DEMO_PORT, BacnetError, BacnetTimeout
 from bacnet.constants import (
     ANALOG_TYPES, OBJECT_SHORT, OBJECT_TYPES, PROPERTIES, SEGMENTATION,
     SYSTEM_STATUS, VALUE_TYPES, VENDORS, unit_label,
@@ -27,8 +32,16 @@ APP_VERSION = "1.8.1"
 
 
 def _data_dir() -> str:
-    """Per-user writable directory, matching run.py's app_data_dir()."""
-    if sys.platform.startswith("win"):
+    """Per-user writable directory, matching run.py's app_data_dir().
+
+    ``BACPRO_DATA_DIR`` overrides it.  The test suite sets it to a throwaway
+    folder (see testenv.py) so a test run never touches an operator's device
+    inventory, settings or cached point lists.
+    """
+    override = os.environ.get("BACPRO_DATA_DIR")
+    if override:
+        path = override
+    elif sys.platform.startswith("win"):
         base = os.environ.get("LOCALAPPDATA") or os.environ.get("APPDATA")
         if not base:
             base = os.path.join(os.path.expanduser("~"), "AppData", "Local")
@@ -65,6 +78,45 @@ def _static_dir() -> str:
 STATIC_DIR = _static_dir()
 
 app = Flask(__name__, static_folder=STATIC_DIR, static_url_path="")
+
+
+_LOOPBACK_NAMES = {"127.0.0.1", "localhost", "::1"}
+
+
+@app.before_request
+def refuse_forged_requests():
+    """Serve the local console only, never a request another web page forged.
+
+    bacpro listens on loopback, but any page open in the technician's browser
+    can still aim requests at 127.0.0.1:5001 -- a scan, a write to a live
+    controller.  Two checks stop that:
+
+    * Host must be a loopback name.  A DNS-rebinding page reaches this server
+      under its own hostname and fails here.
+    * An /api/ request may not come from another site.  Browsers label those
+      ``Sec-Fetch-Site: cross-site`` and send an Origin that is not this
+      server (``null`` from a sandboxed frame).  The console's own calls, a
+      typed URL, curl and scripts send neither and pass.
+    """
+    try:
+        hostname = urlsplit("//" + (request.host or "")).hostname
+    except ValueError:
+        hostname = None
+    if hostname not in _LOOPBACK_NAMES:
+        return jsonify({"error": "bacpro only answers on localhost"}), 403
+    if not request.path.startswith("/api/"):
+        return None
+    if request.headers.get("Sec-Fetch-Site") == "cross-site":
+        return jsonify({"error": "cross-site request refused"}), 403
+    origin = request.headers.get("Origin")
+    if origin is not None:
+        try:
+            same = urlsplit(origin).netloc.lower() == (request.host or "").lower()
+        except ValueError:
+            same = False
+        if origin == "null" or not same:
+            return jsonify({"error": "cross-origin request refused"}), 403
+    return None
 
 
 @app.after_request
@@ -116,15 +168,31 @@ EXECUTOR = ThreadPoolExecutor(max_workers=32)
 # time spends one full device round trip per batch, so a 3,000-point controller
 # (~94 batches) costs 94 x RTT before the first row appears -- which is exactly
 # the "loading device takes four minutes" report.  A dedicated pool overlaps
-# those round trips, and a per-device semaphore stops one controller from being
-# flooded by its own walk (or by a poll racing the walk).
+# those round trips, and a per-address semaphore stops one controller (or one
+# router and everything behind it) from being flooded by its own walk.
 BATCH_POOL = ThreadPoolExecutor(max_workers=32, thread_name_prefix="batch")
+
+# Single ReadProperty requests -- the fallback for a device without RPM.  This
+# pool only ever runs leaf work: nothing in it waits on another task.  That is
+# the whole point.  The fallback used to be submitted to EXECUTOR from code that
+# was itself running in EXECUTOR, so a site with ~32 controllers that answered
+# Who-Is but ignored reads filled every thread with a caller waiting on work
+# queued behind it.  The pool deadlocked for good and every later scan reported
+# every device unreadable until the app was restarted.
+READ_POOL = ThreadPoolExecutor(max_workers=32, thread_name_prefix="read")
+
 DEVICE_CONCURRENCY = 8
 _DEVICE_SEMS: dict[str, threading.Semaphore] = {}
 _DEVICE_SEMS_GUARD = threading.Lock()
 
 
 def _device_sem(key: str) -> threading.Semaphore:
+    """Concurrency limit for one *address* (a controller, or a router).
+
+    Keyed by address, not by device: every controller behind a BACnet router
+    shares that router's buffers, so eight requests in flight is the honest
+    limit for all of them together.
+    """
     with _DEVICE_SEMS_GUARD:
         sem = _DEVICE_SEMS.get(key)
         if sem is None:
@@ -133,21 +201,84 @@ def _device_sem(key: str) -> threading.Semaphore:
         return sem
 
 
-def _parallel_read_many(address, groups, key: str, device=None) -> dict:
+class DeviceSilent(Exception):
+    """The device stopped answering part-way through a sweep.
+
+    Raised instead of returning a half-filled result, so a walk is not cached
+    with missing names and a poll can say "showing last values" rather than
+    paying a timeout for every remaining batch.  ``partial`` carries whatever
+    did come back.
+    """
+
+    def __init__(self, key: str, partial=None):
+        super().__init__(f"{key} stopped answering")
+        self.key = key
+        self.partial = partial or {}
+
+
+# ---------------------------------------------------------------------------
+# Liveness
+#
+# A device that has gone quiet (powered down, rebooting, unplugged) must cost
+# one timeout per poll, not one per batch.  A 300-point controller that went
+# offline after it was loaded used to make the next poll take 142 seconds and
+# send ~4,000 requests: every batch retried, halved, then fell back to a single
+# read per property.  The rule here is deliberately conservative so that a
+# busy controller is never written off: silence needs at least two timed-out
+# datagrams *and* two seconds with nothing at all heard from the device.  A
+# reply of any kind -- data, an Error, a Reject -- is proof of life.
+# ---------------------------------------------------------------------------
+SILENT_AFTER = 2
+SILENT_SECONDS = 2.0
+_LIVENESS: dict[str, dict] = {}
+_LIVENESS_GUARD = threading.Lock()
+
+
+def _heard(key: str) -> None:
+    with _LIVENESS_GUARD:
+        _LIVENESS[key] = {"misses": 0, "heard": time.time()}
+
+
+def _missed(key: str, count: int = 1) -> None:
+    with _LIVENESS_GUARD:
+        entry = _LIVENESS.setdefault(key, {"misses": 0, "heard": 0.0})
+        entry["misses"] += max(1, count)
+
+
+def device_silent(key: str) -> bool:
+    """Has this device stopped answering?  See the liveness note above."""
+    with _LIVENESS_GUARD:
+        entry = _LIVENESS.get(key)
+        if not entry:
+            return False
+        return (entry["misses"] >= SILENT_AFTER
+                and time.time() - entry["heard"] >= SILENT_SECONDS)
+
+
+def _parallel_read_many(address, groups, key: str, device=None,
+                        probe: bool = True) -> dict:
     """Run independent RPM spec-groups concurrently and merge the results.
 
     ``groups`` is a list of ``read_many`` spec lists.  Each group becomes one
-    request; up to ``DEVICE_CONCURRENCY`` of them are in flight per device.
+    request; up to ``DEVICE_CONCURRENCY`` of them are in flight per address.
     Partial results are kept: a single lost datagram must not throw away the
-    rest of a controller's object list.
+    rest of a controller's object list.  ``key`` is the device key (see
+    ``_dev_key``).  ``probe=False`` skips the serial first request when the
+    caller has just sent one itself.
+
+    Raises ``DeviceSilent`` when the device stops answering: the remaining
+    groups are skipped instead of each paying a timeout.
     """
     groups = [g for g in groups if g]
     if not groups:
         return {}
     if len(groups) == 1:
-        return read_many(address, groups[0], device=device)
+        data = read_many(address, groups[0], device=device)
+        if not data and device_silent(key):
+            raise DeviceSilent(key)
+        return data
 
-    sem = _device_sem(key)
+    sem = _device_sem(_addr_key(address))
     errors: list[Exception] = []
     merged: dict = {}
 
@@ -155,19 +286,29 @@ def _parallel_read_many(address, groups, key: str, device=None) -> dict:
     # the halving path learns the real limit here -- once -- instead of every
     # concurrent group paying the same reject-and-halve.  On a 3,000-point
     # controller that is the difference between one wasted request and dozens.
-    remaining = groups[1:]
-    try:
-        merged.update(read_many(address, groups[0], device=device))
-    except Exception as exc:  # noqa: BLE001 - the probe is best-effort
-        errors.append(exc)
-    width = max((len(p) for _, _, p in groups[0]), default=1)
-    learned = LEARNED_BATCH.get(f"{key}|{width}")
-    if learned and learned < len(groups[0]):
+    remaining = list(groups)
+    if probe:
+        first = remaining.pop(0)
+        try:
+            merged.update(read_many(address, first, device=device))
+        except Exception as exc:  # noqa: BLE001 - the probe is best-effort
+            errors.append(exc)
+        if not merged and device_silent(key):
+            raise DeviceSilent(key)
+    width = _effective_width(key, max((len(p) for _, _, p in remaining[0]),
+                                      default=1)) if remaining else 1
+    learned = _learned_size(f"{key}|{width}")
+    if learned and remaining and learned < len(remaining[0]):
         flat = [spec for group in remaining for spec in group]
         remaining = [flat[i:i + learned] for i in range(0, len(flat), learned)]
 
+    skipped = {"n": 0}
+
     def work(group):
         with sem:
+            if device_silent(key):
+                skipped["n"] += 1
+                return {}
             return read_many(address, group, device=device)
 
     futures = [BATCH_POOL.submit(work, group) for group in remaining]
@@ -176,6 +317,8 @@ def _parallel_read_many(address, groups, key: str, device=None) -> dict:
             merged.update(future.result())
         except Exception as exc:  # noqa: BLE001 - keep the batches that worked
             errors.append(exc)
+    if device_silent(key) and (skipped["n"] or not merged):
+        raise DeviceSilent(key, merged)
     if not merged and errors:
         raise errors[0]
     return merged
@@ -186,38 +329,124 @@ def _read_indexed_parallel(address, inst: int, prop: int, indices, batch_size: i
     """Read many array indices of one property concurrently.
 
     Used for the object list.  The result is keyed by array index, not by
-    object, because every batch addresses the same Device object.
+    object, because every batch addresses the same Device object.  Raises
+    ``DeviceSilent`` if the device stops answering, so a walk never caches an
+    object list with holes in it.
     """
     indices = list(indices)
     if not indices:
         return {}
-    sem = _device_sem(key)
+    sem = _device_sem(_addr_key(address))
+    if device is None:
+        device = inst
+    dev = _dev_key(address, device)
 
     def work(chunk):
         with sem:
+            if device_silent(dev):
+                raise DeviceSilent(dev)
             return read_props(address, 8, inst,
                               [(prop, index) for index in chunk], timeout=None,
                               device=device)
 
     out: dict = {}
+    silent = False
     futures = [BATCH_POOL.submit(work, chunk)
                for chunk in _batches(indices, batch_size)]
     for future in as_completed(futures):
         try:
             values = future.result()
+        except DeviceSilent:
+            silent = True
+            continue
         except Exception:  # noqa: BLE001 - a lost batch is a gap, not a failure
             continue
         for (pid, index), value in values.items():
             if pid == prop:
                 out[index] = value
+    if silent or (device_silent(dev) and len(out) < len(indices)):
+        raise DeviceSilent(dev, out)
     return out
-
 
 # Largest RPM spec count a device has actually accepted, learned when a
 # request is rejected and the halves succeed.  Without this, a controller with
 # a small APDU pays a reject-and-halve on *every* batch of every walk: on a
 # 2,000-point device that is ~60 batches x 3 doomed requests per poll.
+#
+# Keyed per device ("<kind>:<addr>/<instance>|<width>"), never per address: the
+# controllers behind one router are different products, and the smallest limit
+# any of them reported used to apply to all of them.  Entries expire after an
+# hour so a value learned under bad conditions -- or carried in a disk cache
+# from an older build -- cannot slow a controller down for a week.
 LEARNED_BATCH: dict = {}             # "<device>|<width>" -> max specs that worked
+LEARNED_AT: dict = {}                # same keys -> when it was learned
+LEARN_TTL = 3600.0
+
+# Most properties per object a device accepts in one RPM request.  Plenty of
+# controllers implement RPM but reject a request asking for more than two or
+# three properties of the same object.  Narrowing the request is the fix; the
+# old code halved the *object* count instead, ran out of halves and demoted the
+# device to single reads for the whole session (an 8 s open, 3,000 requests per
+# poll, on a device that answers a narrow RPM in 0.4 s).
+LEARNED_WIDTH: dict = {}             # "<device>" -> max properties per object
+
+# Max-APDU-Length-Accepted per device, from its I-Am or its Device object.  The
+# I-Am list in the client is cleared by every Who-Is and only knows addresses,
+# so it could not size requests for a routed device or after a rescan.
+MAX_APDU: dict = {}                  # "<device>" -> octets
+
+
+def _set_learned(lkey: str, size: int) -> None:
+    LEARNED_BATCH[lkey] = int(size)
+    LEARNED_AT[lkey] = time.time()
+
+
+def _learned_size(lkey: str):
+    """The learned batch for ``"<device>|<width>"``, or None (expired/unknown)."""
+    size = LEARNED_BATCH.get(lkey)
+    if size is None:
+        return None
+    at = LEARNED_AT.setdefault(lkey, time.time())
+    if time.time() - at > LEARN_TTL:
+        LEARNED_BATCH.pop(lkey, None)
+        LEARNED_AT.pop(lkey, None)
+        return None
+    return size
+
+
+def _effective_width(key: str, width: int) -> int:
+    """Properties per object a request will actually carry for this device."""
+    limit = LEARNED_WIDTH.get(key)
+    return min(width, limit) if limit else width
+
+
+def _learn_width(key: str, width: int) -> None:
+    """Remember that this device needs requests of at most ``width`` properties
+    per object, and drop batch sizes learned for wider requests: those were
+    learned from rejects that were about width, not about size."""
+    width = max(1, int(width))
+    if LEARNED_WIDTH.get(key, width + 1) <= width:
+        return
+    LEARNED_WIDTH[key] = width
+    prefix = key + "|"
+    for lkey in [k for k in LEARNED_BATCH if k.startswith(prefix)]:
+        try:
+            if int(lkey[len(prefix):]) > width:
+                LEARNED_BATCH.pop(lkey, None)
+                LEARNED_AT.pop(lkey, None)
+        except ValueError:
+            continue
+
+
+def _note_max_apdu(key: str, value) -> None:
+    """Record a device's max APDU.  Values under 50 octets are not legal BACnet
+    (the minimum is 50) and are ignored rather than trusted."""
+    try:
+        value = int(value)
+    except (TypeError, ValueError):
+        return
+    if 50 <= value <= 65535:
+        MAX_APDU[key] = value
 
 # Approximate encoded size of one property in a ReadPropertyMultiple *reply*.
 # The reply is what has to fit in the device's APDU, and the cost varies hugely
@@ -242,7 +471,7 @@ def _prop_cost(prop) -> int:
     return _PROP_COST.get(pid, _DEFAULT_PROP_COST)
 
 
-def _apdu_batch_size(address, props, cap: int = 64) -> int:
+def _apdu_batch_size(address, props, cap: int = 64, device=None) -> int:
     """Objects per ReadPropertyMultiple request, sized to the device's APDU.
 
     ``props`` is the property list every object in the request asks for (an int
@@ -260,33 +489,48 @@ def _apdu_batch_size(address, props, cap: int = 64) -> int:
     if isinstance(props, int):
         props = [None] * max(1, props)
     props = list(props) or [None]
-    width = len(props)
 
     # BACnet/IP Annex J mandates 1476 bytes, so that is the honest default for
     # a device we have not discovered (loading by address never sees an I-Am).
-    # MS/TP and the smaller B-ASC boxes advertise less and will say so with a
-    # Reject, which the halving path turns into a learned size.
+    # MS/TP and the smaller B-ASC boxes advertise less; once we have heard the
+    # device say so (I-Am or its Device object) the batch is sized to fit.
     try:
         kind, addr = resolve_address(address)
     except Exception:  # noqa: BLE001
         kind, addr = "ip", ""
-    max_apdu = 480 if kind == "mstp" else 1476
-    if kind == "ip":
+    try:
+        key = _dev_key(address, device)
+    except Exception:  # noqa: BLE001
+        key = f"{kind}:{addr}"
+    max_apdu = MAX_APDU.get(key)
+    if max_apdu is None and kind == "ip":
         try:
             for iam in ip_client.iams():
-                if iam.get("address") == addr[0] and iam.get("port") == addr[1]:
-                    max_apdu = int(iam.get("max_apdu") or 1476)
-                    break
+                if iam.get("address") != addr[0] or iam.get("port") != addr[1]:
+                    continue
+                if device is not None and iam.get("device_instance") != device:
+                    continue
+                value = int(iam.get("max_apdu") or 0)
+                if value >= 50:
+                    max_apdu = value
+                break
         except Exception:  # noqa: BLE001 - fall back to the default
             pass
+    if max_apdu is None:
+        max_apdu = 480 if kind == "mstp" else 1476
 
-    per_object = 12 + sum(_prop_cost(p) for p in props)   # 12 = object id + framing
-    size = (max(480, max_apdu) - 32) // per_object
+    # A device that takes only a few properties per object gets its request in
+    # passes; size each pass from its widest (most expensive) properties.
+    width = _effective_width(key, len(props))
+    costs = sorted((_prop_cost(p) for p in props), reverse=True)[:width]
+    per_object = 12 + sum(costs)                       # 12 = object id + framing
+    size = (max_apdu - 32) // per_object
 
-    learned = LEARNED_BATCH.get(f"{kind}:{addr}|{width}")
+    learned = _learned_size(f"{key}|{width}")
     if learned:
         size = min(size, learned)
-    return max(4, min(cap, size))
+    floor = 4 if max_apdu >= 480 else 1
+    return max(floor, min(cap, size))
 
 # One object-list walk per device at a time.  The console polls /api/device
 # every few seconds; on a large controller the first walk can still be running
@@ -327,6 +571,15 @@ MSTP = {
 # ---------------------------------------------------------------------------
 def mstp_connected() -> bool:
     return bool(MSTP["connected"] and MSTP["transport"])
+
+
+def scan_uses_mstp(transport: str) -> bool:
+    """Whether a scan with this transport setting runs over MS/TP."""
+    return transport == "mstp" or (transport == "auto" and mstp_connected())
+
+
+MSTP_TARGETS_ERROR = ("Device IP applies to BACnet/IP scans, but this scan would run "
+                      "over MS/TP. Clear Device IP, or scan with transport=ip.")
 
 
 def resolve_address(value) -> tuple:
@@ -417,6 +670,25 @@ def instance_in_ranges(instance, ranges) -> bool:
 
 
 MAX_TARGET_HOSTS = 1024
+BACNET_PORT = 47808
+
+
+def _target_chunks(raw: str) -> list[str]:
+    """Split the Device IP box exactly the way the console does.
+
+    Commas, semicolons and any whitespace separate entries (a list pasted from
+    a spreadsheet arrives tab-separated), and spaces around a range dash are
+    dropped so ``10.0.0.1 - 10.0.0.5`` is one range rather than three entries.
+    """
+    text = re.sub(r"\s*-\s*", "-", raw or "")
+    return [chunk for chunk in re.split(r"[\s,;]+", text) if chunk]
+
+
+def _target_port(raw: str) -> int:
+    port = int(raw)
+    if not 1 <= port <= 65535:
+        raise ValueError(f"port {port} is out of range")
+    return port
 
 
 def _expand_target(chunk: str) -> list[tuple[str, int]]:
@@ -425,42 +697,39 @@ def _expand_target(chunk: str) -> list[tuple[str, int]]:
     Accepts ``192.168.1.10``, ``192.168.1.10:47809``, a last-octet range
     ``192.168.1.10-20``, a full range ``192.168.1.10-192.168.1.20`` and a CIDR
     block ``192.168.1.0/24``.  A range or block is capped so a typo cannot turn
-    into a sweep of a /8.
+    into a sweep of a /8.  IPv4 only: every bacpro socket is AF_INET, so an
+    IPv6 target could never be sent.
     """
-    import ipaddress
-
     chunk = chunk.strip()
-    port = 47808
+    port = BACNET_PORT
     # A port suffix only makes sense on a single host or a range.
     if chunk.count(":") == 1 and "/" not in chunk:
         chunk, raw_port = chunk.rsplit(":", 1)
-        port = int(raw_port)
+        port = _target_port(raw_port)
     if "/" in chunk:
-        net = ipaddress.ip_network(chunk, strict=False)
-        hosts = list(net.hosts()) or [net.network_address]
-        return [(str(h), port) for h in hosts[:MAX_TARGET_HOSTS]]
+        net = ipaddress.IPv4Network(chunk, strict=False)
+        # hosts() is lazy -- keep it that way.  list() of a /8 is 16 million
+        # objects, and of a /0 exhausts memory before the cap is ever applied.
+        hosts = (list(itertools.islice(net.hosts(), MAX_TARGET_HOSTS))
+                 or [net.network_address])
+        return [(str(h), port) for h in hosts]
     if "-" in chunk:
-        left, right = (part.strip() for part in chunk.split("-", 1))
-        first = ipaddress.ip_address(left)
+        left, right = chunk.split("-", 1)
+        first = ipaddress.IPv4Address(left)
         if "." in right:
-            last = ipaddress.ip_address(right)
+            last = ipaddress.IPv4Address(right)
         else:
-            octets = left.split(".")
-            last = ipaddress.ip_address(".".join(octets[:3] + [right]))
+            last = ipaddress.IPv4Address(".".join(left.split(".")[:3] + [right]))
         lo, hi = sorted((int(first), int(last)))
         hi = min(hi, lo + MAX_TARGET_HOSTS - 1)
-        return [(str(ipaddress.ip_address(n)), port) for n in range(lo, hi + 1)]
-    host, port = parse_address(f"{chunk}:{port}")
-    ipaddress.ip_address(host)          # reject typos rather than send to them
-    return [(host, port)]
+        return [(str(ipaddress.IPv4Address(n)), port) for n in range(lo, hi + 1)]
+    host = ipaddress.IPv4Address(chunk)     # reject typos rather than send to them
+    return [(str(host), port)]
 
 
 def parse_targets(raw: str) -> list[tuple[str, int]]:
     targets: list[tuple[str, int]] = []
-    for chunk in (raw or "").replace(";", ",").replace(" ", ",").split(","):
-        chunk = chunk.strip()
-        if not chunk:
-            continue
+    for chunk in _target_chunks(raw):
         try:
             expanded = _expand_target(chunk)
         except ValueError:
@@ -476,15 +745,21 @@ def parse_targets(raw: str) -> list[tuple[str, int]]:
 def bad_targets(raw: str) -> list[str]:
     """The typed targets that are not an address, range or block."""
     bad = []
-    for chunk in (raw or "").replace(";", ",").replace(" ", ",").split(","):
-        chunk = chunk.strip()
-        if not chunk:
-            continue
+    for chunk in _target_chunks(raw):
         try:
             _expand_target(chunk)
         except ValueError:
             bad.append(chunk)
     return bad
+
+
+def targets_error(raw: str) -> Optional[str]:
+    """The message for a Device IP box that must not be scanned, else None."""
+    typos = bad_targets(raw)
+    if not typos:
+        return None
+    return (f"'{typos[0]}' is not an IP address. Use 192.168.1.10, "
+            "192.168.1.10-20 or 192.168.1.0/24.")
 
 
 def _is_broadcast_target(host: str) -> bool:
@@ -496,27 +771,56 @@ def targeted_by_ip(targets) -> bool:
 
     A directed broadcast (``10.0.5.255``) is still a broadcast: it should find
     everything on that subnet.  Plain host addresses mean "only these".
+
+    This judges an already-expanded list, so it cannot tell a typed broadcast
+    from an ordinary host that ends in .255 (10.0.0.255 inside 10.0.0.0/23).
+    When the typed text is available, use ``scan_by_ip`` instead.
     """
     return bool(targets) and not any(_is_broadcast_target(h) for h, _ in targets)
 
 
-def filter_to_targets(found, targets):
+def _typed_broadcast(chunk: str, local_broadcasts) -> bool:
+    """A single typed address that names a broadcast domain, not a device.
+
+    Only a lone address can be a broadcast.  An address produced by expanding a
+    range or block is a device: 10.0.0.255 is an ordinary host in 10.0.0.0/23.
+    A local subnet's real broadcast (192.168.1.127 on a /25) counts even though
+    it does not end in .255.
+    """
+    host = chunk.split(":", 1)[0]
+    if "-" in host or "/" in host:
+        return False
+    return _is_broadcast_target(host) or host in local_broadcasts
+
+
+def scan_by_ip(raw: str, targets) -> bool:
+    """True when the typed Device IP text names devices, not broadcast domains."""
+    if not targets:
+        return False
+    local = set(netinfo.directed_broadcasts())
+    return not any(_typed_broadcast(chunk, local) for chunk in _target_chunks(raw))
+
+
+def filter_to_targets(found, targets, by_ip: Optional[bool] = None):
     """Keep only the I-Ams that came from one of the named addresses.
 
     A device behind a router at a named IP answers from the router's address,
-    so ARCNET and MS/TP controllers behind that router are kept as well.
+    so ARCNET and MS/TP controllers behind that router are kept as well.  A
+    bare address accepts a reply from any source port; an explicit ``:port``
+    must match.  Typing both forms of one host keeps both.
     """
-    if not targeted_by_ip(targets):
+    if by_ip is None:
+        by_ip = targeted_by_ip(targets)
+    if not by_ip:
         return found
-    hosts = {h for h, _ in targets}
-    exact = {(h, p) for h, p in targets if p != 47808}
+    wanted = set(targets)
+    any_port = {h for h, p in targets if p == BACNET_PORT}
     kept = []
     for iam in found:
         raw = iam.get("address")
         host = raw[0] if isinstance(raw, (tuple, list)) else raw
-        port = iam.get("port", 47808)
-        if host in hosts and (not exact or (host, port) in exact
-                              or not any(h == host for h, _ in exact)):
+        port = iam.get("port", BACNET_PORT)
+        if host in any_port or (host, port) in wanted:
             kept.append(iam)
     return kept
 
@@ -571,6 +875,18 @@ def _rpm_failed(key: str, exc: Exception) -> bool:
 
 def _rpm_ok(key: str) -> None:
     RPM_STRIKES.pop(key, None)
+    RPM_WORKS.add(key)
+
+
+# Devices that have answered at least one ReadPropertyMultiple this session.
+RPM_WORKS: set = set()
+
+
+def _answered(exc: Exception) -> bool:
+    """Does this failure prove the device is alive (it sent *something*)?"""
+    if isinstance(exc, BacnetTimeout):
+        return False
+    return isinstance(exc, BacnetError) and "send failed" not in str(exc).lower()
 
 
 def _learn_batch(key: str, specs, size: int) -> None:
@@ -579,19 +895,51 @@ def _learn_batch(key: str, specs, size: int) -> None:
     another reject-and-halve."""
     width = max((len(p) for _, _, p in specs), default=1)
     lkey = f"{key}|{width}"
-    prev = LEARNED_BATCH.get(lkey)
+    prev = _learned_size(lkey)
     if prev is None or size < prev:
-        LEARNED_BATCH[lkey] = size
+        _set_learned(lkey, max(1, int(size)))
+
+
+# The largest request (spec count, per device and width) that has actually
+# been answered.  A request no bigger than that which times out was not too big
+# for the device -- the device is simply not answering -- so it is not halved,
+# not fanned out to single reads, and nothing is "learned" from it.  Learning
+# from timeouts is what made a 15-second outage shrink a device's batch from 48
+# to 6 objects for good (and the disk cache carried it into the next week).
+_GOOD_BATCH: dict = {}
+
+
+def _note_good(key: str, specs) -> None:
+    width = max((len(p) for _, _, p in specs), default=1)
+    lkey = f"{key}|{width}"
+    if len(specs) > _GOOD_BATCH.get(lkey, 0):
+        _GOOD_BATCH[lkey] = len(specs)
 
 
 def _halve_and_retry(address, specs, timeout, out, key, size=None,
-                     device=None) -> dict:
-    """Split an over-large RPM request in half and read both halves."""
+                     device=None, learn: bool = True, deadline=None) -> dict:
+    """Split an over-large RPM request in half and read both halves.
+
+    ``learn=False`` is the timeout case: a dropped reply *may* have been too
+    big, but only the halves answering proves it.  Nothing is learned unless
+    they do, and the second half is skipped if the device has gone silent.
+    """
     half = len(specs) // 2
-    _learn_batch(key, specs, size if size is not None else half)
-    out.update(read_many(address, specs[:half], timeout, device=device))
-    out.update(read_many(address, specs[half:], timeout, device=device))
+    if learn:
+        _learn_batch(key, specs, size if size is not None else half)
+    first = read_many(address, specs[:half], timeout, device=device,
+                      deadline=deadline)
+    out.update(first)
+    if not first and device_silent(key):
+        return out
+    second = read_many(address, specs[half:], timeout, device=device,
+                       deadline=deadline)
+    out.update(second)
+    if not learn and (first or second):
+        _learn_batch(key, specs, half)
     return out
+
+
 # Devices that implement RPM but reject a request asking for several properties
 # per object.  Asking for name+description+present-value+status-flags+units in
 # one request is twice as fast, but a controller that refuses the wider request
@@ -601,8 +949,28 @@ MERGED_UNSUPPORTED: set = set()
 
 
 def _addr_key(address) -> str:
+    """Key for one address: a controller, or a router and everything behind it."""
     kind, addr = resolve_address(address)
     return f"{kind}:{addr}"
+
+
+def _dev_key(address, device=None) -> str:
+    """Key for one *device*: what it supports, how fast it answers, whether it
+    is quarantined.
+
+    An address is not a device.  Every controller behind a BACnet router
+    answers from the router's IP, so keying these facts by address made one
+    B-ASC controller demote all its neighbours to single reads and one dead
+    controller quarantine every healthy one on the same router.  The format
+    matches the object-list cache key, ``"<kind>:<addr>/<instance>"``.
+    """
+    base = _addr_key(address)
+    if device is None:
+        return base
+    try:
+        return f"{base}/{int(device)}"
+    except (TypeError, ValueError):
+        return base
 
 
 def link_rpm(address, specs, timeout=4.0, device=None):
@@ -617,7 +985,7 @@ def link_rpm(address, specs, timeout=4.0, device=None):
 
 
 def read_props(address, obj_type, obj_instance, props, timeout=None,
-               device=None) -> dict:
+               device=None, budget: Optional[float] = None) -> dict:
     """Read several properties of one object, RPM first and ReadProperty second.
 
     ReadPropertyMultiple is the difference between a 3,000-point controller
@@ -629,60 +997,39 @@ def read_props(address, obj_type, obj_instance, props, timeout=None,
 
     ``timeout`` defaults to the device's adaptive RTT-derived value: a healthy
     IP controller converges to a few hundred milliseconds, an MS/TP bus behind
-    a router keeps a much larger one.  A flat three seconds was both too slow
-    on good networks and too short on bad ones.
+    a router keeps a much larger one.  ``budget`` caps the whole call in
+    seconds, retries and fallback included -- the scan uses it so one silent
+    controller costs a bounded time instead of tying up a worker.
+
+    This is ``read_many`` for a single object, so it shares the same width
+    narrowing, liveness and fallback rules.
     """
-    kind, addr = resolve_address(address)
-    key = f"{kind}:{addr}"
-    if timeout is None:
-        timeout = inv.timeout_for(key, 1.5)
+    if device is None and obj_type == 8:
+        # The Device object's instance *is* the device: never let a read of it
+        # fall back to "whichever device last answered from this address".
+        device = obj_instance
     wanted = [p if isinstance(p, (tuple, list)) else (p, None) for p in props]
-
-    if key not in RPM_UNSUPPORTED:
-        for attempt in range(2):
-            started = time.time()
-            try:
-                result = link_rpm(address, [(obj_type, obj_instance, wanted)],
-                                  timeout=timeout * (1.0 if attempt == 0 else 1.8),
-                                  device=device)
-                entry = result.get((obj_type, obj_instance))
-                if entry is not None:
-                    _rpm_ok(key)
-                    inv.record_rtt(key, time.time() - started)
-                    values = {}
-                    for prop_id, index in wanted:
-                        prop_key = prop_id if index is None else (prop_id, index)
-                        values[prop_key] = entry["properties"].get(prop_key)
-                    return values
-                break
-            except BacnetTimeout:
-                if attempt == 1:
-                    break              # fall through, keep RPM on
-            except Exception as exc:   # noqa: BLE001 - Reject/Abort/Error
-                if _rpm_failed(key, exc):
-                    RPM_UNSUPPORTED.add(key)
-                break
-
-    # RPM is unavailable: read the properties in parallel rather than one after
-    # another.  Sequential fallback used to cost 2 s per unsupported property,
-    # which is what made a device summary take half a minute on a B-ASC box.
-    futures = {
-        EXECUTOR.submit(safe_read, address, obj_type, obj_instance, pid, index,
-                        None, 1, device): (pid, index)
-        for pid, index in wanted
-    }
+    got = read_many(address, [(obj_type, obj_instance, wanted)], timeout=timeout,
+                    device=device, budget=budget)
+    entry = got.get((obj_type, obj_instance), {})
     values = {}
-    for future in as_completed(futures):
-        pid, index = futures[future]
-        # Same key shape as the RPM path above: a plain property id when there
-        # is no array index.  Returning (pid, None) here made every caller's
-        # ``values.get(PROPERTIES["object-name"])`` miss, so a device without
-        # RPM showed every point as nameless with no value and no units.
-        values[pid if index is None else (pid, index)] = future.result()
+    for prop_id, index in wanted:
+        # A plain property id when there is no array index.  Returning
+        # (pid, None) made every caller's ``values.get(PROPERTIES["object-
+        # name"])`` miss, so a device without RPM showed every point as
+        # nameless with no value and no units.
+        prop_key = prop_id if index is None else (prop_id, index)
+        values[prop_key] = entry.get(prop_key)
     return values
 
 
-def read_many(address, specs, timeout=None, device=None) -> dict:
+def _spec_props(props):
+    for prop in props:
+        yield prop if isinstance(prop, (tuple, list)) else (prop, None)
+
+
+def read_many(address, specs, timeout=None, device=None,
+              budget: Optional[float] = None, deadline: Optional[float] = None) -> dict:
     """Read many objects in one ReadPropertyMultiple request.
 
     ``specs`` is ``[(obj_type, obj_instance, [prop, ...]), ...]``.  RPM is a
@@ -693,76 +1040,202 @@ def read_many(address, specs, timeout=None, device=None) -> dict:
 
     Returns ``{(obj_type, obj_instance): {prop_key: value}}``.  Objects the
     device did not answer are simply absent from the result.
+
+    ``budget`` (seconds) or ``deadline`` (absolute time) bounds the call.
     """
-    out = {}
+    out: dict = {}
+    specs = list(specs)
     if not specs:
         return out
-    kind, addr = resolve_address(address)
-    key = f"{kind}:{addr}"
+    if deadline is None and budget is not None:
+        deadline = time.time() + budget
+    key = _dev_key(address, device)
     if timeout is None:
         timeout = inv.timeout_for(key, 1.5)
 
+    def left():
+        return None if deadline is None else deadline - time.time()
+
     if key not in RPM_UNSUPPORTED:
-        # Retry a timed-out RPM once before degrading to single reads.  UDP
-        # loses datagrams; a single lost reply used to turn one 28-property
-        # request into 28 separate round trips, which is what made a load
-        # that started fast crawl halfway through.
+        limit = LEARNED_WIDTH.get(key)
+        if limit and any(len(p) > limit for _, _, p in specs):
+            return _read_in_passes(address, specs, limit, timeout, device,
+                                   deadline, out)
+        # Retry a timed-out RPM once before degrading.  UDP loses datagrams; a
+        # single lost reply used to turn one 28-property request into 28
+        # separate round trips.  A device already judged silent gets one try:
+        # that is the cheap "is it back?" probe a poll needs.
+        attempts = 1 if device_silent(key) else 2
         result = None
-        for attempt in range(2):
+        refused = None
+        timed_out = 0
+        for attempt in range(attempts):
+            wait = timeout * (1.0 if attempt == 0 else 1.8)
+            remaining = left()
+            if remaining is not None:
+                if remaining < 0.05:
+                    break
+                wait = min(wait, remaining)
+            started = time.time()
             try:
-                result = link_rpm(address, specs,
-                                  timeout=timeout * (1.0 if attempt == 0 else 1.8),
-                                  device=device)
+                result = link_rpm(address, specs, timeout=wait, device=device)
+                # Batch reads are most of the traffic, so they are what the
+                # adaptive timeout has to learn from.  They used not to be
+                # recorded at all, which left every device on the 1.5 s default.
+                inv.record_rtt(key, time.time() - started)
                 break
             except BacnetTimeout:
-                if attempt == 1:
-                    # Two timeouts on a wide request usually means the reply
-                    # did not fit the device's APDU and was dropped rather than
-                    # rejected.  Halving recovers the batch in two requests;
-                    # falling through to single reads would cost one round trip
-                    # per property for the whole group.
-                    if len(specs) > 8:
-                        return _halve_and_retry(address, specs, timeout, out, key,
-                                                device=device)
-                    break
+                timed_out += 1
             except Exception as exc:   # noqa: BLE001 - Reject / Abort / Error
-                # A Reject here is often just "that request was too big" (a
-                # device with a 480-byte APDU, or a spec count limit), not
-                # "RPM is unsupported".  Halve the batch and try again before
-                # condemning the device to single reads for the session.
-                if len(specs) > 4:
-                    return _halve_and_retry(address, specs, timeout, out, key,
-                                            device=device)
-                if _rpm_failed(key, exc):
-                    RPM_UNSUPPORTED.add(key)
+                refused = exc
                 break
         if result is not None:
+            _heard(key)
             _rpm_ok(key)
+            _note_good(key, specs)
             for obj_type, obj_instance, props in specs:
                 entry = result.get((obj_type, obj_instance))
                 if entry is None:
                     continue
                 values = {}
-                for prop in props:
-                    pid, index = prop if isinstance(prop, (tuple, list)) else (prop, None)
+                for pid, index in _spec_props(props):
                     prop_key = pid if index is None else (pid, index)
                     values[prop_key] = entry["properties"].get(prop_key)
                 out[(obj_type, obj_instance)] = values
             return out
+        if refused is not None:
+            if _answered(refused):
+                _heard(key)
+            return _rpm_refused(address, specs, timeout, out, key, refused,
+                                device, deadline)
 
-    futures = {}
+        # Every attempt timed out, or the budget ran out first.
+        if timed_out:
+            _missed(key, timed_out)
+        remaining = left()
+        if device_silent(key) or (remaining is not None and remaining < 0.1):
+            return out
+        width = max((len(p) for _, _, p in specs), default=1)
+        if len(specs) <= _GOOD_BATCH.get(f"{key}|{width}", 0):
+            # This device has answered a request this size before: it is not
+            # choking on the size, it is not answering.  Single reads would
+            # only multiply the timeouts.
+            return out
+        if len(specs) > 8:
+            # Two timeouts on a wide request can mean the reply did not fit the
+            # device's APDU and was dropped rather than rejected.  The halves
+            # answering is the proof; only then is a smaller size learned.
+            return _halve_and_retry(address, specs, timeout, out, key,
+                                    device=device, learn=False,
+                                    deadline=deadline)
+        fallback = _single_reads(address, specs, key, device, deadline, out)
+        if key not in RPM_WORKS and any(
+                value is not None for values in fallback.values()
+                for value in values.values()):
+            # Single reads answered straight after RPM was ignored twice: this
+            # device drops RPM silently instead of rejecting it.
+            RPM_STRIKES[key] = RPM_STRIKES.get(key, 0) + 1
+            if RPM_STRIKES[key] >= RPM_STRIKE_LIMIT:
+                RPM_UNSUPPORTED.add(key)
+        return fallback
+
+    return _single_reads(address, specs, key, device, deadline, out)
+
+
+def _rpm_refused(address, specs, timeout, out, key, exc, device, deadline) -> dict:
+    """The device answered the RPM with a Reject, Abort or Error."""
+    if _rpm_rejected(exc) and not _rpm_service_missing(exc):
+        # A Reject here is often just "that request was too big" (a 480-byte
+        # APDU, or a spec count limit), not "RPM is unsupported".  Halve the
+        # batch first...
+        if len(specs) > 4:
+            return _halve_and_retry(address, specs, timeout, out, key,
+                                    device=device, deadline=deadline)
+        # ...and when a handful of objects is still refused, the problem is
+        # the number of properties per object.  Ask for fewer at a time
+        # instead of condemning the device to single reads for the session.
+        width = max((len(p) for _, _, p in specs), default=1)
+        if width > 1:
+            _learn_width(key, (width + 1) // 2)
+            return _read_in_passes(address, specs, LEARNED_WIDTH[key], timeout,
+                                   device, deadline, out)
+    if _rpm_failed(key, exc):
+        RPM_UNSUPPORTED.add(key)
+    return _single_reads(address, specs, key, device, deadline, out)
+
+
+def _read_in_passes(address, specs, width, timeout, device, deadline, out=None) -> dict:
+    """Read ``specs`` as several RPM requests of at most ``width`` properties
+    per object, merging the answers per object.
+
+    The same object cannot simply appear twice in one request: the reply is
+    keyed by object, so it goes into a separate request per pass.
+    """
+    out = {} if out is None else out
+    width = max(1, int(width))
+    chunked = []
     for obj_type, obj_instance, props in specs:
-        for prop in props:
-            pid, index = prop if isinstance(prop, (tuple, list)) else (prop, None)
-            futures[EXECUTOR.submit(safe_read, address, obj_type, obj_instance,
-                                    pid, index, None, 1, device)] = (
-                obj_type, obj_instance, pid, index)
-    for future in as_completed(futures):
-        obj_type, obj_instance, pid, index = futures[future]
-        out.setdefault((obj_type, obj_instance), {})[
-            pid if index is None else (pid, index)] = future.result()
+        props = list(props)
+        chunked.append((obj_type, obj_instance,
+                        [props[n:n + width] for n in range(0, len(props), width)]))
+    passes = max((len(chunks) for _, _, chunks in chunked), default=0)
+    key = _dev_key(address, device)
+    for n in range(passes):
+        pass_specs = [(t, i, chunks[n]) for t, i, chunks in chunked
+                      if n < len(chunks)]
+        got = read_many(address, pass_specs, timeout, device=device,
+                        deadline=deadline)
+        for obj, values in got.items():
+            out.setdefault(obj, {}).update(values)
+        if not got and device_silent(key):
+            break
     return out
 
+
+def _single_reads(address, specs, key, device, deadline, out=None) -> dict:
+    """One ReadProperty per property, in parallel on the leaf pool."""
+    out = {} if out is None else out
+    jobs = [(t, i, pid, index) for t, i, props in specs
+            for pid, index in _spec_props(props)]
+    if not jobs:
+        return out
+    per_read = inv.timeout_for(key, 1.5)
+    retries = 1
+    if deadline is not None:
+        remaining = deadline - time.time()
+        if remaining < 0.05:
+            return out
+        per_read = min(per_read, remaining)
+        retries = 0
+
+    def store(job, value):
+        t, i, pid, index = job
+        out.setdefault((t, i), {})[pid if index is None else (pid, index)] = value
+
+    if device_silent(key):
+        # One read decides whether the device is back before fanning out.
+        first = jobs.pop(0)
+        store(first, safe_read(address, first[0], first[1], first[2], first[3],
+                               per_read, 0, device))
+        if device_silent(key):
+            return out
+
+    def one(job):
+        if device_silent(key):
+            return job, None
+        t, i, pid, index = job
+        return job, safe_read(address, t, i, pid, index, per_read, retries, device)
+
+    futures = [READ_POOL.submit(one, job) for job in jobs]
+    wait = None if deadline is None else max(0.05, deadline - time.time()) + 0.05
+    try:
+        for future in as_completed(futures, timeout=wait):
+            job, value = future.result()
+            store(job, value)
+    except FuturesTimeout:
+        for future in futures:
+            future.cancel()
+    return out
 
 def link_read(address, obj_type, instance, prop, index=None, timeout=2.0,
               device=None):
@@ -786,7 +1259,7 @@ def link_write(address, obj_type, instance, prop, value, priority=None,
     # Use the same RTT-derived timeout the reads use, with a floor that leaves
     # room for a slow MS/TP hop.
     if timeout is None:
-        timeout = max(1.0, inv.timeout_for(f"{kind}:{addr}", 1.5))
+        timeout = max(1.0, inv.timeout_for(_dev_key(address, device), 1.5))
     if kind == "mstp":
         if not mstp_connected():
             raise RuntimeError("MS/TP is not connected")
@@ -811,8 +1284,15 @@ def json_safe(value):
 
 def safe_read(address, obj_type, instance, prop, index=None, timeout=None,
               retries=1, device=None):
+    """One ReadProperty that never raises: ``None`` on any failure.
+
+    Every outcome feeds the device's liveness: a value or an Error PDU is proof
+    of life, a timeout is a miss (see ``device_silent``).
+    """
+    if device is None and obj_type == 8:
+        device = instance
     kind, addr = resolve_address(address)
-    key = f"{kind}:{addr}"
+    key = _dev_key(address, device)
     if timeout is None:
         timeout = inv.timeout_for(key, 1.5)
     started = time.time()
@@ -828,10 +1308,15 @@ def safe_read(address, obj_type, instance, prop, index=None, timeout=None,
                                             array_index=index, timeout=timeout,
                                             retries=retries, device=device)
         inv.record_rtt(key, time.time() - started)
+        _heard(key)
         return value
-    except Exception:
+    except BacnetTimeout:
+        _missed(key, max(1, int(retries) + 1))
         return None
-
+    except Exception as exc:  # noqa: BLE001 - an Error PDU still means "alive"
+        if _answered(exc):
+            _heard(key)
+        return None
 
 def _hex_mac(raw) -> Optional[str]:
     """Render a downstream MAC (bytes) as a compact hex string, or None."""
@@ -922,6 +1407,27 @@ def _unreachable_detail(address) -> str:
                 "booting.")
 
 
+# Whole-summary budget per device during a scan: two RPM attempts and, for a
+# device without RPM, the parallel single reads -- never more than this.
+SUMMARY_BUDGET = 3.5
+
+# Summary reads in flight per address.  The scan pool is wide so silent devices
+# on different IPs overlap, but a router forwarding onto a slow MS/TP trunk
+# must not be handed dozens of requests at once.
+SCAN_PER_ADDRESS = 16
+_SCAN_SLOTS: dict[str, threading.Semaphore] = {}
+_SCAN_SLOTS_GUARD = threading.Lock()
+
+
+def _scan_slot(key: str) -> threading.Semaphore:
+    with _SCAN_SLOTS_GUARD:
+        sem = _SCAN_SLOTS.get(key)
+        if sem is None:
+            sem = threading.Semaphore(SCAN_PER_ADDRESS)
+            _SCAN_SLOTS[key] = sem
+        return sem
+
+
 def read_device_summary(address, iam: dict) -> dict:
     inst = iam["device_instance"]
     props = {
@@ -946,13 +1452,23 @@ def read_device_summary(address, iam: dict) -> dict:
     # "discovery takes forever" report.  Bound the whole read and fall back to
     # what the I-Am already told us.  The inner timeout is adaptive, so a
     # healthy controller answers in tens of milliseconds.
+    #
+    # The budget is enforced *inside* the read, in this thread.  It used to be
+    # a ``result(timeout=4)`` on work submitted to the shared pool: the scan
+    # moved on, but the abandoned read kept running and queued thirteen more
+    # reads into the same pool -- the deadlock behind "every device shows
+    # unreadable until I restart".
+    dev = _dev_key(address, inst)
+    _note_max_apdu(dev, iam.get("max_apdu"))
     try:
-        read = EXECUTOR.submit(read_props, address, 8, inst,
-                               list(props.values()), None, device=inst).result(timeout=4.0)
+        with _scan_slot(_addr_key(address)):
+            read = read_props(address, 8, inst, list(props.values()), None,
+                              device=inst, budget=SUMMARY_BUDGET)
     except Exception:  # noqa: BLE001 - timeout or protocol failure
         read = {}
     values = {key: read.get(prop) for key, prop in props.items()}
     readable = any(value is not None for value in values.values())
+    _note_max_apdu(dev, values.get("max_apdu"))
 
     vendor_id = values.get("vendor_id")
     if vendor_id is None:
@@ -1003,8 +1519,8 @@ def read_device_summary(address, iam: dict) -> dict:
         "via_router": iam.get("snet") is not None,
         "status": "identified" if readable else "unreadable",
         "detail": None if readable else _unreachable_detail(address),
-        "rtt_ms": round(inv.rtt(_addr_key(address)).last * 1000)
-        if inv.rtt(_addr_key(address)).last else None,
+        "rtt_ms": round(inv.rtt(dev).last * 1000)
+        if inv.rtt(dev).last else None,
     }
 
 
@@ -1073,8 +1589,9 @@ def read_metadata_batch(address, inst: int, object_ids, with_live: bool = False,
     object_ids = list(object_ids)
     if not object_ids:
         return []
-    kind, addr = resolve_address(address)
-    key = f"{kind}:{addr}"
+    if device is None:
+        device = inst
+    key = _dev_key(address, device)
     merged = with_live and key not in MERGED_UNSUPPORTED
 
     def build(live: bool):
@@ -1084,7 +1601,7 @@ def read_metadata_batch(address, inst: int, object_ids, with_live: bool = False,
         sample = [PROPERTIES["object-name"], PROPERTIES["description"]]
         if live:
             sample += _value_props(0, key)
-        size = _apdu_batch_size(address, sample, META_BATCH)
+        size = _apdu_batch_size(address, sample, META_BATCH, device=device)
         groups = []
         for batch in _batches(object_ids, size):
             specs = []
@@ -1114,6 +1631,10 @@ def read_metadata_batch(address, inst: int, object_ids, with_live: bool = False,
         # full pass, and the rest of the walk is metadata-only.
         try:
             probe = _parallel_read_many(address, [groups[0]], key, device=device)
+        except DeviceSilent:
+            # Silence is not "the wide request was refused": do not demote the
+            # device to metadata-only walks for the rest of the session.
+            raise
         except Exception:  # noqa: BLE001 - a reject is a fallback, not a failure
             probe = {}
         if not any(values.get(PROPERTIES["object-name"])
@@ -1125,8 +1646,10 @@ def read_metadata_batch(address, inst: int, object_ids, with_live: bool = False,
         else:
             data = dict(probe)
             if len(groups) > 1:
+                # The first group was the probe: go straight to parallel for
+                # the rest instead of probing (one more serial round trip) again.
                 data.update(_parallel_read_many(address, groups[1:], key,
-                                                device=device))
+                                                device=device, probe=False))
     else:
         data = _parallel_read_many(address, groups, key, device=device)
 
@@ -1136,8 +1659,13 @@ def read_metadata_batch(address, inst: int, object_ids, with_live: bool = False,
     # keeps its smaller, correct value.
     try:
         width = len(groups[0][0][2]) if groups and groups[0] else 0
-        if width:
-            LEARNED_BATCH.setdefault(f"{key}|{width}", batch_size)
+        # Only when the request went out at that width: a device that needed
+        # narrower passes was sized for the wide request, and recording that
+        # size under the narrow width would cap every later poll at it.
+        if width and _effective_width(key, width) == width:
+            lkey = f"{key}|{width}"
+            if _learned_size(lkey) is None:
+                _set_learned(lkey, batch_size)
     except (IndexError, TypeError):
         pass
 
@@ -1210,8 +1738,7 @@ def read_live_batch(address, objects, device=None) -> list[dict]:
     objects = list(objects)
     if not objects:
         return []
-    kind, addr = resolve_address(address)
-    key = f"{kind}:{addr}"
+    key = _dev_key(address, device)
     # Size from the widest spec we will actually send (an analog object asks
     # for units as well as value and status).  Derive it from the objects
     # themselves: a synthetic sample that claims units for objects that do not
@@ -1223,7 +1750,7 @@ def read_live_batch(address, objects, device=None) -> list[dict]:
             sample = props
             break
     sample = sample or [PROPERTIES["present-value"], PROPERTIES["status-flags"]]
-    batch_size = _apdu_batch_size(address, sample, LIVE_BATCH)
+    batch_size = _apdu_batch_size(address, sample, LIVE_BATCH, device=device)
 
     groups = []
     for batch in _batches(objects, batch_size):
@@ -1240,14 +1767,27 @@ def read_live_batch(address, objects, device=None) -> list[dict]:
             specs.append((obj["type"], obj["instance"], props))
         if specs:
             groups.append(specs)
-    data = _parallel_read_many(address, groups, key, device=device) if groups else {}
-    if groups:
+    silent = False
+    try:
+        data = (_parallel_read_many(address, groups, key, device=device)
+                if groups else {})
+    except DeviceSilent as exc:
+        # The device stopped answering: one probe, not a timeout per batch.
+        # Whatever did come back is used; every other row keeps its last value
+        # (below), and ``load_device`` reports the device as not answering.
+        data = exc.partial
+        silent = True
+    if groups and not silent:
         # Record the width the specs actually used, not the sizing sample: an
         # analog object asks for units and a binary one does not, and mixing
         # the two keys made a later narrow sweep start at a size the device had
         # already rejected.
         try:
-            LEARNED_BATCH.setdefault(f"{key}|{len(groups[0][0][2])}", batch_size)
+            width = len(groups[0][0][2])
+            if _effective_width(key, width) == width:
+                lkey = f"{key}|{width}"
+                if _learned_size(lkey) is None:
+                    _set_learned(lkey, batch_size)
         except (IndexError, TypeError):
             pass
 
@@ -1258,7 +1798,7 @@ def read_live_batch(address, objects, device=None) -> list[dict]:
     # Remember it so the next poll skips it instead of paying the timeout again.
     seen: dict = {}
     answered_elsewhere = False
-    for obj in objects:
+    for obj in ([] if silent else objects):
         t = obj["type"]
         got = data.get((t, obj["instance"]), {})
         hit = got.get(PROPERTIES["present-value"]) is not None
@@ -1322,12 +1862,15 @@ def _walk_device(address, kind: str, addr: str, inst: int) -> dict:
     # whole-array read is even worth attempting.  On a small device the indexed
     # path is a single batch anyway; on a large one the whole array turns ~94
     # round trips into one.
+    # Every read here names the device.  Behind a BACnet router the address
+    # is the router's, and a read without the instance went to whichever
+    # controller had answered last -- so only that one could ever be opened.
     count = safe_read(address, 8, inst, PROPERTIES["object-list"], 0,
-                      timeout=None, retries=0)
+                      timeout=None, retries=0, device=inst)
     whole_list = None
     if isinstance(count, int) and count > 64:
         whole = safe_read(address, 8, inst, PROPERTIES["object-list"], None,
-                          timeout=None, retries=0)
+                          timeout=None, retries=0, device=inst)
         if isinstance(whole, list):
             items = [item for item in whole
                      if isinstance(item, dict) and "type" in item]
@@ -1341,7 +1884,7 @@ def _walk_device(address, kind: str, addr: str, inst: int) -> dict:
         # Some devices refuse an indexed read of the object list but return the
         # whole array happily.
         whole = safe_read(address, 8, inst, PROPERTIES["object-list"], None,
-                          timeout=None, retries=0)
+                          timeout=None, retries=0, device=inst)
         if isinstance(whole, list):
             whole_list = [item for item in whole
                           if isinstance(item, dict) and "type" in item]
@@ -1357,7 +1900,7 @@ def _walk_device(address, kind: str, addr: str, inst: int) -> dict:
     count = max(0, min(count, MAX_OBJECTS))
     truncated = reported > count
 
-    kind_key = f"{kind}:{addr}"
+    kind_key = _dev_key(address, inst)
     if whole_list is not None:
         object_ids = whole_list[:count]
     else:
@@ -1366,7 +1909,8 @@ def _walk_device(address, kind: str, addr: str, inst: int) -> dict:
         # inside read_props.
         batch_size = 32 if kind_key not in RPM_UNSUPPORTED else 64
         values = _read_indexed_parallel(address, inst, PROPERTIES["object-list"],
-                                        range(1, count + 1), batch_size, kind_key)
+                                        range(1, count + 1), batch_size, kind_key,
+                                        device=inst)
         object_ids = []
         for index in range(1, count + 1):
             value = values.get(index)
@@ -1418,25 +1962,38 @@ DEVICE_CACHE_TTL = 7 * 24 * 3600.0
 
 
 def _learned_for(key: str) -> dict:
-    """The learned RPM batch widths for one device, keyed by request width."""
-    dev = key.rsplit("/", 1)[0]
-    prefix = dev + "|"
-    return {k[len(prefix):]: v for k, v in LEARNED_BATCH.items()
-            if k.startswith(prefix)}
+    """The learned RPM batch sizes for one device, keyed by request width.
+
+    ``key`` is the device key (``"<kind>:<addr>/<instance>"``).  Batch sizes
+    used to be keyed by address, which a router shares with every controller
+    behind it.
+    """
+    prefix = key + "|"
+    out = {}
+    for lkey in list(LEARNED_BATCH):
+        if lkey.startswith(prefix):
+            size = _learned_size(lkey)
+            if size is not None:
+                out[lkey[len(prefix):]] = size
+    return out
 
 
-def _restore_learned(key: str, learned) -> None:
-    if not isinstance(learned, dict):
-        return
-    dev = key.rsplit("/", 1)[0]
-    for width, size in learned.items():
-        try:
-            width = int(width)
-            size = int(size)
-        except (TypeError, ValueError):
-            continue
-        if 1 <= width <= 64 and 1 <= size <= 1024:
-            LEARNED_BATCH[f"{dev}|{width}"] = size
+def _restore_learned(key: str, learned, max_width=None) -> None:
+    if isinstance(learned, dict):
+        for width, size in learned.items():
+            try:
+                width = int(width)
+                size = int(size)
+            except (TypeError, ValueError):
+                continue
+            if 1 <= width <= 64 and 1 <= size <= 1024:
+                _set_learned(f"{key}|{width}", size)
+    try:
+        max_width = int(max_width) if max_width is not None else None
+    except (TypeError, ValueError):
+        max_width = None
+    if max_width and 1 <= max_width <= 64:
+        _learn_width(key, max_width)
 
 
 def _device_cache_path(key: str) -> str:
@@ -1469,12 +2026,12 @@ def _load_device_cache(key: str, address, inst: int):
     # showing a stale object list.
     try:
         count = safe_read(address, 8, inst, PROPERTIES["object-list"], 0,
-                          timeout=None, retries=0)
+                          timeout=None, retries=0, device=inst)
     except Exception:  # noqa: BLE001
         return None
     if count != blob.get("count"):
         return None
-    _restore_learned(key, blob.get("learned"))
+    _restore_learned(key, blob.get("learned"), blob.get("max_width"))
     for o in objects:
         o["present_value"] = None
         o["present_value_display"] = "\u2014"
@@ -1508,6 +2065,8 @@ def _save_device_cache(key: str, meta: dict, inst: int) -> None:
             # first sweep after an app restart does not pay the reject-and-
             # halve that the previous session already discovered.
             "learned": _learned_for(key),
+            # And how many properties per object it takes in one request.
+            "max_width": LEARNED_WIDTH.get(key),
             "objects": objects,
         }
         tmp = path + ".tmp"
@@ -1548,7 +2107,9 @@ def load_device(address, inst: int, refresh: bool = False,
                 # is quarantined instead of being re-walked on every poll.  One
                 # dead controller must not cost the operator four seconds every
                 # four seconds for the rest of the session.
-                breaker_key = f"{kind}:{addr}"
+                # Per device: one dead controller behind a router used to
+                # quarantine every healthy one that shares its address.
+                breaker_key = key
                 if not inv.breaker_allows(breaker_key):
                     state = inv.breaker_state(breaker_key)
                     raise RuntimeError(
@@ -1562,6 +2123,13 @@ def load_device(address, inst: int, refresh: bool = False,
                         meta = _walk_device(address, kind, addr, inst)
                         _save_device_cache(key, meta, inst)
                         walked_now = True
+                except DeviceSilent as exc:
+                    # Nothing is cached: an object list with holes in it would
+                    # be served from disk for a week.
+                    message = (f"Device {inst} stopped answering while its points "
+                               "were being read. Press Refresh to try again.")
+                    inv.breaker_fail(breaker_key, message)
+                    raise RuntimeError(message) from exc
                 except Exception as exc:
                     inv.breaker_fail(breaker_key, str(exc))
                     raise
@@ -1590,6 +2158,10 @@ def load_device(address, inst: int, refresh: bool = False,
     # request, so sweeping again would read present-value and status-flags a
     # second time for every point -- a third of the requests on a first load,
     # and pure waste on a device without RPM where each read is a round trip.
+    # ``stale``: the device did not answer this sweep (powered down, rebooting,
+    # unplugged).  The sweep gave up after one probe and every row keeps its
+    # last value, so the console can say so instead of hanging for minutes.
+    stale = False
     if walked_now and has_live:
         live_objects = [dict(o) for o in meta["objects"]]
     elif not refresh and time.time() - meta.get("loaded_at", 0) <= fresh_window and has_live:
@@ -1606,15 +2178,19 @@ def load_device(address, inst: int, refresh: bool = False,
         for o in meta["objects"]:
             updated = fresh.get((o["type"], o["instance"]))
             live_objects.append(dict(updated) if updated else dict(o))
+        stale = device_silent(key)
         meta["objects"] = [dict(o) for o in live_objects]
-        meta["loaded_at"] = time.time()
+        if not stale:
+            meta["loaded_at"] = time.time()
     else:
         live_objects = read_live_batch(address, meta["objects"], device=inst)
+        stale = device_silent(key)
         # Keep the cache in step with what the operator is now looking at, so
         # the next poll shows the refreshed values instead of the pre-refresh
         # ones it was holding.
         meta["objects"] = [dict(o) for o in live_objects]
-        meta["loaded_at"] = time.time()
+        if not stale:
+            meta["loaded_at"] = time.time()
 
     # Flag the points the operator has written this session.  Done on the way
     # out so a poll can never clear the badge.
@@ -1638,6 +2214,7 @@ def load_device(address, inst: int, refresh: bool = False,
             "reported_count": meta.get("reported_count", len(live_objects)),
             "truncated": meta.get("truncated", False),
             "skipped_types": meta.get("skipped_types", 0),
+            "stale": stale,
         },
     }
 
@@ -1661,7 +2238,10 @@ import uuid
 
 SCANS: dict[str, dict] = {}
 _SCAN_GUARD = threading.Lock()
-SCAN_POOL = ThreadPoolExecutor(max_workers=16, thread_name_prefix="scan")
+# Wide enough that controllers which answer Who-Is but ignore reads overlap
+# instead of queueing: each costs at most SUMMARY_BUDGET, and per-address
+# traffic is still capped by SCAN_PER_ADDRESS.
+SCAN_POOL = ThreadPoolExecutor(max_workers=32, thread_name_prefix="scan")
 SCAN_KEEP = 8
 SCAN_TTL = 1800.0
 
@@ -1681,6 +2261,16 @@ def _scan_log(job: dict, kind: str, message: str, **extra):
     entry.update(extra)
     job["log"].append(entry)
     del job["log"][:-400]
+
+
+def _log_unsent(job: dict) -> None:
+    """Put datagrams the OS refused in the scan log, rather than let a refused
+    send read as "no device there"."""
+    stats = getattr(ip_client, "last_who_is", None)
+    if stats and stats.get("failed"):
+        _scan_log(job, "warn",
+                  f"{stats['failed']} of {stats['sent']} Who-Is datagrams could not be "
+                  f"sent ({stats['error']}); those destinations were never asked.")
 
 
 def _row_key(instance: int, address: str, port: int, transport: str) -> str:
@@ -1747,7 +2337,7 @@ def _presence(job: dict, params: dict) -> None:
     targets = params["targets"]
     previous = params["previous"]
 
-    if transport == "mstp" or (transport == "auto" and mstp_connected()):
+    if scan_uses_mstp(transport):
         if not mstp_connected():
             raise RuntimeError("MS/TP is not connected")
         found = MSTP["transport"].who_is(timeout=timeout)
@@ -1767,7 +2357,7 @@ def _presence(job: dict, params: dict) -> None:
         # addresses and keep only their answers.  No broadcast, no re-verify
         # sweep of every known device -- that is what makes a targeted scan
         # come back in a fraction of a second on a site with 200 controllers.
-        by_ip = targeted_by_ip(targets)
+        by_ip = params.get("by_ip", targeted_by_ip(targets))
         known = ([tuple(t) for t in inv.known_targets()]
                  if params["reverify"] and not by_ip else [])
         explicit = list(targets)
@@ -1776,19 +2366,38 @@ def _presence(job: dict, params: dict) -> None:
                 explicit.append(item)
         routed = dict(networks=params.get("networks") or None,
                       global_broadcast=params.get("global", True))
+        ip_client.last_who_is = None
         found = ip_client.who_is(targets=explicit or None, ranges=ranges,
                                  timeout=timeout, broadcasts=params["broadcasts"] or None,
                                  unicast_only=by_ip, **routed)
-        found = filter_to_targets(found, targets)
+        found = filter_to_targets(found, targets, by_ip)
         if by_ip:
             _scan_log(job, "phase",
                       f"Directed Who-Is to {len(targets)} address"
-                      + ("es" if len(targets) != 1 else ""))
+                      + ("es" if len(targets) != 1 else "")
+                      + (f" (capped at {MAX_TARGET_HOSTS:,})"
+                         if len(targets) >= MAX_TARGET_HOSTS else ""))
+        _log_unsent(job)
+        foreign = ip_client.foreign_status()
+        if by_ip and not found and foreign:
+            # Registered with a BBMD: behind NAT or a VPN it can be the only way
+            # to that subnet.  Ask it to distribute the Who-Is (what 1.8.0 always
+            # did), and still keep only the named addresses' answers.
+            _scan_log(job, "phase", f"No direct answer; asking BBMD {foreign['bbmd']} "
+                                    "to distribute the Who-Is")
+            ip_client.last_who_is = None
+            found = ip_client.who_is(targets=explicit or None, ranges=ranges,
+                                     timeout=timeout, unicast_only=True,
+                                     distribute=True, **routed)
+            found = filter_to_targets(found, targets, by_ip)
+            _log_unsent(job)
         used = "ip"
         if not found and iface and not targets:
             ip_client.set_local_ip("")
+            ip_client.last_who_is = None
             found = ip_client.who_is(targets=None, ranges=ranges, timeout=timeout,
                                      broadcasts=params["broadcasts"] or None, **routed)
+            _log_unsent(job)
         if ranges:
             found = [iam for iam in found
                      if instance_in_ranges(iam.get("device_instance"), ranges)]
@@ -2040,11 +2649,15 @@ def _scan_params(source) -> dict:
         raise ValueError(f"'{raw_ranges}' is not a device ID or range. "
                          "Use 1001 or 1001-1050.")
     raw_targets = (source.get("targets") or "").strip()
-    typos = bad_targets(raw_targets)
-    if typos:
+    problem = targets_error(raw_targets)
+    if problem:
         # A mistyped IP must not quietly become a broadcast of the whole site.
-        raise ValueError(f"'{typos[0]}' is not an IP address. Use 192.168.1.10, "
-                         "192.168.1.10-20 or 192.168.1.0/24.")
+        raise ValueError(problem)
+    targets = parse_targets(raw_targets)
+    if targets and scan_uses_mstp(source.get("transport", "auto")):
+        # An MS/TP Who-Is is a serial broadcast: the address would be ignored
+        # and the operator would get every MS/TP device instead of "only this".
+        raise ValueError(MSTP_TARGETS_ERROR)
     saved = settings.snapshot()
 
     def _flag(name, fallback):
@@ -2076,7 +2689,8 @@ def _scan_params(source) -> dict:
         "timeout": timeout,
         "transport": source.get("transport", "auto"),
         "ranges": ranges,
-        "targets": parse_targets(source.get("targets", "")),
+        "targets": targets,
+        "by_ip": scan_by_ip(raw_targets, targets),
         "iface": raw_iface or (saved.get("adapt_iface") or "").strip(),
         "broadcasts": broadcasts,
         "networks": parse_networks(raw_networks),
@@ -2087,7 +2701,7 @@ def _scan_params(source) -> dict:
     }
 
 
-@app.route("/api/scan/start", methods=["POST", "GET"])
+@app.route("/api/scan/start", methods=["POST"])
 def api_scan_start():
     source = request.get_json(silent=True) or request.args
     try:
@@ -2129,9 +2743,10 @@ def api_inventory():
     devices = []
     for instance in inv.known_instances():
         record = inv.describe(instance)
-        record["rtt"] = inv.rtt_snapshot(f"ip:{record['bindings'][-1]['address']}:"
-                                         f"{record['bindings'][-1]['port']}"
-                                         if record.get("bindings") else "")
+        binding = (record.get("bindings") or [None])[-1]
+        record["rtt"] = (inv.rtt_snapshot(_dev_key(
+            (binding["address"], binding["port"]), instance))
+            if binding and binding.get("transport", "ip") == "ip" else {})
         devices.append(record)
     return jsonify({"devices": devices, "count": len(devices),
                     "path": os.path.join(_data_dir(), "inventory.json")})
@@ -2273,7 +2888,9 @@ def api_discover():
                      "Use 1001 or 1001-1050."
         }), 400
 
-    if transport == "mstp" or (transport == "auto" and mstp_connected()):
+    if scan_uses_mstp(transport):
+        if (request.args.get("targets") or "").strip():
+            return jsonify({"error": MSTP_TARGETS_ERROR}), 400
         if not mstp_connected():
             return jsonify({"error": "MS/TP is not connected"}), 400
         try:
@@ -2287,7 +2904,13 @@ def api_discover():
                      if instance_in_ranges(iam.get("device_instance"), ranges)]
         addresses = [iam["mac"] for iam in found]
     else:
-        targets = parse_targets(request.args.get("targets", ""))
+        raw_targets = (request.args.get("targets") or "").strip()
+        problem = targets_error(raw_targets)
+        if problem:
+            # Same rule as /api/scan/start: a typo is refused, never broadcast.
+            return jsonify({"error": problem}), 400
+        targets = parse_targets(raw_targets)
+        by_ip = scan_by_ip(raw_targets, targets)
         iface = (request.args.get("iface") or saved.get("adapt_iface") or "").strip()
         if iface:
             ip_client.set_local_ip(iface)
@@ -2304,11 +2927,17 @@ def api_discover():
         routed = dict(networks=parse_networks(raw_networks),
                       global_broadcast=_flag("global", "disc_global"))
         try:
-            by_ip = targeted_by_ip(targets)
             found = ip_client.who_is(targets=targets, ranges=ranges, timeout=timeout,
                                      broadcasts=extra or None, unicast_only=by_ip,
                                      **routed)
-            found = filter_to_targets(found, targets)
+            found = filter_to_targets(found, targets, by_ip)
+            if by_ip and not found and ip_client.foreign_status():
+                # Same fallback as the scan engine: the BBMD may be the only
+                # way in, so let it distribute, then keep only the named hosts.
+                found = ip_client.who_is(targets=targets, ranges=ranges,
+                                         timeout=timeout, unicast_only=True,
+                                         distribute=True, **routed)
+                found = filter_to_targets(found, targets, by_ip)
             # If an adapter was pinned and it found nothing, the pin is more
             # likely to be wrong than the whole network is empty: the saved
             # address may belong to a previous site, or the adapter may be the
@@ -2375,8 +3004,7 @@ def api_discover():
         "devices": devices,
         "instances": [[low, high] for low, high in ranges],
         "elapsed_ms": round((time.time() - started) * 1000),
-        "transport": "mstp" if (transport == "mstp" or
-                                (transport == "auto" and mstp_connected())) else "ip",
+        "transport": "mstp" if scan_uses_mstp(transport) else "ip",
         "demo_target": bool(simulator.running and ip_client.demo_target
                                 and not mstp_connected()),
     })
@@ -2533,6 +3161,17 @@ def api_diagnose():
     return jsonify(report)
 
 
+def _device_arg(raw):
+    """A device instance from a request, or None when it was not given."""
+    if raw in (None, ""):
+        return None
+    try:
+        value = int(raw)
+    except (TypeError, ValueError):
+        return None
+    return value if 0 <= value <= 4194303 else None
+
+
 @app.route("/api/read", methods=["POST"])
 def api_read():
     body = request.get_json(silent=True) or {}
@@ -2543,9 +3182,10 @@ def api_read():
         prop = int(body.get("property", PROPERTIES["present-value"]))
     except (ValueError, KeyError, TypeError) as exc:
         return jsonify({"error": f"bad request: {exc}"}), 400
+    device = _device_arg(body.get("device_instance"))
     try:
         value = link_read(address, obj_type, instance, prop,
-                          index=body.get("array_index"))
+                          index=body.get("array_index"), device=device)
         return jsonify({"value": json_safe(value)})
     except Exception as exc:  # noqa: BLE001
         return jsonify({"error": str(exc)}), 502
@@ -2559,11 +3199,12 @@ def api_priority():
         instance = int(request.args["instance"])
     except (ValueError, KeyError, TypeError) as exc:
         return jsonify({"error": f"bad request: {exc}"}), 400
+    device = _device_arg(request.args.get("device"))
     try:
-        kind, addr = resolve_address(address)
-        timeout = max(0.75, inv.timeout_for(f"{kind}:{addr}", 1.5))
+        timeout = max(0.75, inv.timeout_for(_dev_key(address, device), 1.5))
         values = link_read(address, obj_type, instance,
-                           PROPERTIES["priority-array"], timeout=timeout)
+                           PROPERTIES["priority-array"], timeout=timeout,
+                           device=device)
         if not isinstance(values, list):
             values = []
         values = (values + [None] * 16)[:16]
@@ -2591,6 +3232,9 @@ def api_write():
         device_instance = int(body.get("device_instance") or 0)
     except (ValueError, KeyError, TypeError) as exc:
         return jsonify({"error": f"bad request: {exc}"}), 400
+    # Behind a BACnet router every controller shares the router's address: a
+    # write that does not name its device goes to whichever one answered last.
+    device = _device_arg(body.get("device_instance"))
 
     if priority is not None and not 1 <= priority <= 16:
         return jsonify({"error": "priority must be 1-16"}), 400
@@ -2618,11 +3262,11 @@ def api_write():
             # not just the one the operator happened to select.  A point held
             # by the control program at P16 and by an operator at P8 needs both
             # cleared before it returns to its own logic.
-            kind, addr = resolve_address(address)
-            timeout = max(0.75, inv.timeout_for(f"{kind}:{addr}", 1.5))
+            timeout = max(0.75, inv.timeout_for(_dev_key(address, device), 1.5))
             try:
                 arr = link_read(address, obj_type, instance,
-                                PROPERTIES["priority-array"], timeout=timeout)
+                                PROPERTIES["priority-array"], timeout=timeout,
+                                device=device)
             except Exception:  # noqa: BLE001
                 arr = None
             if isinstance(arr, list) and arr:
@@ -2635,7 +3279,7 @@ def api_write():
             for slot in slots:
                 try:
                     link_write(address, obj_type, instance, prop, None,
-                               priority=slot)
+                               priority=slot, device=device)
                     cleared.append(slot)
                 except Exception:  # noqa: BLE001 - keep clearing the rest
                     pass
@@ -2643,7 +3287,8 @@ def api_write():
             if not cleared:
                 raise RuntimeError("No priority accepted a relinquish")
         else:
-            link_write(address, obj_type, instance, prop, value, priority=priority)
+            link_write(address, obj_type, instance, prop, value, priority=priority,
+                       device=device)
         entry["outcome"] = "ok"
     except Exception as exc:  # noqa: BLE001
         entry["outcome"] = "failed"
@@ -2672,10 +3317,11 @@ def api_write():
     # round trip instead of two sequential reads.
     try:
         kind, addr = resolve_address(address)
-        timeout = max(0.75, inv.timeout_for(f"{kind}:{addr}", 1.5))
+        timeout = max(0.75, inv.timeout_for(_dev_key(address, device), 1.5))
         values = read_props(address, obj_type, instance,
                             [PROPERTIES["present-value"],
-                             PROPERTIES["status-flags"]], timeout=timeout)
+                             PROPERTIES["status-flags"]], timeout=timeout,
+                            device=device)
         new_value = values.get(PROPERTIES["present-value"])
         flags = values.get(PROPERTIES["status-flags"])
     except Exception:
