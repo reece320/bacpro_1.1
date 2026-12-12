@@ -731,6 +731,152 @@ def test_scan_by_ip():
         one.stop(); router.stop()
 
 
+def test_scan_by_ip_edges():
+    """Device IP edge cases: cost of the cap, validation, broadcast intent."""
+    print("\nScan by device IP -- edge cases")
+    import server as S
+    from bacnet.client import BVLC_BROADCAST, BVLC_UNICAST, BacnetClient as _Client
+
+    # The cap must apply while expanding, not after: list() of a /8 is 16 million
+    # objects, and of a /0 exhausts memory before the slice is ever taken.
+    for block in ("10.0.0.0/8", "0.0.0.0/0"):
+        started = time.time()
+        count = len(S.parse_targets(block))
+        elapsed = time.time() - started
+        check(f"{block} is capped without materialising it",
+              count == S.MAX_TARGET_HOSTS and elapsed < 1.0,
+              f"{count} hosts in {elapsed:.2f}s")
+    started = time.time()
+    check("IPv6 block is refused, not expanded",
+          S.bad_targets("fe80::/64") == ["fe80::/64"] and time.time() - started < 1.0)
+    check("IPv6 host is refused (every socket is IPv4)", S.bad_targets("::1") == ["::1"])
+
+    check("port 0 is refused", S.bad_targets("10.0.0.1:0") == ["10.0.0.1:0"])
+    check("port above 65535 is refused",
+          S.bad_targets("10.0.0.1:65536") == ["10.0.0.1:65536"])
+    check("port 65535 is accepted",
+          S.parse_targets("10.0.0.1:65535") == [("10.0.0.1", 65535)])
+
+    # Separators match the console's own validator.
+    check("tab-separated list parses",
+          S.parse_targets("10.0.0.1\t10.0.0.2") == [("10.0.0.1", 47808), ("10.0.0.2", 47808)])
+    check("spaces around a range dash are one range",
+          len(S.parse_targets("10.0.0.1 - 10.0.0.5")) == 5)
+    check("three-part range is refused",
+          S.bad_targets("10.0.0.1-10.0.0.5-10.0.0.9") == ["10.0.0.1-10.0.0.5-10.0.0.9"])
+
+    # Broadcast intent comes from what was typed, never from the expanded hosts.
+    def by_ip(raw):
+        return S.scan_by_ip(raw, S.parse_targets(raw))
+
+    check("/23 stays unicast although it holds 10.0.0.255 as a host", by_ip("10.0.0.0/23"))
+    check("range across a .255 stays unicast", by_ip("10.0.0.250-10.0.1.5"))
+    check("a typed x.x.x.255 is a broadcast", not by_ip("10.0.5.255"))
+    check("a typed 255.255.255.255 is a broadcast", not by_ip("255.255.255.255"))
+    check("one broadcast in the list makes it a site scan",
+          not by_ip("10.0.0.5, 10.0.5.255"))
+    check("no valid targets is never unicast-only", not S.scan_by_ip("", []))
+    real_broadcasts = S.netinfo.directed_broadcasts
+    S.netinfo.directed_broadcasts = lambda adapters=None: ["192.168.1.127"]
+    try:
+        check("a local /25 broadcast (.127) is a broadcast", not by_ip("192.168.1.127"))
+        check("a host on that /25 is a device", by_ip("192.168.1.100"))
+    finally:
+        S.netinfo.directed_broadcasts = real_broadcasts
+    check("_scan_params carries the typed intent",
+          S._scan_params({"targets": "10.0.0.0/23"})["by_ip"] is True)
+
+    # Filtering: a bare host takes any source port, host:port must match.
+    def iam(host, port):
+        return {"device_instance": 1, "address": (host, port), "port": port}
+
+    replies = [iam("10.0.0.5", 47808), iam("10.0.0.5", 47809), iam("10.0.0.6", 47809)]
+    kept = S.filter_to_targets(replies, S.parse_targets("10.0.0.5, 10.0.0.5:47809"), True)
+    check("bare host and host:port together keep both replies",
+          sorted(r["port"] for r in kept) == [47808, 47809], kept)
+    kept = S.filter_to_targets(replies, S.parse_targets("10.0.0.5:47809"), True)
+    check("host:port alone keeps only that port",
+          [(r["address"][0], r["port"]) for r in kept] == [("10.0.0.5", 47809)], kept)
+    check("a broadcast scan is never filtered",
+          S.filter_to_targets(replies, S.parse_targets("10.0.0.5"), False) == replies)
+
+    # Scan engine: a /23 is a directed scan, and replies from outside are dropped.
+    calls = []
+    fake_iams = [
+        {"device_instance": 501, "address": ("10.0.0.255", 47808), "port": 47808,
+         "vendor_id": 999, "max_apdu": 480, "segmentation": 0},
+        {"device_instance": 502, "address": ("172.16.9.9", 47808), "port": 47808,
+         "vendor_id": 999, "max_apdu": 480, "segmentation": 0},
+    ]
+
+    def fake_who_is(**kwargs):
+        calls.append(kwargs)
+        return [dict(record) for record in fake_iams]
+
+    def fake_summary(address, iam):
+        raise TimeoutError("no ReadProperty reply")
+
+    original_who_is, original_summary = S.ip_client.who_is, S.read_device_summary
+    S.ip_client.who_is, S.read_device_summary = fake_who_is, fake_summary
+    try:
+        job = S.start_scan(S._scan_params(
+            {"transport": "ip", "targets": "10.0.0.0/23", "timeout": 1,
+             "reverify": "1", "missing": "0"}))
+        deadline = time.time() + 6
+        while job["phase"] not in ("done", "cancelled", "failed") and time.time() < deadline:
+            time.sleep(0.05)
+        check("/23 scan is sent unicast-only", calls and calls[-1]["unicast_only"] is True,
+              calls[-1:] and calls[-1]["unicast_only"])
+        check("/23 scan skips the re-verify sweep",
+              calls and len(calls[-1]["targets"]) == 510, calls[-1:] and len(calls[-1]["targets"]))
+        check("/23 scan keeps x.x.0.255 and drops replies from outside",
+              sorted(row["instance"] for row in job["rows"].values()) == [501],
+              sorted(row["instance"] for row in job["rows"].values()))
+
+        client = S.app.test_client()
+        calls.clear()
+        response = client.get("/api/discover?targets=10.0.0.999&timeout=1")
+        check("/api/discover refuses a typo instead of broadcasting",
+              response.status_code == 400 and not calls, (response.status_code, calls))
+        response = client.post("/api/scan/start",
+                               json={"targets": "127.0.0.1:99999", "timeout": 1})
+        check("an out-of-range port is a 400, not a sendto crash",
+              response.status_code == 400, (response.status_code, response.get_json()))
+        response = client.get("/api/discover?targets=10.0.0.0/23&timeout=1")
+        check("/api/discover sends a /23 unicast-only",
+              response.status_code == 200 and calls and calls[-1]["unicast_only"] is True,
+              (response.status_code, calls[-1:]))
+    finally:
+        S.ip_client.who_is, S.read_device_summary = original_who_is, original_summary
+
+    # Client: unicast_only never addresses a host as a broadcast and never adds
+    # the demo building, even when demo_target is on.
+    demo = BacnetSimulator(port=47881); demo.start()
+    plain = BacnetSimulator(port=47882); plain.start()
+    time.sleep(0.3)
+    loud = _Client(port=47883, demo_target=True)
+    loud.demo_port = 47881
+    functions = []
+    real_bvlc = loud._bvlc
+    loud._bvlc = lambda function, payload: (functions.append(function),
+                                            real_bvlc(function, payload))[1]
+    try:
+        found = loud.who_is(targets=[("127.0.0.1", 47882)], timeout=1.2,
+                            auto_broadcast=False, unicast_only=True)
+        check("unicast-only scan leaves the demo building out",
+              found and all(d["port"] == 47882 for d in found),
+              sorted((d["device_instance"], d["port"]) for d in found))
+        functions.clear()
+        loud.who_is(targets=[("127.0.0.255", 47999)], timeout=0.4,
+                    auto_broadcast=False, global_broadcast=False, unicast_only=True)
+        check("a .255 host in a unicast-only scan gets Original-Unicast",
+              functions and BVLC_BROADCAST not in functions
+              and set(functions) == {BVLC_UNICAST}, functions)
+    finally:
+        loud.close()
+        demo.stop(); plain.stop()
+
+
 def main():
     test_parser()
     test_encoding()
@@ -746,6 +892,7 @@ def main():
     test_demo_isolation()
     test_socket_layout()
     test_scan_by_ip()
+    test_scan_by_ip_edges()
     print(f"\n{PASS} passed, {FAIL} failed")
     return 1 if FAIL else 0
 

@@ -5,7 +5,7 @@
 <meta name="viewport" content="width=device-width, initial-scale=1">
 <title>bacpro — BACnet Commissioning</title>
 <link rel="icon" href="favicon.svg">
-<link rel="stylesheet" href="styles.css?v=54">
+<link rel="stylesheet" href="styles.css?v=55">
 </head>
 <body>
 <svg width="0" height="0" style="position:absolute" aria-hidden="true">
@@ -117,7 +117,7 @@
           <div class="sb-field" data-field="targets">
             <label class="field">
               <span>Device IP <em>single, range or subnet</em></span>
-              <input id="targetsInput" placeholder="192.168.1.10  or  192.168.1.10-20" autocomplete="off" spellcheck="false">
+              <input id="targetsInput" placeholder="192.168.1.10  or  192.168.1.10-20" autocomplete="off" spellcheck="false" aria-describedby="targetsNote">
             </label>
             <div class="iface-note" id="targetsNote">Leave blank to broadcast to the whole network.</div>
           </div>
@@ -332,6 +332,6 @@
   <span id="statusUpdated">Not scanned yet</span>
 </footer>
 
-<script src="app.js?v=61"></script>
+<script src="app.js?v=62"></script>
 </body>
 </html>

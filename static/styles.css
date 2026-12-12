@@ -585,12 +585,14 @@ table.reg.traffic td.err { color: var(--red-dark); font-weight: 600; font-family
   margin: 2px 0 0;
   font-size: 10.5px;
   line-height: 1.45;
-  color: var(--ink-3);
+  color: #5f7183;            /* 4.9:1 on the sidebar; --ink-3 is 4.1:1 at 10.5px */
   padding-left: 2px;
 }
 .iface-note.pinned { color: var(--teal); font-weight: 500; }
-.iface-note.bad { color: var(--red, #c62828); font-weight: 500; }
-.field input.invalid { border-color: #e0a3a3; background: #fff7f7; }
+.iface-note.bad { color: var(--red-dark); font-weight: 500; }
+/* The border is the only non-text cue on the box itself: keep it >= 3:1. */
+.field input.invalid { border-color: var(--red-dark); background: #fff7f7; }
+.field input.invalid:focus { box-shadow: 0 0 0 3px rgba(184, 26, 19, .15); }
 
 
 /* ---------------------------------------------------------------- scan strip */

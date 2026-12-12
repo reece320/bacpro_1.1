@@ -1594,8 +1594,11 @@ class BacnetClient:
                         pass
                 for sock, dest in plan:
                     host = dest[0]
+                    # unicast_only names devices, and 10.0.0.255 is an ordinary
+                    # host inside a /23: it gets an Original-Unicast like the rest.
                     function = (BVLC_BROADCAST
-                                if host == "255.255.255.255" or host.endswith(".255")
+                                if not unicast_only and (host == "255.255.255.255"
+                                                         or host.endswith(".255"))
                                 else BVLC_UNICAST)
                     try:
                         sock.sendto(self._bvlc(function, npdu), dest)

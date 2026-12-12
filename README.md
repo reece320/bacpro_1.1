@@ -463,7 +463,7 @@ ARCNET and MS/TP controllers are found too. A directed broadcast such as `10.0.5
 its old meaning and finds the whole subnet.
 
 **Ranges and subnets.** `192.168.1.10-20`, `192.168.1.10-192.168.1.20` and
-`192.168.1.0/24` all work, with an optional `:port`. Expansion is capped at 1,024 addresses
+`192.168.1.0/24` all work; a single address or a range takes an optional `:port`. Expansion is capped at 1,024 addresses
 so a typo cannot become a sweep of a /8.
 
 **Typos are caught, not broadcast.** A live hint under the box says what the scan is about to

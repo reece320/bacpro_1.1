@@ -1,8 +1,11 @@
 """bacpro — local API + console for BACnet/IP and MS/TP commissioning."""
 from __future__ import annotations
 
+import ipaddress
+import itertools
 import json
 import os
+import re
 import sys
 import threading
 import time
@@ -417,6 +420,25 @@ def instance_in_ranges(instance, ranges) -> bool:
 
 
 MAX_TARGET_HOSTS = 1024
+BACNET_PORT = 47808
+
+
+def _target_chunks(raw: str) -> list[str]:
+    """Split the Device IP box exactly the way the console does.
+
+    Commas, semicolons and any whitespace separate entries (a list pasted from
+    a spreadsheet arrives tab-separated), and spaces around a range dash are
+    dropped so ``10.0.0.1 - 10.0.0.5`` is one range rather than three entries.
+    """
+    text = re.sub(r"\s*-\s*", "-", raw or "")
+    return [chunk for chunk in re.split(r"[\s,;]+", text) if chunk]
+
+
+def _target_port(raw: str) -> int:
+    port = int(raw)
+    if not 1 <= port <= 65535:
+        raise ValueError(f"port {port} is out of range")
+    return port
 
 
 def _expand_target(chunk: str) -> list[tuple[str, int]]:
@@ -425,42 +447,39 @@ def _expand_target(chunk: str) -> list[tuple[str, int]]:
     Accepts ``192.168.1.10``, ``192.168.1.10:47809``, a last-octet range
     ``192.168.1.10-20``, a full range ``192.168.1.10-192.168.1.20`` and a CIDR
     block ``192.168.1.0/24``.  A range or block is capped so a typo cannot turn
-    into a sweep of a /8.
+    into a sweep of a /8.  IPv4 only: every bacpro socket is AF_INET, so an
+    IPv6 target could never be sent.
     """
-    import ipaddress
-
     chunk = chunk.strip()
-    port = 47808
+    port = BACNET_PORT
     # A port suffix only makes sense on a single host or a range.
     if chunk.count(":") == 1 and "/" not in chunk:
         chunk, raw_port = chunk.rsplit(":", 1)
-        port = int(raw_port)
+        port = _target_port(raw_port)
     if "/" in chunk:
-        net = ipaddress.ip_network(chunk, strict=False)
-        hosts = list(net.hosts()) or [net.network_address]
-        return [(str(h), port) for h in hosts[:MAX_TARGET_HOSTS]]
+        net = ipaddress.IPv4Network(chunk, strict=False)
+        # hosts() is lazy -- keep it that way.  list() of a /8 is 16 million
+        # objects, and of a /0 exhausts memory before the cap is ever applied.
+        hosts = (list(itertools.islice(net.hosts(), MAX_TARGET_HOSTS))
+                 or [net.network_address])
+        return [(str(h), port) for h in hosts]
     if "-" in chunk:
-        left, right = (part.strip() for part in chunk.split("-", 1))
-        first = ipaddress.ip_address(left)
+        left, right = chunk.split("-", 1)
+        first = ipaddress.IPv4Address(left)
         if "." in right:
-            last = ipaddress.ip_address(right)
+            last = ipaddress.IPv4Address(right)
         else:
-            octets = left.split(".")
-            last = ipaddress.ip_address(".".join(octets[:3] + [right]))
+            last = ipaddress.IPv4Address(".".join(left.split(".")[:3] + [right]))
         lo, hi = sorted((int(first), int(last)))
         hi = min(hi, lo + MAX_TARGET_HOSTS - 1)
-        return [(str(ipaddress.ip_address(n)), port) for n in range(lo, hi + 1)]
-    host, port = parse_address(f"{chunk}:{port}")
-    ipaddress.ip_address(host)          # reject typos rather than send to them
-    return [(host, port)]
+        return [(str(ipaddress.IPv4Address(n)), port) for n in range(lo, hi + 1)]
+    host = ipaddress.IPv4Address(chunk)     # reject typos rather than send to them
+    return [(str(host), port)]
 
 
 def parse_targets(raw: str) -> list[tuple[str, int]]:
     targets: list[tuple[str, int]] = []
-    for chunk in (raw or "").replace(";", ",").replace(" ", ",").split(","):
-        chunk = chunk.strip()
-        if not chunk:
-            continue
+    for chunk in _target_chunks(raw):
         try:
             expanded = _expand_target(chunk)
         except ValueError:
@@ -476,15 +495,21 @@ def parse_targets(raw: str) -> list[tuple[str, int]]:
 def bad_targets(raw: str) -> list[str]:
     """The typed targets that are not an address, range or block."""
     bad = []
-    for chunk in (raw or "").replace(";", ",").replace(" ", ",").split(","):
-        chunk = chunk.strip()
-        if not chunk:
-            continue
+    for chunk in _target_chunks(raw):
         try:
             _expand_target(chunk)
         except ValueError:
             bad.append(chunk)
     return bad
+
+
+def targets_error(raw: str) -> Optional[str]:
+    """The message for a Device IP box that must not be scanned, else None."""
+    typos = bad_targets(raw)
+    if not typos:
+        return None
+    return (f"'{typos[0]}' is not an IP address. Use 192.168.1.10, "
+            "192.168.1.10-20 or 192.168.1.0/24.")
 
 
 def _is_broadcast_target(host: str) -> bool:
@@ -496,27 +521,56 @@ def targeted_by_ip(targets) -> bool:
 
     A directed broadcast (``10.0.5.255``) is still a broadcast: it should find
     everything on that subnet.  Plain host addresses mean "only these".
+
+    This judges an already-expanded list, so it cannot tell a typed broadcast
+    from an ordinary host that ends in .255 (10.0.0.255 inside 10.0.0.0/23).
+    When the typed text is available, use ``scan_by_ip`` instead.
     """
     return bool(targets) and not any(_is_broadcast_target(h) for h, _ in targets)
 
 
-def filter_to_targets(found, targets):
+def _typed_broadcast(chunk: str, local_broadcasts) -> bool:
+    """A single typed address that names a broadcast domain, not a device.
+
+    Only a lone address can be a broadcast.  An address produced by expanding a
+    range or block is a device: 10.0.0.255 is an ordinary host in 10.0.0.0/23.
+    A local subnet's real broadcast (192.168.1.127 on a /25) counts even though
+    it does not end in .255.
+    """
+    host = chunk.split(":", 1)[0]
+    if "-" in host or "/" in host:
+        return False
+    return _is_broadcast_target(host) or host in local_broadcasts
+
+
+def scan_by_ip(raw: str, targets) -> bool:
+    """True when the typed Device IP text names devices, not broadcast domains."""
+    if not targets:
+        return False
+    local = set(netinfo.directed_broadcasts())
+    return not any(_typed_broadcast(chunk, local) for chunk in _target_chunks(raw))
+
+
+def filter_to_targets(found, targets, by_ip: Optional[bool] = None):
     """Keep only the I-Ams that came from one of the named addresses.
 
     A device behind a router at a named IP answers from the router's address,
-    so ARCNET and MS/TP controllers behind that router are kept as well.
+    so ARCNET and MS/TP controllers behind that router are kept as well.  A
+    bare address accepts a reply from any source port; an explicit ``:port``
+    must match.  Typing both forms of one host keeps both.
     """
-    if not targeted_by_ip(targets):
+    if by_ip is None:
+        by_ip = targeted_by_ip(targets)
+    if not by_ip:
         return found
-    hosts = {h for h, _ in targets}
-    exact = {(h, p) for h, p in targets if p != 47808}
+    wanted = set(targets)
+    any_port = {h for h, p in targets if p == BACNET_PORT}
     kept = []
     for iam in found:
         raw = iam.get("address")
         host = raw[0] if isinstance(raw, (tuple, list)) else raw
-        port = iam.get("port", 47808)
-        if host in hosts and (not exact or (host, port) in exact
-                              or not any(h == host for h, _ in exact)):
+        port = iam.get("port", BACNET_PORT)
+        if host in any_port or (host, port) in wanted:
             kept.append(iam)
     return kept
 
@@ -1767,7 +1821,7 @@ def _presence(job: dict, params: dict) -> None:
         # addresses and keep only their answers.  No broadcast, no re-verify
         # sweep of every known device -- that is what makes a targeted scan
         # come back in a fraction of a second on a site with 200 controllers.
-        by_ip = targeted_by_ip(targets)
+        by_ip = params.get("by_ip", targeted_by_ip(targets))
         known = ([tuple(t) for t in inv.known_targets()]
                  if params["reverify"] and not by_ip else [])
         explicit = list(targets)
@@ -1779,11 +1833,13 @@ def _presence(job: dict, params: dict) -> None:
         found = ip_client.who_is(targets=explicit or None, ranges=ranges,
                                  timeout=timeout, broadcasts=params["broadcasts"] or None,
                                  unicast_only=by_ip, **routed)
-        found = filter_to_targets(found, targets)
+        found = filter_to_targets(found, targets, by_ip)
         if by_ip:
             _scan_log(job, "phase",
                       f"Directed Who-Is to {len(targets)} address"
-                      + ("es" if len(targets) != 1 else ""))
+                      + ("es" if len(targets) != 1 else "")
+                      + (f" (capped at {MAX_TARGET_HOSTS:,})"
+                         if len(targets) >= MAX_TARGET_HOSTS else ""))
         used = "ip"
         if not found and iface and not targets:
             ip_client.set_local_ip("")
@@ -2040,11 +2096,11 @@ def _scan_params(source) -> dict:
         raise ValueError(f"'{raw_ranges}' is not a device ID or range. "
                          "Use 1001 or 1001-1050.")
     raw_targets = (source.get("targets") or "").strip()
-    typos = bad_targets(raw_targets)
-    if typos:
+    problem = targets_error(raw_targets)
+    if problem:
         # A mistyped IP must not quietly become a broadcast of the whole site.
-        raise ValueError(f"'{typos[0]}' is not an IP address. Use 192.168.1.10, "
-                         "192.168.1.10-20 or 192.168.1.0/24.")
+        raise ValueError(problem)
+    targets = parse_targets(raw_targets)
     saved = settings.snapshot()
 
     def _flag(name, fallback):
@@ -2076,7 +2132,8 @@ def _scan_params(source) -> dict:
         "timeout": timeout,
         "transport": source.get("transport", "auto"),
         "ranges": ranges,
-        "targets": parse_targets(source.get("targets", "")),
+        "targets": targets,
+        "by_ip": scan_by_ip(raw_targets, targets),
         "iface": raw_iface or (saved.get("adapt_iface") or "").strip(),
         "broadcasts": broadcasts,
         "networks": parse_networks(raw_networks),
@@ -2287,7 +2344,13 @@ def api_discover():
                      if instance_in_ranges(iam.get("device_instance"), ranges)]
         addresses = [iam["mac"] for iam in found]
     else:
-        targets = parse_targets(request.args.get("targets", ""))
+        raw_targets = (request.args.get("targets") or "").strip()
+        problem = targets_error(raw_targets)
+        if problem:
+            # Same rule as /api/scan/start: a typo is refused, never broadcast.
+            return jsonify({"error": problem}), 400
+        targets = parse_targets(raw_targets)
+        by_ip = scan_by_ip(raw_targets, targets)
         iface = (request.args.get("iface") or saved.get("adapt_iface") or "").strip()
         if iface:
             ip_client.set_local_ip(iface)
@@ -2304,11 +2367,10 @@ def api_discover():
         routed = dict(networks=parse_networks(raw_networks),
                       global_broadcast=_flag("global", "disc_global"))
         try:
-            by_ip = targeted_by_ip(targets)
             found = ip_client.who_is(targets=targets, ranges=ranges, timeout=timeout,
                                      broadcasts=extra or None, unicast_only=by_ip,
                                      **routed)
-            found = filter_to_targets(found, targets)
+            found = filter_to_targets(found, targets, by_ip)
             # If an adapter was pinned and it found nothing, the pin is more
             # likely to be wrong than the whole network is empty: the saved
             # address may belong to a previous site, or the adapter may be the
