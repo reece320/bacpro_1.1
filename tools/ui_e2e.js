@@ -120,6 +120,21 @@ async function openDevice(page, inst) {
   check("a #device-1001 link opens that controller on a fresh page", opened);
   await deep.close();
 
+  // The status bar used to say "Live polling 4 s" whatever the Refresh
+  // interval was set to.
+  await context.request.post(BASE + "/api/settings", { data: { poll_ms: 6000 } });
+  const slow = await context.newPage();
+  slow.on("pageerror", (e) => errors.push(String(e)));
+  await slow.goto(BASE + "/#device-1001");
+  await slow.waitForSelector("#pointSearch", { timeout: 30000 });
+  const label = await slow.waitForFunction(
+    () => (document.querySelector("#statusPoll") || {}).textContent === "Live polling 6 s",
+    null, { timeout: 20000 }).then(() => "Live polling 6 s",
+    async () => slow.textContent("#statusPoll"));
+  check("the status bar shows the configured refresh interval", label === "Live polling 6 s", label);
+  await slow.close();
+  await context.request.post(BASE + "/api/settings", { data: { poll_ms: 4000 } });
+
   console.log("== drawer and Escape ==");
   await openDevice(page, 1001);
   await shot(page, "points");

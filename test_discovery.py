@@ -1096,8 +1096,8 @@ def test_discovery_speed_and_completeness():
 
     old_demo = S.ip_client.demo_target
     S.ip_client.demo_target = False
-    muted = fleet(48200, 40, 300000, mute=True)
-    healthy = fleet(48260, 5, 310000)
+    muted = fleet(28200, 40, 300000, mute=True)
+    healthy = fleet(28260, 5, 310000)
     time.sleep(0.4)
     try:
         # 40 controllers that answer Who-Is but ignore reads used to deadlock
@@ -1134,8 +1134,8 @@ def test_discovery_speed_and_completeness():
         for sim in muted + healthy:
             sim.stop()
 
-    fast = fleet(48300, 10, 320000)
-    late = fleet(48320, 10, 330000, latency=1.2)
+    fast = fleet(28300, 10, 320000)
+    late = fleet(28320, 10, 330000, latency=1.2)
     time.sleep(0.4)
     targets = [("127.0.0.1", s.port) for s in fast + late]
     try:
@@ -1151,8 +1151,8 @@ def test_discovery_speed_and_completeness():
         for sim in fast + late:
             sim.stop()
 
-    slow = fleet(48340, 10, 340000, latency=2.0)
-    spread = fleet(48360, 10, 350000, latency=0.3)
+    slow = fleet(28340, 10, 340000, latency=2.0)
+    spread = fleet(28360, 10, 350000, latency=0.3)
     time.sleep(0.4)
     try:
         # Repeat I-Ams from the retry bursts must not keep resetting the quiet

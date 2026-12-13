@@ -616,6 +616,37 @@ def parse_address(value: str) -> tuple[str, int]:
 MAX_DEVICE_INSTANCE = 4194302
 
 
+def instance_ranges_error(raw: str) -> Optional[str]:
+    """Why a Device ID filter cannot be used as typed, or None if it can.
+
+    The parser below skips what it cannot read and clamps what is out of
+    range, which is right for a saved setting but wrong for a scan: "1001,
+    abc" used to scan 1001 alone, "99999999" scanned device 4194302 and "-5"
+    scanned device 0, each without a word.  A scan refuses the filter
+    instead and names the part it could not use.  A range that runs past the
+    top ("1001-9999999") still means "to the end" and is accepted.
+    """
+    hint = " Use a device ID (0-4194302) or a range such as 1001-1050."
+    for part in (raw or "").replace(";", ",").split(","):
+        chunk = part.strip()
+        if not chunk:
+            continue
+        text = chunk.replace("..", "-").replace(":", "-")
+        low_text, dash, high_text = text.partition("-")
+        try:
+            if dash and low_text.strip() and high_text.strip():
+                low, high = int(low_text.strip()), int(high_text.strip())
+                if min(low, high) < 0 or min(low, high) > MAX_DEVICE_INSTANCE:
+                    return f"'{chunk}' starts outside the device ID range." + hint
+            else:
+                value = int(text)
+                if not 0 <= value <= MAX_DEVICE_INSTANCE:
+                    return f"'{chunk}' is not a valid device ID." + hint
+        except ValueError:
+            return f"'{chunk}' is not a device ID or range." + hint
+    return None
+
+
 def parse_instance_ranges(raw: str) -> list[tuple[int, int]]:
     """Parse a device-instance selector into inclusive (low, high) ranges.
 
@@ -2336,6 +2367,49 @@ def _recount(job: dict) -> None:
     job["counts"] = counts
 
 
+_AUTO_FOREIGN = {"target": None, "failed_at": 0.0, "error": None}
+AUTO_FOREIGN_RETRY = 60.0
+
+
+def _auto_foreign(saved: Optional[dict] = None) -> Optional[str]:
+    """Settings, Routing & BBMD, "Register as a foreign device automatically".
+
+    Before a BACnet/IP scan, register with the saved BBMD so the scan's
+    Who-Is is distributed on the BBMD's subnet as well.  Nothing happens
+    unless the toggle is on and an address is saved, or when this PC is
+    already registered there.  A failure is reported, never fatal to the
+    scan, and is not retried for a minute so an unreachable BBMD does not
+    add its timeout to every scan.  Returns a line for the scan log.
+    """
+    saved = settings.snapshot() if saved is None else saved
+    raw = str(saved.get("route_bbmd") or "").strip()
+    if not saved.get("route_foreign") or not raw:
+        return None
+    try:
+        target = _bbmd_target(raw)
+    except Exception as exc:  # noqa: BLE001
+        return f"Automatic BBMD registration skipped: '{raw}' is not an address ({exc})"
+    current = ip_client.foreign_status()
+    if current and current.get("bbmd") == f"{target[0]}:{target[1]}":
+        return None
+    if (_AUTO_FOREIGN["target"] == target
+            and time.time() - _AUTO_FOREIGN["failed_at"] < AUTO_FOREIGN_RETRY):
+        return None
+    ttl = int(saved.get("route_ttl") or 300)
+    try:
+        result = ip_client.start_foreign_registration(target, ttl)
+        ok, message = bool(result.get("ok")), result.get("message") or ""
+    except Exception as exc:  # noqa: BLE001
+        ok, message = False, str(exc) or type(exc).__name__
+    audit({"time": time.time(), "action": "bbmd-register", "target": raw,
+           "ttl": ttl, "ok": ok, "automatic": True})
+    if ok:
+        _AUTO_FOREIGN.update(target=None, failed_at=0.0, error=None)
+        return f"Registered with BBMD {raw} as a foreign device (TTL {ttl} s)"
+    _AUTO_FOREIGN.update(target=target, failed_at=time.time(), error=message)
+    return f"Automatic BBMD registration with {raw} failed: {message}"
+
+
 def _presence(job: dict, params: dict) -> None:
     """Phase 1: Who-Is and I-Am, with no per-device reads at all."""
     timeout = params["timeout"]
@@ -2357,6 +2431,9 @@ def _presence(job: dict, params: dict) -> None:
         iface = params["iface"]
         if iface:
             ip_client.set_local_ip(iface)
+        note = _auto_foreign()
+        if note:
+            _scan_log(job, "phase", note)
         # Unicast Who-Is to every known address first: it re-verifies the
         # instance <-> address binding without disturbing the broadcast domain,
         # and it is the cheap half of an incremental scan.  The broadcast pass
@@ -2652,9 +2729,10 @@ def parse_networks(raw) -> list:
 def _scan_params(source) -> dict:
     raw_ranges = (source.get("instances") or "").strip()
     ranges = parse_instance_ranges(raw_ranges)
-    if raw_ranges and not ranges:
-        raise ValueError(f"'{raw_ranges}' is not a device ID or range. "
-                         "Use 1001 or 1001-1050.")
+    problem = instance_ranges_error(raw_ranges)
+    if problem or (raw_ranges and not ranges):
+        raise ValueError(problem or f"'{raw_ranges}' is not a device ID or range. "
+                                    "Use 1001 or 1001-1050.")
     raw_targets = (source.get("targets") or "").strip()
     problem = targets_error(raw_targets)
     if problem:
@@ -2876,14 +2954,16 @@ def api_discover():
     timeout = min(max(timeout, 1.0), 15.0)
     transport = request.args.get("transport", "auto")
     started = time.time()
+    foreign_note = None
     raw_ranges = (request.args.get("instances") or "").strip()
     ranges = parse_instance_ranges(raw_ranges)
-    if raw_ranges and not ranges:
+    problem = instance_ranges_error(raw_ranges)
+    if problem or (raw_ranges and not ranges):
         # A typo must not silently turn a targeted scan into a full sweep of
         # the network -- on a busy site that is minutes of Who-Is traffic.
         return jsonify({
-            "error": f"'{raw_ranges}' is not a device ID or range. "
-                     "Use 1001 or 1001-1050."
+            "error": problem or f"'{raw_ranges}' is not a device ID or range. "
+                                "Use 1001 or 1001-1050."
         }), 400
 
     if scan_uses_mstp(transport):
@@ -2914,6 +2994,7 @@ def api_discover():
         iface = (request.args.get("iface") or saved.get("adapt_iface") or "").strip()
         if iface:
             ip_client.set_local_ip(iface)
+        foreign_note = _auto_foreign(saved)
         raw_broadcasts = _arg("broadcasts")
         if raw_broadcasts is None:
             raw_broadcasts = saved.get("adapt_extra") or ""
@@ -3007,6 +3088,7 @@ def api_discover():
         "transport": "mstp" if scan_uses_mstp(transport) else "ip",
         "demo_target": bool(simulator.running and ip_client.demo_target
                                 and not mstp_connected()),
+        "bbmd_note": foreign_note,
     })
 
 
@@ -3722,6 +3804,31 @@ def disconnect_mstp():
     if MSTP.get("port"):
         rs485.release(MSTP["port"], MSTP_OWNER)
     MSTP.update({"transport": None, "client": None, "connected": False})
+
+
+def shutdown() -> None:
+    """Leave the building cleanly when bacpro exits.
+
+    Unregisters from a BBMD (left registered, it keeps forwarding its
+    subnet's broadcasts to this PC for a whole TTL), stops the MS/TP node so
+    the token ring stops passing to it at once, and closes any Modbus link
+    so the serial port is free for the next program.  Every step is
+    best-effort: exiting must never hang on a device that does not answer.
+    """
+    try:
+        ip_client.stop_foreign_registration(unregister=True)
+    except Exception:  # noqa: BLE001
+        pass
+    try:
+        with MSTP_LOCK:
+            disconnect_mstp()
+    except Exception:  # noqa: BLE001
+        pass
+    try:
+        from modbus import api as modbus_api
+        modbus_api._disconnect()
+    except Exception:  # noqa: BLE001
+        pass
 
 
 def mstp_summary() -> dict:

@@ -289,6 +289,108 @@ def test_request_guard(client):
           res.status_code)
 
 
+def test_device_id_filter_is_validated(client):
+    """A Device ID filter is refused with 400 when any part of it cannot be
+    used.  "1001,abc" used to scan 1001 alone, "99999999" scanned device
+    4194302 and "-5" scanned device 0, each without a word."""
+    print("== Device ID filter validation ==")
+    for raw in ("abc", "1001,abc", "99999999", "-5", "5-", "4194303"):
+        res = client.post("/api/scan/start", json={"transport": "ip", "instances": raw})
+        body = res.get_json() or {}
+        check(f"scan/start refuses {raw!r} and names it",
+              res.status_code == 400 and raw.split(",")[-1] in body.get("error", ""), body)
+        res = client.get(f"/api/discover?transport=ip&instances={raw}")
+        check(f"discover refuses {raw!r}", res.status_code == 400, res.get_json())
+    for raw in ("1001", "1001-1050", "1001, 2000..2010", "0", "4194302",
+                "1001-99999999"):
+        res = client.post("/api/scan/start", json={"transport": "ip", "timeout": 1,
+                                                   "instances": raw})
+        ok = res.status_code == 200
+        if ok:
+            wait_scan(client, res.get_json()["id"])
+        check(f"scan/start accepts {raw!r}", ok, res.get_json())
+
+
+def test_auto_foreign_registration(client):
+    """Settings, Routing & BBMD, "Register as a foreign device automatically"
+    was stored but nothing read it.  A BACnet/IP scan now registers with the
+    saved BBMD first (the demo network is also a BBMD, on UDP 47809)."""
+    print("== automatic foreign-device registration ==")
+    own_port = S.ip_client.sock.getsockname()[1]
+
+    def listed():
+        return any(e["port"] == own_port for e in S.simulator.fdt_entries())
+
+    S.ip_client.stop_foreign_registration()
+    client.post("/api/settings", json={"route_foreign": False,
+                                       "route_bbmd": "127.0.0.1:47809"})
+    body = client.get("/api/discover?transport=ip&timeout=1").get_json()
+    check("toggle off: a scan does not register", S.ip_client.foreign_status() is None
+          and not body.get("bbmd_note"), body.get("bbmd_note"))
+
+    client.post("/api/settings", json={"route_foreign": True, "route_ttl": 120})
+    body = client.get("/api/discover?transport=ip&timeout=1").get_json()
+    status = S.ip_client.foreign_status() or {}
+    check("toggle on: discover registers with the saved BBMD",
+          status.get("bbmd") == "127.0.0.1:47809" and status.get("ttl") == 120, status)
+    check("the BBMD lists this PC in its FDT", listed(), S.simulator.fdt_entries())
+    check("discover says it registered", "Registered with BBMD" in (body.get("bbmd_note") or ""),
+          body.get("bbmd_note"))
+    entries = client.get("/api/audit").get_json()["entries"]
+    check("the registration is in the audit log",
+          any(e.get("action") == "bbmd-register" and e.get("automatic") for e in entries),
+          entries[:3])
+    body = client.get("/api/discover?transport=ip&timeout=1").get_json()
+    check("already registered: no second registration", not body.get("bbmd_note"),
+          body.get("bbmd_note"))
+    job = client.post("/api/scan/start", json={"transport": "ip", "timeout": 2}).get_json()
+    status = wait_scan(client, job["id"])
+    check("a scan job while registered still finds the demo devices",
+          status["phase"] == "done" and len(status["devices"]) >= 3,
+          (status.get("phase"), len(status.get("devices", []))))
+
+    # An unreachable BBMD: reported in the scan log, never fatal, and not
+    # retried on every scan.
+    S.ip_client.stop_foreign_registration()
+    client.post("/api/settings", json={"route_bbmd": "127.0.0.1:47997"})
+    job = client.post("/api/scan/start", json={"transport": "ip", "timeout": 2}).get_json()
+    status = wait_scan(client, job["id"], limit=25)
+    notes = [e["message"] for e in status.get("log", []) if "BBMD" in e["message"]]
+    check("a BBMD that does not answer is reported in the scan log",
+          any("failed" in n for n in notes), notes)
+    check("and the scan still finishes with the demo devices",
+          status["phase"] == "done" and len(status["devices"]) >= 3,
+          (status.get("phase"), len(status.get("devices", []))))
+    started = time.time()
+    job = client.post("/api/scan/start", json={"transport": "ip", "timeout": 2}).get_json()
+    status = wait_scan(client, job["id"], limit=25)
+    notes = [e["message"] for e in status.get("log", []) if "BBMD" in e["message"]]
+    check("the next scan within a minute does not wait for it again",
+          not notes and status["phase"] == "done", notes)
+    check("so it costs no registration timeout", time.time() - started < 5.0,
+          round(time.time() - started, 2))
+    client.post("/api/settings", json={"route_foreign": False, "route_bbmd": ""})
+    S._AUTO_FOREIGN.update(target=None, failed_at=0.0, error=None)
+
+
+def test_shutdown_lets_go(client):
+    """Exiting bacpro leaves the BBMD's table (it would otherwise forward its
+    broadcasts here for a whole TTL) and stops the renewal thread."""
+    print("== clean shutdown ==")
+    own_port = S.ip_client.sock.getsockname()[1]
+    res = client.post("/api/bbmd/register", json={"bbmd": "127.0.0.1:47809", "ttl": 300})
+    check("registered for the shutdown test", res.status_code == 200 and res.get_json()["ok"],
+          res.get_json())
+    thread = S.ip_client._foreign_thread
+    S.shutdown()
+    check("shutdown unregistered from the BBMD",
+          not any(e["port"] == own_port for e in S.simulator.fdt_entries()),
+          S.simulator.fdt_entries())
+    check("the renewal thread stopped", thread is not None and not thread.is_alive())
+    check("foreign status is clear", S.ip_client.foreign_status() is None)
+    check("shutdown twice is harmless", S.shutdown() is None)
+
+
 def test_simulator_stop(client):
     print("== demo network stop ==")
     res = client.post("/api/simulator/stop", json={})
@@ -311,6 +413,9 @@ def main():
         test_device_load_read_write(client)
         test_settings_cache_diagnose(client)
         test_request_guard(client)
+        test_device_id_filter_is_validated(client)
+        test_auto_foreign_registration(client)
+        test_shutdown_lets_go(client)
     finally:
         test_simulator_stop(client)
     test_nothing_left_loopback()

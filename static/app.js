@@ -1802,7 +1802,7 @@ async function loadDevice(refresh) {
       }
       if (event.target.closest("#livePill")) {
         state.live = !state.live;
-        $("#statusPoll").textContent = state.live ? "Live polling 4 s" : "Live polling paused";
+        showPollInterval();
         renderPoints(panel, points);
       }
     });
@@ -4782,10 +4782,9 @@ async function loadDevice(refresh) {
     // that every four seconds keeps the device too busy to answer the
     // operator's writes.  The delay grows with the object count.
     const pollDelay = () => {
-      const count = (state.data && state.data.objects)
-        ? state.data.objects.length : 0;
-      const base = (state.settings && state.settings.poll_ms) || POLL_MS;
-      return Math.min(30000, base + Math.floor(count / 250) * 1000);
+      const delay = pollDelayMs();
+      showPollInterval(delay);
+      return delay;
     };
     const poll = () => {
       // Never stack polls.  A device with thousands of objects can take longer
@@ -4812,6 +4811,24 @@ async function loadDevice(refresh) {
     };
     beat();
     setInterval(beat, 5000);
+  }
+
+  // The interval the live poll really runs at: the Refresh interval setting,
+  // plus a second per 250 objects so a large controller is not kept busy.
+  function pollDelayMs() {
+    const count = (state.data && state.data.objects)
+      ? state.data.objects.length : 0;
+    const base = (state.settings && state.settings.poll_ms) || POLL_MS;
+    return Math.min(30000, base + Math.floor(count / 250) * 1000);
+  }
+
+  // The status bar used to say "Live polling 4 s" whatever the setting was.
+  function showPollInterval(delay) {
+    const el = $("#statusPoll");
+    if (!el) return;
+    const ms = delay == null ? pollDelayMs() : delay;
+    const secs = Math.round(ms / 100) / 10;
+    el.textContent = state.live ? `Live polling ${secs} s` : "Live polling paused";
   }
 
   document.addEventListener("DOMContentLoaded", boot);

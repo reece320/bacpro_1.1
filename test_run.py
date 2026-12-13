@@ -119,6 +119,11 @@ def test_headless_and_single_instance():
         proc.terminate()
         proc.wait(10)
     check("terminated headless instance has exited", proc.poll() is not None)
+    # SIGTERM used to kill bacpro outright (exit -15), leaving a BBMD
+    # registration and the serial port behind.  Now it shuts down cleanly.
+    check("a terminate request exits cleanly (code 0)", proc.returncode == 0,
+          proc.returncode)
+    check("and logs the shutdown", "stopped" in read_log(data), read_log(data)[-300:])
 
 
 def test_foreign_program_on_the_port():

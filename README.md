@@ -154,7 +154,11 @@ signing the binary resolves this.
    *device-instance-range* parameters (ASHRAE 135 clause 16.10.1), so a controller
    answers only if its instance falls inside the window. This is the fastest way to
    find one known device on a busy network, and it also works over MS/TP, where the
-   range is applied to the I-Am replies.
+   range is applied to the I-Am replies. A filter bacpro cannot use exactly as typed is
+   refused with the part it could not read (`'abc' is not a device ID or range`), so
+   `1001, abc` or `99999999` never turns into a different scan from the one you meant.
+   Device IDs run 0 -- 4194302; a range that runs past the top (`1001-9999999`) means "to
+   the end".
 4. Check **Network adapter**. This is the NIC the Who-Is leaves by, and it matters
    more than anything else on this page. A commissioning laptop is usually on three
    networks at once — wired to the plant, Wi-Fi to the office, VPN to head office —
@@ -1576,6 +1580,17 @@ replies come back wrapped in *Forwarded-NPDU* (BVLC 0x04), so devices on the far
 the router show up in the station tree like local ones. Everything else — ReadProperty,
 WriteProperty, priority arrays — is unicast and works unchanged.
 
+**Register automatically.** In **Settings, Routing & BBMD**, save the BBMD address and turn
+on *Register as a foreign device automatically*. Every BACnet/IP scan then registers with
+that BBMD first if this PC is not already registered there, and the scan log says so. If
+the BBMD does not answer, the scan carries on without it and says why, and bacpro waits a
+minute before trying that BBMD again so the scans stay fast.
+
+**Leaving.** When bacpro exits (window closed, Ctrl+C, or a terminate request from a
+service manager) it unregisters from the BBMD, so the BBMD stops forwarding its subnet's
+broadcasts to this PC at once instead of for the rest of the TTL. It also leaves the MS/TP
+ring and closes any Modbus link, so the serial port is free for the next program.
+
 The **demo network** acts as a BBMD too: register against `127.0.0.1:47809` and you can
 watch the BDT/FDT fill in and a Who-Is travel the whole foreign-device path on one machine.
 
@@ -1777,13 +1792,13 @@ python test_inventory.py    # 74 passed, 0 failed
 python test_routing.py      # 81 passed, 0 failed
 python test_points.py       # 176 passed, 0 failed
 python test_ui.py           # 68 passed, 0 failed (the Node checks need Node)
-python test_api.py          # 74 passed, 0 failed
+python test_api.py          # 108 passed, 0 failed
 python test_scale.py        # 20 passed, 0 failed
-python test_run.py          # 23 passed, 0 failed (Linux / macOS; skipped on Windows)
-python test_browser.py      # 46 passed, 0 failed (needs Node + Playwright; about 2 minutes)
+python test_run.py          # 25 passed, 0 failed (Linux / macOS; skipped on Windows)
+python test_browser.py      # 47 passed, 0 failed (needs Node + Playwright; about 2 minutes)
 ```
 
-1264 checks in total with the oracles installed, and CI runs every file with
+1301 checks in total with the oracles installed, and CI runs every file with
 `BACPRO_REQUIRE_ORACLES=1`, so a missing bacpypes3 or pymodbus fails the build instead of
 skipping checks. Without them installed, those checks print SKIP and the counts above are
 lower. Every test file imports `testenv` first,

@@ -271,6 +271,42 @@ def start_server(port: int):
     return httpd, thread
 
 
+def _stop_on_signals() -> None:
+    """Treat a terminate request like Ctrl+C, so bacpro shuts down cleanly.
+
+    A service manager, Task Manager's "End task" on a console build, or
+    ``kill`` sends SIGTERM (SIGBREAK for Ctrl+Break on Windows).  Unhandled,
+    the process died at once, leaving a BBMD registration and the serial port
+    behind and exiting with -15 instead of 0.
+    """
+    import signal
+
+    def stop(_signum, _frame):
+        raise KeyboardInterrupt
+
+    for name in ("SIGTERM", "SIGBREAK"):
+        sig = getattr(signal, name, None)
+        if sig is None:
+            continue
+        try:
+            signal.signal(sig, stop)
+        except (ValueError, OSError):   # not the main thread, or unsupported
+            pass
+
+
+def _close(httpd) -> None:
+    """Stop serving, then let the building go: BBMD, MS/TP, Modbus."""
+    try:
+        httpd.shutdown()
+    except Exception:  # noqa: BLE001
+        pass
+    try:
+        from server import shutdown
+        shutdown()
+    except Exception as exc:  # noqa: BLE001
+        log.warning("clean shutdown incomplete: %s", exc)
+
+
 def main() -> int:
     parser = argparse.ArgumentParser(
         prog=APP_NAME, description="bacpro BACnet / Modbus commissioning console")
@@ -319,6 +355,8 @@ def main() -> int:
                    f"with --port {args.port + 1}. Details:\n{LOG_PATH}")
         return 1
 
+    _stop_on_signals()
+
     if not wait_for_server(HOST, args.port):
         log.error("service did not answer on %s", url)
         return 1
@@ -331,42 +369,47 @@ def main() -> int:
                 time.sleep(0.5)
         except KeyboardInterrupt:
             pass
-        httpd.shutdown()
+        _close(httpd)
         log.info("stopped")
         return 0
 
     window = open_window(url)
     exit_reason = "window closed"
 
-    if args.keep_alive:
-        exit_reason = "Ctrl+C"
-        try:
+    try:
+        if args.keep_alive:
+            exit_reason = "Ctrl+C"
             while thread.is_alive():
                 time.sleep(0.5)
-        except KeyboardInterrupt:
-            pass
-    elif window is not None:
-        # The window process is ours alone: its exit means the user closed the app.
-        while window.poll() is None:
-            time.sleep(0.4)
-        log.info("app window closed (exit code %s)", window.returncode)
-    else:
-        # No trackable window: fall back to the page heartbeat.
-        from server import last_seen
-        started = time.time()
-        while thread.is_alive():
-            time.sleep(0.5)
-            beat = last_seen()
-            if beat:
-                if time.time() - beat > args.idle_timeout:
-                    exit_reason = "page closed"
+        elif window is not None:
+            # The window process is ours alone: its exit means the user closed the app.
+            while window.poll() is None:
+                time.sleep(0.4)
+            log.info("app window closed (exit code %s)", window.returncode)
+        else:
+            # No trackable window: fall back to the page heartbeat.
+            from server import last_seen
+            started = time.time()
+            while thread.is_alive():
+                time.sleep(0.5)
+                beat = last_seen()
+                if beat:
+                    if time.time() - beat > args.idle_timeout:
+                        exit_reason = "page closed"
+                        break
+                elif time.time() - started > args.idle_timeout:
+                    exit_reason = "no page connected"
                     break
-            elif time.time() - started > args.idle_timeout:
-                exit_reason = "no page connected"
-                break
+    except KeyboardInterrupt:
+        exit_reason = "stopped" if args.keep_alive else "stop requested"
+        if window is not None and window.poll() is None:
+            try:
+                window.terminate()   # do not leave an orphaned app window
+            except OSError:
+                pass
 
     log.info("shutting down (%s)", exit_reason)
-    httpd.shutdown()
+    _close(httpd)
     return 0
 
 

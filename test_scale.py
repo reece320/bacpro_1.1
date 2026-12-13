@@ -65,7 +65,7 @@ def test_250_controllers():
     print("== 250 controllers at 50 ms latency, three runs ==")
     old_demo = S.ip_client.demo_target
     S.ip_client.demo_target = False
-    sims = [OneDevice(48400 + i, 400000 + i, latency=0.05) for i in range(250)]
+    sims = [OneDevice(28400 + i, 400000 + i, latency=0.05) for i in range(250)]
     for sim in sims:
         sim.start()
     time.sleep(0.5)
@@ -92,7 +92,7 @@ def test_back_to_back_scans_leak_nothing():
     print("== 50 back-to-back scans: threads and sockets ==")
     old_demo = S.ip_client.demo_target
     S.ip_client.demo_target = False
-    sims = [OneDevice(48700 + i, 470000 + i) for i in range(5)]
+    sims = [OneDevice(28700 + i, 470000 + i) for i in range(5)]
     for sim in sims:
         sim.start()
     time.sleep(0.4)

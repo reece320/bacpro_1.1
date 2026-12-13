@@ -21,12 +21,13 @@ GitHub's free Windows runners build the `.exe` for you. Your laptop never sees P
 
 2. On GitHub, open the **Actions** tab → **Build bacpro for Windows** → **Run workflow**.
 
-3. Wait about three minutes. Download the **bacpro-windows** artifact, unzip it, and you
+3. Wait about fifteen minutes. Download the **bacpro-windows** artifact, unzip it, and you
    have `bacpro.exe`. Copy it anywhere and double-click.
 
-The workflow (`.github/workflows/build-windows.yml`) runs all five test suites (135
-checks: BACnet/IP, MS/TP, BBMD, Modbus, Modbus API) and a smoke test of the built `.exe`
-before uploading, so a broken build never reaches you. If you tag a commit
+The workflow (`.github/workflows/build-windows.yml`) runs every test file (see the Tests
+section of the README) and then smoke-tests the built `.exe`: a demo scan, a point load, a
+write, read back and relinquish, and a check that its version matches the app. A broken
+build never reaches you: about 15 minutes in all. If you tag a commit
 (`git tag v1.0.0 && git push --tags`) the `.exe` is attached to a GitHub Release instead,
 which gives you a permanent download link.
 
