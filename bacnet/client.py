@@ -68,6 +68,22 @@ REJECT_REASONS = {
     25: "abort-apdu-too-long",
 }
 
+# BACnetAbortReason (clause 21): the third octet of an Abort-PDU.
+ABORT_REASONS = {
+    0: "other",
+    1: "buffer-overflow",
+    2: "invalid-apdu-in-this-state",
+    3: "preempted-by-higher-priority-task",
+    4: "segmentation-not-supported",
+    5: "security-error",
+    6: "insufficient-security",
+    7: "window-size-out-of-range",
+    8: "application-exceeded-reply-time",
+    9: "out-of-resources",
+    10: "tsm-timeout",
+    11: "apdu-too-long",
+}
+
 # BVLC-Result codes (ASHRAE 135 Table 5-1)
 BVLC_RESULT_CODES = {
     0x0000: "successful completion",

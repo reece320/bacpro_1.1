@@ -173,6 +173,17 @@ button { cursor: pointer; }
 }
 .mstp-status .ok { color: var(--green); font-weight: 600; }
 .mstp-status .bad { color: var(--red-dark); font-weight: 600; }
+.mstp-status .warn { color: #a86b00; font-weight: 600; }
+.mstp-status .hint { color: var(--ink-2); margin-top: 4px; }
+.mstp-status ul { margin: 4px 0 0; padding-left: 14px; }
+.mstp-status li { color: var(--red-dark); }
+.port-row { align-items: flex-end; }
+.port-row .grow { flex: 1; min-width: 0; }
+.icon-btn { padding: 5px 7px; flex: none; }
+.port-hint {
+  font-size: 11px; color: #7a5200; background: #fff8e6; border: 1px solid #f3dca4;
+  border-radius: 5px; padding: 5px 7px; margin-top: 5px; line-height: 1.45;
+}
 
 .sb-back {
   display: flex; align-items: center; gap: 6px; width: 100%;

@@ -252,6 +252,81 @@ def test_rtu():
         master.close()
 
 
+class _EchoingSerial:
+    """A 2-wire RS-485 adapter whose receiver stays on: it hears itself."""
+
+    def __init__(self, inner):
+        self.inner = inner
+
+    def write(self, data):
+        self.inner.rx.extend(data)          # our own octets come back first
+        return self.inner.write(data)
+
+    def __getattr__(self, name):
+        return getattr(self.inner, name)
+
+
+def test_rtu_adapter():
+    section("RTU over a USB RS-485 adapter (open, claims, echo)")
+    from bacnet import rs485
+
+    master_serial, slave_serial = make_rtu_pair()
+    slave = ModbusRtuSlave(slave_serial, units=[1])
+    slave.start()
+    opened = {}
+
+    class Factory:
+        """Stands in for serial.Serial: rs485.open_port configures then opens it."""
+
+        def __init__(self):
+            self.inner = master_serial
+
+        def open(self):
+            opened.update({k: v for k, v in vars(self).items() if k != "inner"})
+
+        def __getattr__(self, name):
+            return getattr(self.__dict__["inner"], name)
+
+    transport = RtuTransport("/dev/ttyRTU0", baudrate=19200, parity="E", stopbits=1,
+                             bytesize=8, timeout=1.0, serial_factory=Factory)
+    try:
+        check("RTU port opened with the requested framing",
+              (opened.get("baudrate"), opened.get("parity"), opened.get("bytesize"),
+               opened.get("stopbits")) == (19200, "E", 8, 1), str(opened))
+        check("RTU transport exposes parity / data / stop bits",
+              (transport.parity, transport.bytesize, transport.stopbits) == ("E", 8, 1))
+        check("RTU describe() includes the framing",
+              transport.describe().get("parity") == "E")
+        check("port claimed for Modbus RTU", rs485.holder("/dev/ttyRTU0") == "Modbus RTU")
+        try:
+            rs485.claim("/dev/ttyRTU0", "MS/TP")
+            check("MS/TP cannot take a port Modbus RTU holds", False)
+        except rs485.PortOpenError:
+            check("MS/TP cannot take a port Modbus RTU holds", True)
+        master = ModbusMaster(transport, unit=1, timeout=1.0)
+        check("RTU read through the adapter", master.read_holding_registers(0, 2) == [100, 107])
+    finally:
+        transport.close()
+    check("closing releases the port", rs485.holder("/dev/ttyRTU0") is None)
+
+    for echo in (False, True):
+        transport = RtuTransport.__new__(RtuTransport)
+        transport._serial = _EchoingSerial(master_serial) if echo else master_serial
+        transport.port, transport.baudrate, transport.timeout = "loop", 9600, 1.0
+        transport._lock = __import__("threading").Lock()
+        transport._frame_gap = 0.004
+        master = ModbusMaster(transport, unit=1, timeout=1.0)
+        label = "echoing adapter" if echo else "plain adapter"
+        check(f"{label}: read holding", master.read_holding_registers(0, 4) == [100, 107, 114, 121])
+        master.write_register(70, 9)            # FC 06: the reply repeats the request
+        check(f"{label}: write single register", master.read_holding_registers(70, 1) == [9])
+        master.write_registers(80, [1, 2, 3])
+        check(f"{label}: write multiple registers",
+              master.read_holding_registers(80, 3) == [1, 2, 3])
+        check(f"{label}: echo learned correctly", transport.echo is echo, transport.echo)
+    slave.stop()
+
+
 # ----------------------------------------------------------------------
 # 5. Live cross-check against a real pymodbus server
 # ----------------------------------------------------------------------
@@ -295,6 +370,7 @@ def main():
     test_formats()
     test_tcp()
     test_rtu()
+    test_rtu_adapter()
     test_pymodbus_server()
     elapsed = time.time() - started
     print(f"\n{PASS} passed, {FAIL} failed  ({elapsed:.1f}s)")

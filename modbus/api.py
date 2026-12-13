@@ -93,11 +93,16 @@ def register(app, audit=None):
     @app.route("/api/modbus/ports")
     def api_modbus_ports():
         try:
-            from serial.tools import list_ports
+            import serial  # noqa: F401
         except ImportError:
             return jsonify({"ports": [], "error": "pyserial not installed"})
-        ports = [{"device": p.device, "description": p.description or "",
-                  "hwid": p.hwid or ""} for p in list_ports.comports()]
+        from bacnet import rs485
+        ports = [{"device": p["device"], "label": p.get("label") or p["device"],
+                  "description": p.get("description") or "",
+                  "hwid": p.get("hwid") or "", "adapter": p.get("adapter"),
+                  "novus": bool(p.get("novus")), "latency_ms": p.get("latency_ms"),
+                  "in_use_by": rs485.holder(p["device"])}
+                 for p in rs485.list_ports()]
         return jsonify({"ports": ports})
 
     @app.route("/api/modbus/status")
@@ -127,7 +132,8 @@ def register(app, audit=None):
                     bytesize=_int(body, "bytesize", 8),
                     timeout=timeout,
                 )
-                target = f"{port} @ {transport.baudrate} {transport.parity}{transport.bytesize}{transport.stopbits}"
+                target = (f"{port} @ {transport.baudrate} "
+                          f"{transport.bytesize}{transport.parity}{transport.stopbits}")
                 kind = "rtu"
             else:
                 host = str(body.get("host", "127.0.0.1")).strip() or "127.0.0.1"

@@ -844,7 +844,7 @@ class BacnetSimulator:
         if prop == P_LOCATION:
             return device["location"], "string"
         if prop == P_MAX_APDU:
-            return 1024, "unsigned"
+            return getattr(self, "max_apdu", None) or 1024, "unsigned"
         if prop == P_SEGMENTATION:
             return 3, "enum"
         if prop == P_DATABASE_REVISION:

@@ -168,18 +168,27 @@
 
         <div class="transport-panel" id="panelMstp" hidden>
           <div class="sb-field" data-field="serial">
-            <label class="field">
-              <span>Serial port</span>
-              <select id="serialPort"><option value="">Detecting…</option></select>
-            </label>
+            <div class="field-row port-row">
+              <label class="field grow">
+                <span>Serial port</span>
+                <select id="serialPort"><option value="">Detecting…</option></select>
+              </label>
+              <button class="btn icon-btn" id="portRefresh" type="button"
+                      title="Rescan serial ports (after plugging in the USB-i485)">
+                <svg class="ico"><use href="#i-refresh"></use></svg>
+              </button>
+            </div>
+            <div class="port-hint" id="portHint" hidden></div>
           </div>
           <div class="sb-field" data-field="baud">
             <div class="field-row">
               <label class="field">
                 <span>Baud</span>
                 <select id="baudSelect">
+                  <option value="auto">Auto-detect</option>
                   <option>9600</option><option>19200</option>
-                  <option selected>38400</option><option>76800</option><option>115200</option>
+                  <option selected>38400</option><option>57600</option>
+                  <option>76800</option><option>115200</option>
                 </select>
               </label>
               <label class="field">
@@ -191,7 +200,7 @@
           <div class="sb-field" data-field="maxmaster">
             <label class="field">
               <span>Max Master</span>
-              <input id="maxMasterInput" type="number" min="1" max="127" value="127">
+              <input id="maxMasterInput" type="number" min="0" max="127" value="127">
             </label>
           </div>
           <div class="sb-field" data-field="mstpbtn">

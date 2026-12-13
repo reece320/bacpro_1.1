@@ -133,25 +133,46 @@ class TcpTransport(ModbusTransport):
 
 
 class RtuTransport(ModbusTransport):
+    """Modbus RTU over a serial port (typically a USB RS-485 converter).
+
+    The port is opened through :func:`bacnet.rs485.open_port`, which lowers an
+    FTDI adapter's latency timer (the NOVUS USB-i485 is FTDI based), refuses a
+    port that bacpro's MS/TP link already holds, and turns OS errors into
+    sentences an operator can act on.
+    """
+
     kind = "rtu"
+    OWNER = "Modbus RTU"
 
     def __init__(self, port: str, baudrate: int = 9600, parity: str = "N",
-                 stopbits: int = 1, bytesize: int = 8, timeout: float = 1.0):
-        try:
-            import serial  # noqa: F401
-        except ImportError as exc:  # pragma: no cover
-            raise mc.ModbusError(
-                "pyserial is required for Modbus RTU; install pyserial") from exc
-        import serial
+                 stopbits: int = 1, bytesize: int = 8, timeout: float = 1.0,
+                 serial_factory=None):
+        from bacnet import rs485
 
         self.port = port
         self.baudrate = int(baudrate)
+        self.parity = (str(parity or "N").upper()[:1]) or "N"
+        if self.parity not in ("N", "E", "O", "M", "S"):
+            raise mc.ModbusError("parity must be N, E or O")
+        self.stopbits = int(stopbits)
+        if self.stopbits not in (1, 2):
+            raise mc.ModbusError("stop bits must be 1 or 2")
+        self.bytesize = int(bytesize)
+        if self.bytesize not in (7, 8):
+            raise mc.ModbusError("data bits must be 7 or 8")
         self.timeout = timeout
-        self._serial = serial.Serial(
-            port=port, baudrate=int(baudrate), bytesize=int(bytesize),
-            parity=str(parity).upper()[:1] or "N", stopbits=int(stopbits),
-            timeout=timeout, write_timeout=timeout,
-        )
+        # None: unknown yet; True: the adapter hands back our own request
+        # before the reply (2-wire converters with the receiver always on).
+        self.echo = None
+        rs485.claim(port, self.OWNER)
+        try:
+            self._serial, self.adapter = rs485.open_port(
+                port, self.baudrate, parity=self.parity, stopbits=self.stopbits,
+                bytesize=self.bytesize, timeout=0.02, write_timeout=max(1.0, timeout),
+                serial_factory=serial_factory)
+        except Exception:
+            rs485.release(port, self.OWNER)
+            raise
         self._lock = threading.Lock()
         # Modbus RTU defines a frame boundary as 3.5 character times of silence.
         # A slave that has only just finished its reply is still parsing; writing
@@ -165,43 +186,95 @@ class RtuTransport(ModbusTransport):
         except Exception:
             pass
 
+    def _char_time(self) -> float:
+        return 11.0 / float(getattr(self, "baudrate", 9600) or 9600)
+
+    @staticmethod
+    def _expected_length(buf: bytes):
+        """Total length of the reply that starts with *buf*, once knowable."""
+        if len(buf) < 2:
+            return None
+        function = buf[1]
+        if function & 0x80:
+            return 5
+        if function in (mc.FC_READ_COILS, mc.FC_READ_DISCRETE_INPUTS,
+                        mc.FC_READ_HOLDING_REGISTERS, mc.FC_READ_INPUT_REGISTERS):
+            return None if len(buf) < 3 else 3 + buf[2] + 2
+        return 8
+
     def exchange(self, adu: bytes) -> bytes:
         with self._lock:
             # Honour the silent interval before starting a new frame.
             time.sleep(getattr(self, "_frame_gap", 0.004))
             self._serial.reset_input_buffer()
             self._serial.write(adu)
-            self._serial.flush()
-            head = self._read_exact(3)
-            if len(head) < 3:
+            # No flush(): on Windows pyserial's flush() polls in 50 ms steps.
+            # The read deadline below allows for the time on the wire instead.
+            reply = self._receive(bytes(adu))
+            if len(reply) < 3:
                 raise mc.ModbusError("timed out waiting for the slave")
-            function = head[1]
-            if function & 0x80:
-                tail = self._read_exact(2)
-            elif function in (mc.FC_READ_COILS, mc.FC_READ_DISCRETE_INPUTS,
-                              mc.FC_READ_HOLDING_REGISTERS, mc.FC_READ_INPUT_REGISTERS):
-                tail = self._read_exact(head[2] + 2)
-            else:
-                tail = self._read_exact(5)
-            return head + tail
+            return reply
 
-    def _read_exact(self, count: int) -> bytes:
-        chunks = bytearray()
-        deadline = time.time() + max(0.05, self.timeout)
-        while len(chunks) < count and time.time() < deadline:
-            chunk = self._serial.read(count - len(chunks))
+    def _receive(self, adu: bytes) -> bytes:
+        deadline = (time.monotonic() + len(adu) * self._char_time()
+                    + max(0.05, float(self.timeout)))
+        ambiguous = len(adu) > 1 and adu[1] in (mc.FC_WRITE_SINGLE_COIL,
+                                                mc.FC_WRITE_SINGLE_REGISTER)
+        echo = getattr(self, "echo", None)
+        checking = echo is not False      # the first octets may be our own request
+        buf = bytearray()
+        while True:
+            if checking:
+                n = len(buf)
+                if n and bytes(buf) != adu[:n]:
+                    checking = False      # the slave's reply, not an echo
+                    if echo is None and not ambiguous:
+                        self.echo = echo = False
+                elif n >= len(adu):
+                    if ambiguous and not echo:
+                        # FC 05/06 replies repeat the request byte for byte;
+                        # without proof of an echo this copy is the reply.
+                        return bytes(buf[:len(adu)])
+                    self.echo = echo = True
+                    del buf[:len(adu)]
+                    checking = False
+                    # the reply follows the echo: allow it a full timeout
+                    deadline = time.monotonic() + max(0.05, float(self.timeout))
+                    continue
+            expected = None if checking else self._expected_length(bytes(buf))
+            if expected is not None and len(buf) >= expected:
+                return bytes(buf[:expected])
+            if time.monotonic() >= deadline:
+                return bytes(buf)
+            want = (len(adu) - len(buf)) if checking else \
+                ((expected - len(buf)) if expected is not None else 1)
+            chunk = self._serial.read(max(1, want))
             if chunk:
-                chunks.extend(chunk)
-        return bytes(chunks)
+                buf.extend(chunk)
 
     def close(self):
         try:
             self._serial.close()
         except Exception:
             pass
+        try:
+            from bacnet import rs485
+            rs485.release(self.port, self.OWNER)
+        except Exception:
+            pass
 
     def describe(self) -> dict:
-        return {"kind": "rtu", "port": self.port, "baudrate": self.baudrate}
+        info = {"kind": "rtu", "port": self.port, "baudrate": self.baudrate,
+                "parity": getattr(self, "parity", "N"),
+                "bytesize": getattr(self, "bytesize", 8),
+                "stopbits": getattr(self, "stopbits", 1),
+                "echo": getattr(self, "echo", None)}
+        adapter = getattr(self, "adapter", None)
+        if adapter:
+            info.update({"adapter": adapter.get("adapter"),
+                         "latency_ms": adapter.get("latency_ms"),
+                         "warnings": adapter.get("warnings") or []})
+        return info
 
 
 class ModbusMaster:
