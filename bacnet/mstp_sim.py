@@ -324,6 +324,80 @@ class MstpDevice:
         self.transport.stop()
 
 
+class MstpRouterApp:
+    """A BACnet router on the trunk with devices on another network behind it.
+
+    It behaves like the controllers ALC sites are full of, whose Local Access
+    port (or MS/TP port) routes to the ARC156 network they sit on:
+
+    * a global Who-Is (DNET 0xFFFF) is forwarded, and each device behind the
+      router that is in range answers with an I-Am the router relays onto the
+      trunk with SNET/SADR naming the device; a local Who-Is is not forwarded;
+    * a confirmed request carrying DNET/DADR is answered with Reply Postponed
+      (the far network is slower than Treply_delay), then relayed, and the
+      device's reply comes back on the router's next token, with SNET/SADR.
+    """
+
+    def __init__(self, network: int, devices: dict, hop_delay: float = 0.03):
+        self.network = network
+        self.hop_delay = hop_delay
+        self.remote = {bytes([sadr]): MstpDeviceApp(device)
+                       for sadr, device in devices.items()}
+        self.served = collections.Counter()
+
+    def on_unconfirmed(self, transport, src, apdu, info):
+        if not (len(apdu) >= 2 and apdu[1] == 0x08 and info.get("dnet") == 0xFFFF):
+            return
+        self.served["who-is forwarded"] += 1
+        for sadr, app in self.remote.items():
+            capture: list = []
+            app._capture = capture
+            try:
+                app._handle_who_is(apdu, None, None)
+            finally:
+                app._capture = None
+            if capture:
+                transport.enqueue_npdu(
+                    encode_npdu(app._i_am(), False, dnet=0xFFFF, dadr=b"",
+                                snet=self.network, sadr=sadr), BROADCAST_MAC)
+
+    def on_confirmed(self, transport, src, apdu, info):
+        if info.get("dnet") != self.network:
+            return bytes([0x60, apdu[2], 0x09])      # not for a network behind us
+        app = self.remote.get(bytes(info.get("dadr") or b""))
+        if app is None:
+            return None                               # no such device: silence
+        self.served["routed"] += 1
+
+        def relay():
+            time.sleep(self.hop_delay)
+            reply = app._dispatch(apdu)
+            if reply is not None:
+                transport.enqueue_npdu(encode_npdu(reply, False, snet=self.network,
+                                                   sadr=bytes(info["dadr"])), src)
+
+        threading.Thread(target=relay, daemon=True).start()
+        return POSTPONE
+
+
+class MstpRouter(MstpDevice):
+    """A router node on the trunk (see :class:`MstpRouterApp`)."""
+
+    def __init__(self, bus: SimBus, mac: int, network: int, devices: dict,
+                 max_master: int = 127, hop_delay: float = 0.03):
+        self.mac = mac
+        self.app = MstpRouterApp(network, devices, hop_delay=hop_delay)
+        self.port = bus.port(name=f"router{mac}")
+        self.transport = MstpTransport(self.port, mac=mac, max_master=max_master,
+                                       max_info_frames=4, baud=bus.baud,
+                                       application=self.app, listen_time=0.0,
+                                       name=f"router {mac}", polite=False)
+
+    @property
+    def instance(self) -> int:
+        return -1
+
+
 def sim_devices() -> list[dict]:
     """Independent copies of the simulator's controllers, one per MS/TP node."""
     return [copy.deepcopy(device) for device in _build_devices().values()]
@@ -359,5 +433,6 @@ def build_loopback(mac: int = 1, slave_mac: int = 2, max_master: int = 127):
 
 
 __all__ = ["SimBus", "SimPort", "SimSerialError", "MstpDevice", "MstpDeviceApp",
+           "MstpRouter", "MstpRouterApp",
            "build_trunk", "build_loopback", "sim_devices", "encode_npdu",
            "FRAME_DATA_NOT_EXPECTING_REPLY"]

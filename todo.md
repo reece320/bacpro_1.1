@@ -1,3 +1,27 @@
+# ROUND O — RS-485 review: BACnet MS/TP and Modbus RTU against other implementations
+
+## 1. Interop harness
+- [x] tools/rs485_hub.py: pseudo-terminal RS-485 trunk (wire timing, per-octet arrival,
+      baud-mismatch garbling, converter latency / echo, collision log)
+- [x] tools/interop_modbus_rtu.py vs pymodbus: PASS 9600-115200, 16 ms latency, echo
+- [x] tools/interop_mstp.py vs bacnet-stack bacserv (smoke run: join 4.2 s, Who-Is, reads)
+- [ ] Full bacnet-stack run through the server API at every baud rate (needs approval)
+- [x] test_rs485_pty.py: MS/TP + RTU through real OS serial ports (42 checks)
+
+## 2. Modbus RTU fixes
+- [x] FC 43 replies were cut at 8 octets over RTU (Device Identification never worked)
+- [x] Unit sweep ignored its 0.3 s timeout: absent units cost 2 x the read timeout
+      (1-247 took ~17 min with the default 2 s timeout; now ~80 s)
+- [x] Frames of unknown length end on 3.5-character silence; long replies never cut off
+- [x] Unit 0 broadcast waits for no reply; simulator frames FC 43 requests correctly
+
+## 3. MS/TP improvements
+- [x] Devices behind a router on the trunk (ALC Local Access / ARC156, BACnet routers):
+      global Who-Is, routed I-Ams kept, requests carry DNET/DADR, replies matched
+- [x] Ranged Who-Is sent as ranges (no site-wide I-Am flood through routers)
+- [x] Auto MAC (default): survey the ring, take the address polled soonest
+- [x] Network view marks routers and their networks
+
 # ROUND N — every USB to RS-485 converter, Carrier / ALC USB Link, Test adapter
 
 ## 1. Converter identification (bacnet/adapters.py)

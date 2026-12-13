@@ -618,6 +618,169 @@ def test_server():
     check("disconnect releases the port", rs485.holder("/dev/ttyUSB0") is None)
 
 
+def test_routed():
+    """Devices behind a BACnet router on the trunk (ALC Local Access, ARC156)."""
+    print("== devices behind a router on the trunk ==")
+    import copy
+
+    import server
+    from bacnet.mstp import encode_npdu as npdu, parse_npdu
+    from bacnet.mstp_sim import MstpRouter, sim_devices
+
+    raw = npdu(b"\x10\x08", False, dnet=0xFFFF, dadr=b"", snet=5, sadr=b"\x10")
+    parsed = parse_npdu(raw)
+    check("NPDU: DNET, then SNET, then hop count (clause 6.2.2)",
+          raw[1] == 0x28 and parsed["dnet"] == 0xFFFF and parsed["snet"] == 5
+          and parsed["sadr"] == b"\x10" and parsed["apdu"] == b"\x10\x08", raw.hex())
+
+    bus, devices = build_trunk(macs=(3,))
+    templates = sim_devices()
+    remote = {}
+    for index, sadr in enumerate((0x10, 0x22)):
+        device = copy.deepcopy(templates[(index + 1) % len(templates)])
+        device["instance"] = 50000 + index
+        device["name"] = f"ARC156-{index}"
+        remote[sadr] = device
+    router = MstpRouter(bus, 7, 5, remote).start()
+    wait_until(lambda: router.transport.in_ring() and devices[0].transport.in_ring(), 10.0)
+    real_open = rs485.open_port
+
+    def fake_open(device, baudrate, **kwargs):
+        port = bus.port(name="bacpro")
+        port.baudrate = baudrate
+        return port, {"device": device, "adapter": "Carrier / ALC USB Link (USB-L)",
+                      "carrier_usb_l": True, "family": "cp210x", "latency_ms": None,
+                      "typical_latency_ms": 2, "warnings": [], "vid": 0x10C4, "pid": 0xEA60}
+
+    rs485.open_port = fake_open
+    client = server.app.test_client()
+    try:
+        res = client.post("/api/mstp/connect", json={"port": "COM4", "baud": 38400,
+                                                     "mac": 1, "join_wait": 15})
+        check("connected", res.status_code == 200 and res.get_json().get("in_ring"),
+              res.get_json())
+        transport = server.MSTP["transport"]
+
+        local = transport.who_is(timeout=1.0, global_broadcast=False)
+        check("a local Who-Is stays on the trunk",
+              sorted(d["device_instance"] for d in local) == [devices[0].instance],
+              [d["device_instance"] for d in local])
+
+        found = (client.get("/api/discover?transport=mstp&timeout=2").get_json() or {})
+        rows = {d["instance"]: d for d in found.get("devices") or []}
+        check("scan finds the trunk's controller and both routed devices",
+              sorted(rows) == sorted([devices[0].instance, 50000, 50001]), sorted(rows))
+        routed = rows.get(50000) or {}
+        check("routed device listed with its network, through the router's MAC",
+              routed.get("network") == 5 and routed.get("via_router")
+              and routed.get("mac") == 7 and routed.get("remote_mac") not in (None, ""),
+              routed)
+        check("routed device identified (Device object read through the router)",
+              routed.get("name") == "ARC156-0", routed.get("name"))
+
+        res = client.get("/api/device?address=mstp:7&instance=50001&refresh=1")
+        objects = (res.get_json() or {}).get("objects") or []
+        check("points of a routed device load", res.status_code == 200 and len(objects) > 3,
+              res.get_json())
+        point = next((o for o in objects if o.get("type") == 2), None)
+        if point:
+            res = client.post("/api/write", json={
+                "address": "mstp:7", "object_type": 2, "instance": point["instance"],
+                "value": 21.5, "priority": 8, "device_instance": 50001})
+            check("write to a routed device", res.status_code == 200
+                  and res.get_json().get("ok"), res.get_json())
+            value = client.post("/api/read", json={
+                "address": "mstp:7", "object_type": 2, "instance": point["instance"],
+                "device_instance": 50001}).get_json().get("value")
+            check("read back from a routed device", value is not None
+                  and abs(float(value) - 21.5) < 0.01, value)
+            check("the write reached only the device it named",
+                  router.app.remote[b"\x22"].write_log
+                  and not router.app.remote[b"\x10"].write_log,
+                  (router.app.remote[b"\x22"].write_log, router.app.remote[b"\x10"].write_log))
+        else:
+            check("routed device has an analog value to write", False, objects[:3])
+
+        ranged = transport.who_is(timeout=1.0, ranges=[(50001, 50001)])
+        check("a ranged Who-Is reaches only the devices asked for",
+              [d["device_instance"] for d in ranged] == [50001],
+              [d["device_instance"] for d in ranged])
+        status = transport.status()
+        router_row = next((s for s in status["stations"] if s["mac"] == 7), {})
+        check("station list marks the router and its network",
+              router_row.get("router") and router_row.get("networks") == [5], router_row)
+        check("router station not mistaken for a routed device",
+              router_row.get("device_instance") is None, router_row)
+        check("routed replies were postponed and still delivered",
+              status["stats"]["postponed"] >= 1 and status["stats"]["timeouts"] == 0,
+              status["stats"])
+        check("no bus collisions", bus.collisions == 0, bus.collisions)
+    finally:
+        client.post("/api/mstp/disconnect")
+        rs485.open_port = real_open
+        router.stop()
+        for device in devices:
+            device.stop()
+
+
+def test_auto_mac():
+    """Auto MAC: listen, map the ring, take the address polled soonest."""
+    print("== auto MAC ==")
+    import server
+    from bacnet.mstp import choose_mac
+
+    ring = {"sources": {1, 2, 3}, "next": {1: 2, 2: 3, 3: 1}, "rotation": 0.01,
+            "ended": 100.0, "polls": {}}
+    pick = choose_mac(ring)
+    check("no sweep under way: the address the next sweep starts with",
+          pick["mac"] == 4 and pick["after_master"] == 3, pick)
+    sweeping = dict(ring, polls={3: [(40, 99.90), (41, 99.93), (42, 99.96)]})
+    pick = choose_mac(sweeping, ready_in=0.3)
+    check("sweep under way: the address it reaches just after bacpro can answer",
+          50 <= pick["mac"] <= 56 and pick["expected_join_s"] < 1.0, pick)
+    pick = choose_mac(dict(ring, sources={1, 2, 3, 4}))
+    check("an address a slave answered from is never chosen", pick["mac"] == 5, pick)
+    pick = choose_mac({"sources": {3, 5, 9}, "next": {3: 5, 5: 9, 9: 3}, "rotation": 0.01,
+                       "ended": 1.0})
+    check("small gap preferred", pick["mac"] == 4, pick)
+    pick = choose_mac({"sources": set(), "next": {}})
+    check("silent line: bacpro will start the ring", pick["mac"] == 1, pick)
+    full = choose_mac({"sources": set(range(0, 128)), "next": {1: 2}}, max_master=127)
+    check("no free address reported", full["mac"] is None, full)
+    pick = choose_mac(dict(ring, sources={1, 2, 3}), max_master=3)
+    check("never above Max Master", pick["mac"] is None or pick["mac"] <= 3, pick)
+
+    bus, devices = build_trunk(macs=(1, 2, 3))
+    time.sleep(3.0)                     # an established ring, mid-cycle
+    real_open = rs485.open_port
+
+    def fake_open(device, baudrate, **kwargs):
+        port = bus.port(name="bacpro")
+        port.baudrate = baudrate
+        return port, {"device": device, "adapter": "test", "latency_ms": 1, "warnings": []}
+
+    rs485.open_port = fake_open
+    client = server.app.test_client()
+    try:
+        started = time.perf_counter()
+        body = client.post("/api/mstp/connect", json={"port": "X", "baud": 38400,
+                                                      "mac": "auto", "join_wait": 20}
+                           ).get_json() or {}
+        elapsed = time.perf_counter() - started
+        check("auto MAC: a free address chosen", body.get("mac") not in (None, 1, 2, 3)
+              and (body.get("mac_choice") or {}).get("reason"), body.get("mac_choice"))
+        check(f"auto MAC: joined an established ring in {elapsed:.1f} s",
+              body.get("in_ring") and elapsed < 5.0,
+              (body.get("status") or {}).get("join_hint"))
+        check("auto MAC: no collisions, no MAC clash", bus.collisions == 0
+              and not (body.get("status") or {}).get("conflict"), bus.collisions)
+    finally:
+        client.post("/api/mstp/disconnect")
+        rs485.open_port = real_open
+        for device in devices:
+            device.stop()
+
+
 def main():
     started = time.perf_counter()
     test_codec()
@@ -634,6 +797,8 @@ def main():
     test_max_master_hint()
     test_rpm_refused_and_loopback()
     test_server()
+    test_routed()
+    test_auto_mac()
     print(f"\n{PASS} passed, {FAIL} failed  ({time.perf_counter() - started:.1f}s)")
     return 1 if FAIL else 0
 

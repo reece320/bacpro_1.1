@@ -327,6 +327,69 @@ def test_rtu_adapter():
     slave.stop()
 
 
+def _loop_transport(master_serial, baud=9600, timeout=2.0):
+    transport = RtuTransport.__new__(RtuTransport)   # bypass pyserial
+    transport._serial = master_serial
+    transport.port, transport.baudrate, transport.timeout = "loop", baud, timeout
+    transport.kind = "rtu"
+    transport._lock = __import__("threading").Lock()
+    transport._frame_gap = (3.5 * 11) / baud
+    return transport
+
+
+def test_rtu_speed_and_framing():
+    section("RTU: Device Identification framing, sweep speed, broadcast")
+    master_serial, slave_serial = make_rtu_pair()
+    slave = ModbusRtuSlave(slave_serial, units=[1, 5])
+    slave.start()
+    master_serial.timeout = 0.02        # what rs485.open_port gives a real port
+    transport = _loop_transport(master_serial)
+    # The connection's own timeout (2 s) and one retry stay as the user set
+    # them; a sweep must not pay them for every absent unit.
+    master = ModbusMaster(transport, unit=1, timeout=2.0, retries=1)
+    try:
+        ident = master.read_device_identification(1)
+        check("RTU Device Identification (FC 43) reply read whole",
+              bool(ident.get("named")) and "VendorName" in ident["named"], str(ident))
+
+        started = time.perf_counter()
+        results = master.scan(units=range(1, 11), timeout=0.15)
+        elapsed = time.perf_counter() - started
+        online = [r["unit"] for r in results if r["online"]]
+        check("RTU sweep finds units 1 and 5", online == [1, 5], str(online))
+        check("RTU sweep: absent units cost the sweep timeout, not 2 x 2 s",
+              elapsed < 8 * 0.15 + 2.0, f"{elapsed:.2f}s")
+        check("RTU sweep identifies the units",
+              all(r.get("identification") for r in results if r["online"]),
+              str([r.get("identification") for r in results if r["online"]]))
+
+        started = time.perf_counter()
+        single = master.probe(9, timeout=0.15)
+        check("single probe honours its timeout",
+              not single["online"] and time.perf_counter() - started < 0.6,
+              f"{time.perf_counter() - started:.2f}s")
+
+        started = time.perf_counter()
+        master.write_register(3, 99, unit=0)
+        check("RTU broadcast (unit 0) does not wait for a reply",
+              time.perf_counter() - started < 0.5, f"{time.perf_counter() - started:.2f}s")
+        check("connection still healthy after broadcast",
+              master.read_holding_registers(0, 2) == [100, 107])
+    finally:
+        slave.stop()
+
+    # Reply lengths the receiver must know, or frame on silence.
+    expected = RtuTransport._expected_length
+    device_id = bytes([1, 0x2B, 0x0E, 1, 0x81, 0, 0, 2, 0, 3]) + b"ABC" + bytes([1, 2]) + b"PM"
+    check("FC 43 length walks the object list", expected(device_id) == len(device_id) + 2,
+          expected(device_id))
+    check("FC 43 length unknown until the objects arrive", expected(device_id[:9]) is None)
+    check("FC 17 (report slave id) length from its byte count",
+          expected(bytes([1, 0x11, 4])) == 3 + 4 + 2)
+    check("exception reply is 5 octets", expected(bytes([1, 0x83])) == 5)
+    check("unknown function: framed on silence", expected(bytes([1, 0x64, 9])) is None)
+
+
 # ----------------------------------------------------------------------
 # 5. Live cross-check against a real pymodbus server
 # ----------------------------------------------------------------------
@@ -371,6 +434,7 @@ def main():
     test_tcp()
     test_rtu()
     test_rtu_adapter()
+    test_rtu_speed_and_framing()
     test_pymodbus_server()
     elapsed = time.time() - started
     print(f"\n{PASS} passed, {FAIL} failed  ({elapsed:.1f}s)")

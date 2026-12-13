@@ -400,12 +400,25 @@ def parse_frame(buffer: bytes) -> Optional[Frame]:
 # ---------------------------------------------------------------------------
 def encode_npdu(apdu: bytes, expecting_reply: bool = False,
                 dnet: Optional[int] = None, dadr: Optional[bytes] = None,
-                hop: int = 255) -> bytes:
+                hop: int = 255, snet: Optional[int] = None,
+                sadr: Optional[bytes] = None) -> bytes:
+    """An NPDU (clause 6.2): DNET/DLEN/DADR, then SNET/SLEN/SADR, then the
+    hop count, which is present only with a destination specifier.
+
+    DNET 0xFFFF with an empty DADR is the global broadcast every router
+    forwards; a DNET with a DADR reaches one device behind a router.
+    """
     control = 0x04 if expecting_reply else 0x00
     body = b""
-    if dnet is not None and dadr is not None:
+    has_dest = dnet is not None and dadr is not None
+    if has_dest:
         control |= 0x20
-        body = struct.pack(">HB", int(dnet) & 0xFFFF, len(dadr)) + bytes(dadr) + bytes([hop & 0xFF])
+        body = struct.pack(">HB", int(dnet) & 0xFFFF, len(dadr)) + bytes(dadr)
+    if snet is not None and sadr is not None:
+        control |= 0x08
+        body += struct.pack(">HB", int(snet) & 0xFFFF, len(sadr)) + bytes(sadr)
+    if has_dest:
+        body += bytes([hop & 0xFF])
     return bytes([0x01, control]) + body + bytes(apdu)
 
 
@@ -584,6 +597,9 @@ class MstpTransport:
         self._pending: dict = {}
         self._pending_lock = threading.Lock()
         self._invoke_next: dict = {}
+        # device instance -> how to reach a device behind a BACnet router on
+        # this trunk: {"mac": router MAC, "snet": network, "sadr": address}
+        self.routes: dict = {}
         self._listeners: list = []
         self._listeners_lock = threading.Lock()
 
@@ -605,7 +621,8 @@ class MstpTransport:
             "polls": 0, "poll_replies": 0, "polled": 0, "late_polls": 0,
             "timeouts": 0, "reply_timeouts": 0, "postponed": 0, "replies": 0,
             "echoes": 0, "mac_conflicts": 0, "unexpected_frames": 0,
-            "requests_answered": 0, "routed_ignored": 0, "segmented_aborted": 0,
+            "requests_answered": 0, "routed_ignored": 0, "routed_iams": 0,
+            "segmented_aborted": 0,
             "late_replies": 0, "cobs_frames": 0, "reconnects": 0,
             "garbled_holdoffs": 0, "sole_rests": 0, "internal_errors": 0,
         }
@@ -1369,10 +1386,11 @@ class MstpTransport:
         pdu_type = apdu[0] & 0xF0
         if pdu_type == 0x10:
             if len(apdu) >= 2 and apdu[1] == 0x00:
-                if info["snet"] is not None:
-                    self.stats["routed_ignored"] += 1
-                else:
-                    self._record_iam(apdu, frame.src)
+                # From a device on this trunk, or -- with SNET/SADR -- relayed
+                # by a router on this trunk from a device on another network
+                # (an ALC controller's Local Access port routes to its
+                # ARC156 / MS/TP network this way).
+                self._record_iam(apdu, frame.src, info)
             if self.application is not None:
                 try:
                     self.application.on_unconfirmed(self, frame.src, apdu, info)
@@ -1398,7 +1416,7 @@ class MstpTransport:
             pending.response = apdu
             pending.event.set()
 
-    def _record_iam(self, apdu: bytes, src: int):
+    def _record_iam(self, apdu: bytes, src: int, info: Optional[dict] = None):
         from .client import parse_iam
         parsed = parse_iam(apdu)
         if not parsed:
@@ -1414,9 +1432,25 @@ class MstpTransport:
             "port": 0,
             "transport": "mstp",
         }
-        entry = self.stations.get(src)
-        if entry is not None:
-            entry["device_instance"] = instance
+        snet = (info or {}).get("snet")
+        if snet is not None and snet != 0xFFFF:
+            # Behind a router: requests go to the router's MAC and carry the
+            # device's network and address.  Every frame of a routed device
+            # is capped at 480 octets by this MS/TP hop.
+            sadr = (info or {}).get("sadr") or b""
+            record.update(snet=snet, sadr=sadr, router_mac=src,
+                          max_apdu=min(int(max_apdu or MSTP_MAX_APDU), MSTP_MAX_APDU))
+            self.routes[instance] = {"mac": src, "snet": snet, "sadr": bytes(sadr)}
+            self.stats["routed_iams"] += 1
+            router = self.stations.get(src)
+            if router is not None:
+                router["router"] = True
+                router.setdefault("networks", set()).add(snet)
+        else:
+            self.routes.pop(instance, None)
+            entry = self.stations.get(src)
+            if entry is not None:
+                entry["device_instance"] = instance
         with self._listeners_lock:
             listeners = list(self._listeners)
         for listener in listeners:
@@ -1557,13 +1591,32 @@ class MstpTransport:
                       else FRAME_DATA_NOT_EXPECTING_REPLY)
         self._enqueue(_OutFrame(frame_type, dest, encode_npdu(apdu, expecting_reply)))
 
+    def enqueue_npdu(self, npdu: bytes, dest: int, expecting_reply: bool = False):
+        """Queue a ready-made NPDU (routing information included)."""
+        frame_type = (FRAME_DATA_EXPECTING_REPLY if expecting_reply
+                      else FRAME_DATA_NOT_EXPECTING_REPLY)
+        self._enqueue(_OutFrame(frame_type, dest, bytes(npdu)))
+
+    def route_for(self, device: Optional[int], mac: int) -> Optional[dict]:
+        """The router hop for *device* if it was heard through MAC *mac*."""
+        if device is None:
+            return None
+        try:
+            route = self.routes.get(int(device))
+        except (TypeError, ValueError):
+            return None
+        if route and route["mac"] == int(mac):
+            return route
+        return None
+
     def send(self, apdu: bytes, dest: int, token_wait: Optional[float] = None,
-             expecting_reply: bool = False) -> float:
+             expecting_reply: bool = False, dnet: Optional[int] = None,
+             dadr: Optional[bytes] = None) -> float:
         """Queue an unconfirmed APDU; return once it is on the wire."""
         self._check_usable()
         pending = _Pending(dest, None)
         out = _OutFrame(FRAME_DATA_NOT_EXPECTING_REPLY, dest,
-                        encode_npdu(apdu, expecting_reply), pending)
+                        encode_npdu(apdu, expecting_reply, dnet=dnet, dadr=dadr), pending)
         self._enqueue(out)
         self._wait_sent(pending, token_wait)
         if pending.error:
@@ -1571,7 +1624,8 @@ class MstpTransport:
         return pending.sent_at or self._clock()
 
     def request(self, apdu: bytes, dest: int, expecting_reply: bool = True,
-                timeout: float = 3.0, token_wait: Optional[float] = None) -> bytes:
+                timeout: float = 3.0, token_wait: Optional[float] = None,
+                dnet: Optional[int] = None, dadr: Optional[bytes] = None) -> bytes:
         """Send one APDU.  For a confirmed request, wait for and return the reply.
 
         A confirmed request's invoke ID is ``apdu[2]``; use
@@ -1580,7 +1634,7 @@ class MstpTransport:
         it was queued -- waiting for the token is accounted separately.
         """
         if not expecting_reply:
-            self.send(apdu, dest, token_wait)
+            self.send(apdu, dest, token_wait, dnet=dnet, dadr=dadr)
             return b""
         self._check_usable()
         if dest == BROADCAST_MAC:
@@ -1590,7 +1644,7 @@ class MstpTransport:
         with self._pending_lock:
             self._pending[(dest, invoke)] = pending
         self._enqueue(_OutFrame(FRAME_DATA_EXPECTING_REPLY, dest,
-                                encode_npdu(apdu, True), pending))
+                                encode_npdu(apdu, True, dnet=dnet, dadr=dadr), pending))
         self._wait_sent(pending, token_wait)
         if pending.event.is_set() and pending.error:
             raise pending.error
@@ -1613,18 +1667,38 @@ class MstpTransport:
         return pending.response or b""
 
     def who_is(self, low: Optional[int] = None, high: Optional[int] = None,
-               timeout: float = 3.0, token_wait: Optional[float] = None) -> list[dict]:
-        """Broadcast Who-Is and collect I-Am replies for *timeout* seconds."""
+               timeout: float = 3.0, token_wait: Optional[float] = None,
+               global_broadcast: bool = True, ranges=None) -> list[dict]:
+        """Broadcast Who-Is and collect I-Am replies for *timeout* seconds.
+
+        *global_broadcast* (the default, as for BACnet/IP) addresses the
+        Who-Is to DNET 0xFFFF: the devices on this trunk answer it exactly as
+        a local one, and every router on the trunk also forwards it to its
+        other networks, so devices behind a router -- for example the rest of
+        an ALC network behind the controller whose Local Access port the
+        laptop is plugged into -- answer through it.
+        """
         from . import encoding as enc
 
-        apdu = bytes([0x10, 0x08])
-        if low is not None and high is not None:
-            apdu += enc.ctx_uint(0, int(low)) + enc.ctx_uint(1, int(high))
+        # One Who-Is per instance range (*ranges*, or *low*..*high*), so only
+        # the devices asked for answer -- on a routed site that keeps the
+        # trunk from carrying every I-Am in the building.
+        limits = [(int(lo), int(hi)) for lo, hi in ranges] if ranges else (
+            [(int(low), int(high))] if low is not None and high is not None else [None])
+        apdus = []
+        for limit in limits[:16]:
+            apdu = bytes([0x10, 0x08])
+            if limit is not None:
+                apdu += enc.ctx_uint(0, limit[0]) + enc.ctx_uint(1, limit[1])
+            apdus.append(apdu)
         collector: list = []
         with self._listeners_lock:
             self._listeners.append(collector)
         try:
-            sent_at = self.send(apdu, BROADCAST_MAC, token_wait)
+            route = dict(dnet=0xFFFF, dadr=b"") if global_broadcast else {}
+            for apdu in apdus[:-1]:
+                self.enqueue_npdu(encode_npdu(apdu, False, **route), BROADCAST_MAC)
+            sent_at = self.send(apdus[-1], BROADCAST_MAC, token_wait, **route)
             while True:
                 remaining = sent_at + timeout - self._clock()
                 if remaining <= 0 or not self._running:
@@ -1738,6 +1812,8 @@ class MstpTransport:
                 "master": bool(entry.get("master")),
                 "next_station": entry.get("next_station"),
                 "device_instance": entry.get("device_instance"),
+                "router": bool(entry.get("router")),
+                "networks": sorted(entry.get("networks") or ()),
                 "frames": entry.get("frames", 0),
                 "age_s": round(now - entry.get("last_seen", now), 1),
             })
@@ -1778,6 +1854,7 @@ class MstpTransport:
             "serial_number": self.adapter.get("serial_number"),
             "usage_timeout_ms": round(self.t_usage_timeout * 1000, 1),
             "masters": self.masters(),
+            "routed_devices": len(self.routes),
             "stations": stations,
             "queue": len(self._queue),
             "pending": len(self._pending),
@@ -1841,6 +1918,142 @@ def probe_baud(serial_port, candidates=(38400, 76800, 19200, 9600, 115200, 57600
 
 
 # ---------------------------------------------------------------------------
+# Choosing a MAC address that is admitted quickly
+# ---------------------------------------------------------------------------
+def survey_line(serial_port, max_time: float = 3.0, min_time: float = 0.4,
+                clock: Optional[Callable] = None) -> dict:
+    """Listen (without transmitting) and map the token ring.
+
+    Returns ``{"sources": MACs heard, "masters": [...], "next": {master:
+    next station}, "polls": {master: [(address, time), ...]}, "rotation":
+    seconds or None, "frames", "octets", "ended": time}``.  Stops once every
+    master's successor has itself been seen passing the token (a full
+    rotation) and *min_time* (and two rotations) have passed, or after
+    *max_time*.
+    """
+    clock = clock or time.perf_counter
+    receiver = FrameReceiver()
+    started = clock()
+    sources: set = set()
+    successor: dict = {}
+    polls: dict = {}
+    token_times: dict = {}
+    rotations: list = []
+    frames = 0
+    while True:
+        now = clock()
+        if now - started >= max_time:
+            break
+        rotation = sorted(rotations)[len(rotations) // 2] if rotations else None
+        rotation_seen = successor and all(nxt in successor for nxt in successor.values())
+        if rotation_seen and now - started >= max(min_time, 2 * (rotation or 0)):
+            break
+        if now - started >= 2 * min_time and polls and not successor:
+            break                       # a sole master: polls, never passes a token
+        try:
+            waiting = serial_port.in_waiting
+            chunk = serial_port.read(waiting or 1)
+        except Exception:  # noqa: BLE001
+            break
+        for kind, frame in receiver.feed(chunk or b"", clock()):
+            if kind != "frame":
+                continue
+            frames += 1
+            if frame.src != BROADCAST_MAC:
+                sources.add(frame.src)
+            if frame.frame_type == FRAME_POLL_FOR_MASTER:
+                polls.setdefault(frame.src, []).append((frame.dest, frame.time))
+            elif frame.frame_type == FRAME_TOKEN and frame.dest != BROADCAST_MAC:
+                successor[frame.src] = frame.dest
+                last = token_times.get(frame.src)
+                if last is not None:
+                    rotations.append(frame.time - last)
+                token_times[frame.src] = frame.time
+    rotation = sorted(rotations)[len(rotations) // 2] if rotations else None
+    return {"sources": sources, "next": successor, "polls": polls,
+            "rotation": rotation, "masters": sorted(set(successor) | set(polls)),
+            "frames": frames, "octets": receiver.octets, "ended": clock()}
+
+
+def choose_mac(survey: dict, max_master: int = MAX_MASTER_MAC, avoid=(),
+               ready_in: float = 0.3, now: Optional[float] = None) -> dict:
+    """The free MAC the ring will poll soonest.
+
+    Clause 9.5.6.6: a master counts Npoll (50) token passes, then sweeps the
+    addresses between itself and its next station -- one Poll For Master per
+    token visit -- and starts counting again when the sweep is done.  So:
+
+    * a sweep the survey saw in progress reaches the next addresses at the
+      measured interval: bacpro takes the free address the sweep reaches
+      just after bacpro can answer (*ready_in* seconds after the survey,
+      with one poll of margin);
+    * otherwise the next sweep starts at the address right after the
+      master, within 50 rotations: bacpro takes the first free one.
+
+    Addresses any station was heard from (slaves included) are never chosen.
+    """
+    used = set(survey.get("sources") or ()) | set(avoid)
+    successor = dict(survey.get("next") or {})
+    polls = dict(survey.get("polls") or {})
+    rotation = survey.get("rotation")
+    ended = survey.get("ended")
+    span = MAX_MASTER_MAC + 1
+    reference = now if now is not None else ended
+    options = []
+    for master, nxt in successor.items():
+        if nxt == master:
+            continue
+        gap = [(master + i) % span for i in range(1, (nxt - master) % span)]
+        gap = [mac for mac in gap if mac <= max_master]
+        free = [mac for mac in gap if mac not in used and mac != 0]
+        if not free:
+            continue
+        seen = [(dest, at) for dest, at in polls.get(master, []) if dest in gap]
+        interval = None
+        if len(seen) >= 2:
+            steps = [(b[1] - a[1]) / max(1, gap.index(b[0]) - gap.index(a[0]))
+                     for a, b in zip(seen, seen[1:]) if gap.index(b[0]) > gap.index(a[0])]
+            interval = sorted(steps)[len(steps) // 2] if steps else None
+        if interval is None and rotation:
+            interval = rotation + T_USAGE_TIMEOUT + 0.005
+        if seen and interval and reference is not None:
+            last_dest, last_at = seen[-1]
+            elapsed = (reference - last_at) + ready_in
+            index = gap.index(last_dest) + int(elapsed // interval) + 2
+            if index < len(gap) and elapsed < 3 * interval + ready_in + 0.5:
+                # The sweep is under way and has not passed these yet.
+                for position in range(index, len(gap)):
+                    mac = gap[position]
+                    if mac not in used and mac != 0:
+                        wait = (position - gap.index(last_dest)) * interval - elapsed
+                        options.append((max(0.0, wait), master, mac, len(gap),
+                                        f"master {master} is polling its gap: MAC {mac} "
+                                        "comes up next"))
+                        break
+        expected = (N_POLL * rotation) / 2 if rotation else None
+        index = gap.index(free[0])
+        if expected is not None and interval:
+            expected += index * interval
+        options.append((expected if expected is not None else 1e9 + len(gap) + index,
+                        master, free[0], len(gap),
+                        f"first address master {master} polls" if index == 0 else
+                        f"first free address master {master} polls"))
+    if options:
+        expected, master, mac, size, reason = min(options)
+        return {"mac": mac, "after_master": master, "gap": size, "reason": reason,
+                "expected_join_s": round(expected, 1) if expected < 1e8 else None}
+    # A sole master polls every address in turn; any free one will do.
+    masters = sorted(set(successor) | set(survey.get("masters") or ()))
+    for mac in ([(masters[0] + 1) % span] if masters else []) + list(range(1, max_master + 1)):
+        if mac not in used and mac != 0 and mac <= max_master:
+            return {"mac": mac, "after_master": masters[0] if masters else None,
+                    "gap": None, "expected_join_s": None,
+                    "reason": "first free address" if masters else
+                              "no master heard: bacpro will start the ring itself"}
+    return {"mac": None, "reason": "no free MAC address on this trunk"}
+
+
+# ---------------------------------------------------------------------------
 # MS/TP client (mirrors BacnetClient's read/write API)
 # ---------------------------------------------------------------------------
 class MstpClient:
@@ -1876,16 +2089,25 @@ class MstpClient:
             raise BacnetError(f"Request aborted by device (reason {reason}: {label})")
         raise BacnetError(f"Unexpected APDU type 0x{pdu_type:02X} from MS/TP MAC {mac}")
 
-    def _transact(self, mac: int, build, timeout: float, retries: int, label: str):
+    def _transact(self, mac: int, build, timeout: float, retries: int, label: str,
+                  device: Optional[int] = None):
         from .client import BacnetError, BacnetTimeout
 
         transport = self.transport
+        # A device heard through a router on the trunk: address the frame to
+        # the router's MAC and the NPDU to the device's network and address.
+        route = transport.route_for(device, mac)
+        dnet = route["snet"] if route else None
+        dadr = route["sadr"] if route else None
+        if route:
+            label = f"{label} via router, network {dnet}"
         last_error: Optional[Exception] = None
         for _attempt in range(max(0, int(retries)) + 1):
             invoke = transport.allocate_invoke(mac)
             apdu = mstp_apdu(build(invoke))
             try:
-                response = transport.request(apdu, mac, True, timeout)
+                response = transport.request(apdu, mac, True, timeout,
+                                             dnet=dnet, dadr=dadr)
             except MstpTimeout as exc:
                 if not transport.in_ring() and "No reply from MAC" not in str(exc):
                     # bacpro never got the token: the device was not asked, so
@@ -1918,7 +2140,8 @@ class MstpClient:
 
         response = self._transact(
             int(mac), build, timeout, retries,
-            f"ReadProperty {obj_type}:{instance} property {prop_id} (MS/TP {mac})")
+            f"ReadProperty {obj_type}:{instance} property {prop_id} (MS/TP {mac})",
+            device)
         if (response[0] & 0xF0) != 0x30:
             raise BacnetError("ReadProperty answered without a ComplexACK")
         try:
@@ -1939,7 +2162,7 @@ class MstpClient:
 
         response = self._transact(int(mac), lambda invoke: encode_rpm(invoke, specs),
                                   timeout, retries,
-                                  f"ReadPropertyMultiple (MS/TP {mac})")
+                                  f"ReadPropertyMultiple (MS/TP {mac})", device)
         if (response[0] & 0xF0) != 0x30 or len(response) < 3 or response[2] != 0x0E:
             raise BacnetError("Malformed ReadPropertyMultiple-ACK over MS/TP")
         try:
@@ -1951,10 +2174,12 @@ class MstpClient:
     def read_array(self, mac: int, obj_type: int, instance: int,
                    prop_id: int, max_items: int = 512,
                    device: Optional[int] = None) -> list:
-        count = self.read_property(mac, obj_type, instance, prop_id, array_index=0)
+        count = self.read_property(mac, obj_type, instance, prop_id, array_index=0,
+                                   device=device)
         if not isinstance(count, int):
             return []
-        return [self.read_property(mac, obj_type, instance, prop_id, array_index=i)
+        return [self.read_property(mac, obj_type, instance, prop_id, array_index=i,
+                                   device=device)
                 for i in range(1, min(count, max_items) + 1)]
 
     def write_property(self, mac: int, obj_type: int, instance: int,
@@ -1978,7 +2203,8 @@ class MstpClient:
 
         response = self._transact(
             int(mac), build, timeout, retries,
-            f"WriteProperty {obj_type}:{instance} property {prop_id} (MS/TP {mac})")
+            f"WriteProperty {obj_type}:{instance} property {prop_id} (MS/TP {mac})",
+            device)
         if (response[0] & 0xF0) == 0x20:
             return True
         raise BacnetError("WriteProperty answered without a SimpleACK")

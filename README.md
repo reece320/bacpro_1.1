@@ -1321,24 +1321,50 @@ being admitted to the token ring proves the converter transmits and receives.
 |---|---|---|
 | **Serial port** | your converter | Named converters (NOVUS, USB Link) are listed first, then every other USB converter by chip |
 | **Baud** | **Auto-detect** or the trunk's rate | Auto-detect only *listens*, at each MS/TP rate in turn, and picks the one that carries valid frames. 38400 and 76800 are the most common |
-| **Our MAC** | a free address 1 – 127 | Must be unique. An address just above an existing master is polled soonest; bacpro suggests one when it cannot join |
+| **Our MAC** | **auto** | bacpro listens to the trunk, maps the token ring and takes the free address the ring will poll soonest (see below). Or type 0 – 127 |
 | **Max Master** | **127** | The highest address bacpro polls. Must be at least bacpro's own MAC |
 | **Direction** | **Automatic** | Only for a converter that needs the PC to drive RTS |
 
 Press **Connect to bus**. bacpro then:
 
-1. listens for a second without transmitting (a clash with another station's MAC shows
-   up here, before bacpro has sent anything);
+1. listens without transmitting -- with **auto** MAC it maps the ring and picks its
+   address here; with a typed MAC it listens for a second so a clash with another
+   station's MAC shows up before bacpro has sent anything;
 2. waits for an existing master to poll its MAC with Poll For Master, answers, and is
    passed the token; on a trunk with no other master it becomes the *sole master*;
 3. reports **In token ring** (or **Sole master**) with the number of other masters, the
    token rotation time and how long joining took.
 
-Joining usually takes a few seconds. Each master polls one free address every 50 token
-passes, so a MAC deep inside a large gap can take longer; while bacpro waits, the status
-explains what it is waiting for. Then run a **Scan** exactly as with IP — Who-Is goes out
-over MS/TP and every controller answers. MS/TP requests carry at most 480 octets and never
+#### Why auto MAC joins in a second or two
+
+A master counts 50 token passes, then *sweeps* the empty addresses between itself and the
+next master -- one Poll For Master per token visit -- and starts counting again (clause
+9.5.6.6). An address is therefore polled once per cycle, and on a trunk whose controllers
+sit at contiguous addresses (1, 2, 3, ...) the one gap after the last controller is
+100-plus addresses wide: a typed MAC in the middle of it can wait a whole sweep, tens of
+seconds on a busy 9600-baud trunk. **auto** listens until it has seen a full token
+rotation, then takes either the address the sweep in progress reaches just after bacpro
+can answer, or the address the next sweep starts with -- never an address any station was
+heard from, slaves included, and never above Max Master. The status shows which MAC was
+chosen and why, and the expected join time. On a simulated trunk of controllers at 1, 2,
+3 bacpro joins in 0.8 s with auto, against 3 -- 6 s with MAC 4 or 60 typed in.
+
+Then run a **Scan** exactly as with IP. MS/TP requests carry at most 480 octets and never
 ask for segmented replies, as clause 9 requires.
+
+### Devices behind a router on the trunk (ALC Local Access, ARC156, other networks)
+
+The Who-Is goes out as a **global broadcast** (DNET 0xFFFF), as it does on BACnet/IP (the
+*Global broadcast* scan setting turns it off for both). The controllers on the trunk
+answer it as usual, and every BACnet router on the trunk forwards it to its other
+networks, so a controller whose Local Access port routes to the ARC156 or MS/TP network it
+sits on, or a BACnet/IP router on the trunk, brings back the devices behind it. They are
+listed with their **network number** and remote address, *via router* MS/TP MAC n; their
+points load and write like any other device: bacpro sends each request to the router's
+MAC with the device's network and address, waits out the router's Reply Postponed, and
+matches the reply. A device-ID range in the scan goes into the Who-Is itself, so on a big
+site only the devices asked for answer. The Network view marks routers and the networks
+behind them.
 
 ### bacpro never disrupts a working trunk
 
@@ -1419,7 +1445,11 @@ where the slave supports FC 43/14, the round-trip time, and its status. Exceptio
 read as meaning, not as failure: `0x0B` *gateway target failed to respond* means the unit
 is absent, `0x0A` *gateway path unavailable* is a gateway fault, and `0x06` *slave busy*
 means the unit exists and should be retried later. All 247 IDs sweep in about two seconds
-at 32-way concurrency. RTU sweeps are sequential, because the bus is.
+at 32-way concurrency. RTU sweeps are sequential, because the bus is, and each absent
+unit costs the sweep's own short timeout (0.3 s) once -- not the connection's read
+timeout twice -- so units 1 -- 247 on RS-485 take about 80 s instead of many minutes.
+Read Device Identification (FC 43) is read whole over RTU, and unit 0 writes go out as a
+broadcast that waits for no reply, as the RTU specification says.
 
 ### Registers
 
@@ -1611,13 +1641,39 @@ test_modbus.py          60 assertions: codec, CRC, TCP/RTU master-slave, RTU ada
 test_modbus_api.py      52 assertions: Modbus HTTP API end to end, RTU connect
 test_discovery.py       73 assertions: device-instance ranges, socket layout, live scan,
                         host-machine port busy, demo isolation, localised ipconfig
+test_rs485_pty.py       MS/TP and Modbus RTU through real OS serial ports (pseudo-terminals
+                        joined by tools/rs485_hub.py): auto-baud, join, scan, load, write,
+                        16 ms converter latency, wrong baud; Linux / macOS only
 test_ui.py              Console Device IP validator vs. server parser, run under Node
+tools/rs485_hub.py      A virtual RS-485 trunk of pseudo-terminals, for interop testing
+tools/interop_mstp.py   bacpro against the open-source bacnet-stack MS/TP server
+tools/interop_modbus_rtu.py  bacpro's RTU master against pymodbus RTU slaves
 ```
 
 Every API route is transport-agnostic. The server resolves a device reference to either an
 `(ip, port)` tuple or an MS/TP MAC, then calls the same `read_property` / `write_property`
 interface on either client. Adding a transport means implementing one client class, not
 touching the UI.
+
+### Testing against other implementations
+
+The suites above test bacpro against its own simulators. Three tools test it against
+independent implementations, over the operating system's real serial path (pyserial,
+termios, tty buffering), on Linux or macOS:
+
+* `tools/rs485_hub.py` joins pseudo-terminals into one RS-485 trunk: octets reach the
+  other stations as they leave the wire, stations at different baud rates garble each
+  other as on a real line, a port can echo or buffer like a USB converter, and talking
+  over another station is counted as a collision.
+* `tools/interop_modbus_rtu.py` runs pymodbus RTU slaves (`pip install pymodbus`) and
+  drives bacpro through the console's API: connect, unit sweep with Device
+  Identification, FC 1/2/3/4 reads (125 registers, 2000 bits), FC 5/6/15/16 writes and read
+  back, an illegal address (exception 2) and an absent unit. Passes at 9600 -- 115200 baud,
+  with a 16 ms converter latency and with an echoing converter.
+* `tools/interop_mstp.py --bacserv <path>` runs the open-source bacnet-stack server
+  (`make BACDL=mstp server`) as third-party MS/TP controllers and drives connect with
+  auto-baud, join, scan, point loads, write / priority array / relinquish at every MS/TP
+  baud rate.
 
 ### Tests
 
@@ -1691,7 +1747,7 @@ unaffected; a web page open in the same browser cannot drive a scan or a write.
 | GET | `/api/audit` | Command log |
 | GET | `/api/mstp/ports` | Serial ports, converters first, with converter, chip family, product, default baud, latency timer, notes and problems; `problems` lists converters with no working driver (`?refresh=1` rescans); `directions` the direction modes |
 | POST | `/api/mstp/check` | Test adapter: `port`, `baud` (rate or `"auto"`), `direction`, `transmit`. Returns `verdict` (`pass`/`warn`/`fail`), `summary`, `fix` and the `checks` list |
-| POST | `/api/mstp/connect` | Open the RS-485 link: `port`, `baud` (rate or `"auto"`), `mac`, `max_master`, `max_info_frames`, `direction` (`auto`, `rts`, `rts-inverted`), `join_wait` s. 400 bad settings, 409 port held by Modbus RTU, 502 open failure or no MS/TP traffic found |
+| POST | `/api/mstp/connect` | Open the RS-485 link: `port`, `baud` (rate or `"auto"`), `mac` (0-127 or `"auto"`, the default; the reply's `mac_choice` says which and why), `max_master`, `max_info_frames`, `direction` (`auto`, `rts`, `rts-inverted`), `join_wait` s. 400 bad settings, 409 port held by Modbus RTU, 502 open failure or no MS/TP traffic found |
 | POST | `/api/mstp/disconnect` | Close the link |
 | GET | `/api/mstp/status` | Link state, ring membership, join hint, warnings, stations heard, statistics |
 | POST | `/api/simulator/start` \| `/stop` | Demo network control |

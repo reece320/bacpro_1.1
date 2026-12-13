@@ -387,6 +387,8 @@ class ModbusRtuSlave(SlaveCore):
                 nbytes = head[6]
                 rest = self.serial.read(nbytes + 2)
                 frame = head + rest
+            elif function == mc.FC_READ_DEVICE_IDENTIFICATION:
+                frame = head                # unit 2B 0E code object crc crc
             else:
                 rest = self.serial.read(1)
                 frame = head + rest

@@ -295,14 +295,16 @@
       toast("Select a serial port first", "error");
       return;
     }
-    const mac = Number($("#macInput").value);
+    const macText = String($("#macInput").value || "").trim().toLowerCase();
+    const autoMac = macText === "" || macText === "auto";
+    const mac = autoMac ? "auto" : Number(macText);
     const maxMaster = Number($("#maxMasterInput").value);
-    if (!Number.isInteger(mac) || mac < 0 || mac > 127) {
-      toast("Our MAC must be 0-127 (masters live at 0-127)", "error");
+    if (!autoMac && (!Number.isInteger(mac) || mac < 0 || mac > 127)) {
+      toast("Our MAC must be auto or 0-127 (masters live at 0-127)", "error");
       return;
     }
-    if (!Number.isInteger(maxMaster) || maxMaster < mac || maxMaster > 127) {
-      toast(`Max Master must be between our MAC (${mac}) and 127`, "error");
+    if (!Number.isInteger(maxMaster) || maxMaster > 127 || (!autoMac && maxMaster < mac)) {
+      toast(`Max Master must be between our MAC (${autoMac ? 0 : mac}) and 127`, "error");
       return;
     }
     const baud = $("#baudSelect").value;
@@ -311,7 +313,9 @@
     btn.innerHTML = '<span class="spinner"></span> Connecting…';
     $("#mstpStatus").innerHTML = baud === "auto"
       ? '<span class="muted">Listening for MS/TP traffic at each baud rate…</span>'
-      : '<span class="muted">Opening port and joining the token ring…</span>';
+      : autoMac
+        ? '<span class="muted">Listening to the token ring to pick a free MAC…</span>'
+        : '<span class="muted">Opening port and joining the token ring…</span>';
     try {
       const data = await postJson("/api/mstp/connect", {
         port,
@@ -321,7 +325,8 @@
         direction: $("#directionSelect").value,
       });
       const st = data.status || {};
-      renderMstpStatus({ connected: true, status: st, adapter: data.adapter });
+      renderMstpStatus({ connected: true, status: st, adapter: data.adapter,
+        mac_choice: data.mac_choice });
       if (data.in_ring) {
         toast(`Joined the MS/TP token ring on ${port} at ${data.baud} baud`, "info");
         setConnPill("ok", "MS/TP online");
@@ -376,12 +381,19 @@
 
   function renderMstpStatus(data) {
     const st = (data && data.status) || {};
+    const choice = (data && data.mac_choice) || null;
     const health = mstpHealth(st);
     const adapter = st.adapter || (data && data.adapter && data.adapter.adapter);
     const rows = [
       `<span class="${health.kind}">${esc(health.text)}</span> · ${esc(st.port || $("#serialPort").value)}`,
-      `MAC ${esc(st.mac)} · ${esc(st.baud)} baud · Max_Master ${esc(st.max_master)}`,
+      `MAC ${esc(st.mac)}${choice && choice.mac === st.mac ? " (auto)" : ""} · ${esc(st.baud)} baud · Max_Master ${esc(st.max_master)}`,
     ];
+    if (choice && choice.mac === st.mac && !st.in_ring && choice.reason) {
+      rows.push(`<span class="muted">${esc(choice.reason)}` +
+        (choice.expected_join_s !== null && choice.expected_join_s !== undefined
+          ? ` · expected to join in about ${esc(Math.max(1, Math.round(choice.expected_join_s)))} s` : "") +
+        "</span>");
+    }
     const hw = [];
     if (adapter) hw.push(esc(adapter));
     if (st.latency_ms !== undefined && st.latency_ms !== null) hw.push(`latency ${esc(st.latency_ms)} ms`);
@@ -2867,7 +2879,8 @@ async function loadDevice(refresh) {
         .map((stn) =>
           "<tr>" +
           `<td class="mono">${esc(stn.mac)}</td>` +
-          `<td>${stn.master ? "Master" : "Slave"}</td>` +
+          `<td>${stn.master ? "Master" : "Slave"}${stn.router
+            ? ` · router to network ${esc((stn.networks || []).join(", "))}` : ""}</td>` +
           `<td class="mono">${stn.next_station == null ? "—" : esc(stn.next_station)}</td>` +
           `<td class="mono">${stn.device_instance == null ? "—" : esc(stn.device_instance)}</td>` +
           `<td class="mono">${esc(stn.frames)}</td>` +

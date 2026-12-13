@@ -18,7 +18,7 @@ from flask import Flask, jsonify, request, send_from_directory
 
 from bacnet import BacnetClient, BacnetSimulator, MstpClient, MstpTransport
 from bacnet import adapter_check, adapters, firewall, netinfo, rs485
-from bacnet.mstp import probe_baud
+from bacnet.mstp import choose_mac, probe_baud, survey_line
 from bacnet.client import DEMO_PORT, BacnetError, BacnetTimeout
 from bacnet.constants import (
     ANALOG_TYPES, OBJECT_SHORT, OBJECT_TYPES, PROPERTIES, SEGMENTATION,
@@ -2347,7 +2347,8 @@ def _presence(job: dict, params: dict) -> None:
     if scan_uses_mstp(transport):
         if not mstp_connected():
             raise RuntimeError("MS/TP is not connected")
-        found = MSTP["transport"].who_is(timeout=timeout)
+        found = MSTP["transport"].who_is(timeout=timeout, ranges=ranges or None,
+                                         global_broadcast=params.get("global", True))
         used = "mstp"
         if ranges:
             found = [iam for iam in found
@@ -2892,11 +2893,13 @@ def api_discover():
         if not mstp_connected():
             return jsonify({"error": "MS/TP is not connected"}), 400
         try:
-            found = MSTP["transport"].who_is(timeout=timeout)
+            found = MSTP["transport"].who_is(
+                timeout=timeout, ranges=ranges or None,
+                global_broadcast=_flag("global", "disc_global"))
         except Exception as exc:  # noqa: BLE001
             return jsonify({"error": str(exc)}), 502
-        # MS/TP Who-Is is a plain broadcast, so a device-instance range is
-        # applied to the replies rather than to the request.
+        # The ranges went into the Who-Is; filter the replies as well, for
+        # devices that answer a ranged Who-Is they are outside of.
         if ranges:
             found = [iam for iam in found
                      if instance_in_ranges(iam.get("device_instance"), ranges)]
@@ -3518,8 +3521,9 @@ def api_mstp_connect():
     body = request.get_json(silent=True) or {}
     port = str(body.get("port", "")).strip()
     baud_text = str(body.get("baud", 38400)).strip().lower()
+    auto_mac = str(body.get("mac", "auto")).strip().lower() in ("auto", "", "none")
     try:
-        mac = _int_field(body, "mac", 1, 0, 127, "MAC address")
+        mac = 1 if auto_mac else _int_field(body, "mac", 1, 0, 127, "MAC address")
         max_master = _int_field(body, "max_master", 127, 0, 127, "Max Master")
         max_info_frames = _int_field(body, "max_info_frames", 4, 1, 100, "Max Info Frames")
         join_wait = float(body.get("join_wait", 6.0))
@@ -3531,7 +3535,7 @@ def api_mstp_connect():
                                  + ", ".join(rs485.DIRECTIONS)}), 400
     if not port:
         return jsonify({"error": "Select the serial port of the RS-485 adapter"}), 400
-    if max_master < mac:
+    if max_master < mac and not auto_mac:
         return jsonify({"error": f"Max Master ({max_master}) must be at least bacpro's "
                                  f"own MAC ({mac})"}), 400
     auto = baud_text in ("auto", "", "0")
@@ -3596,11 +3600,38 @@ def api_mstp_connect():
             except Exception:  # noqa: BLE001
                 pass
 
+        choice = None
+        listen = None
+        if auto_mac:
+            # Map the ring without transmitting, then take the free address
+            # the ring will poll soonest (see mstp.choose_mac).  The survey is
+            # the listen-before-talk, so the transport's own can be short.
+            listen = 0.3
+            try:
+                survey = survey_line(serial_port, max_time=3.0)
+            except Exception:  # noqa: BLE001
+                survey = {}
+            choice = choose_mac(survey, max_master=max_master, ready_in=listen + 0.15)
+            if choice.get("mac") is None:
+                try:
+                    serial_port.close()
+                except Exception:  # noqa: BLE001
+                    pass
+                rs485.release(port, MSTP_OWNER)
+                MSTP["error"] = ("Every MAC address up to Max Master is in use on this "
+                                 "trunk; raise Max Master or free an address.")
+                return jsonify({"error": MSTP["error"], "kind": "no-free-mac"}), 409
+            mac = choice["mac"]
+            choice["masters"] = survey.get("masters") or []
+            choice["rotation_ms"] = (round(survey["rotation"] * 1000, 1)
+                                     if survey.get("rotation") else None)
+
         line_baud = baud
         transport = MstpTransport(
             serial_port, mac=mac, max_master=max_master,
             max_info_frames=max_info_frames, baud=baud, adapter=info,
-            reopen=_mstp_reopen(port, info, lambda: line_baud, direction))
+            reopen=_mstp_reopen(port, info, lambda: line_baud, direction),
+            **({"listen_time": listen} if listen is not None else {}))
         transport.start()
         MSTP.update({
             "transport": transport,
@@ -3612,6 +3643,7 @@ def api_mstp_connect():
             "max_info_frames": max_info_frames,
             "adapter": info,
             "auto_baud": probe,
+            "mac_choice": choice,
             "connected": True,
             "error": None,
         })
@@ -3621,8 +3653,8 @@ def api_mstp_connect():
     # wait a little so a healthy trunk reports "in ring" straight away, and
     # let the UI poll /api/mstp/status for the rest.
     in_ring = transport.wait_for_ring(max(0.0, min(join_wait, 30.0)))
-    return jsonify({"connected": True, "in_ring": in_ring, "baud": baud,
-                    "auto_baud": probe, "adapter": info,
+    return jsonify({"connected": True, "in_ring": in_ring, "baud": baud, "mac": mac,
+                    "mac_choice": choice, "auto_baud": probe, "adapter": info,
                     "status": transport.status()})
 
 
@@ -3700,6 +3732,7 @@ def mstp_summary() -> dict:
         "max_info_frames": MSTP["max_info_frames"],
         "adapter": MSTP["adapter"],
         "auto_baud": MSTP["auto_baud"],
+        "mac_choice": MSTP.get("mac_choice"),
         "error": MSTP["error"] if not transport else (status or {}).get("error"),
         "status": status,
     }
