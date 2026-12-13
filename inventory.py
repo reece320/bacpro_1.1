@@ -19,6 +19,7 @@ site.  Writes are throttled and atomic; nothing here holds a lock across I/O.
 from __future__ import annotations
 
 import json
+import logging
 import os
 import threading
 import time
@@ -312,5 +313,9 @@ def save(force: bool = False) -> None:
         with open(tmp, "w", encoding="utf-8") as handle:
             json.dump(payload, handle, indent=1)
         os.replace(tmp, _STORE_PATH)
-    except Exception:  # noqa: BLE001 - never let a disk problem break a scan
-        pass
+    except Exception as exc:  # noqa: BLE001 - never let a disk problem break a scan
+        # Keep the records dirty so the next save tries again, and say why
+        # in the log: a read-only or full data folder is otherwise invisible.
+        with _ID_GUARD:
+            _DIRTY = True
+        logging.getLogger(__name__).warning("could not save %s: %s", _STORE_PATH, exc)

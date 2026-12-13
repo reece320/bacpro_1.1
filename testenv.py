@@ -26,3 +26,17 @@ if "server" in sys.modules or "run" in sys.modules:
 DATA_DIR = tempfile.mkdtemp(prefix="bacpro-test-")
 os.environ["BACPRO_DATA_DIR"] = DATA_DIR
 atexit.register(shutil.rmtree, DATA_DIR, ignore_errors=True)
+
+
+def skip(reason: str, required: bool = True) -> None:
+    """Report a check that could not run.
+
+    ``required`` marks a skip caused by a missing test dependency (bacpypes3,
+    pymodbus, Node) rather than by the platform.  With
+    ``BACPRO_REQUIRE_ORACLES=1``, as CI sets it, such a skip ends the run with
+    a failure: an interop check that silently skips proves nothing.
+    """
+    if required and os.environ.get("BACPRO_REQUIRE_ORACLES") == "1":
+        print(f"  FAIL  required check could not run: {reason}")
+        raise SystemExit(1)
+    print(f"  SKIP  {reason}")

@@ -90,10 +90,60 @@ def test_parity():
         S.netinfo.directed_broadcasts = real_broadcasts
 
 
+def test_versions():
+    """Every place that shows the version agrees with server.APP_VERSION."""
+    import re
+    print("== version strings ==")
+    version = S.APP_VERSION
+    def read(*parts):
+        with open(os.path.join(HERE, *parts), encoding="utf-8") as handle:
+            return handle.read()
+    rail = re.search(r'class="rail-foot">v([0-9.]+)<', read("static", "index.html"))
+    check("console rail shows APP_VERSION", rail and rail.group(1) == version,
+          rail and rail.group(1))
+    iss = re.search(r'#define AppVersion\s+"([0-9.]+)"', read("installer", "bacpro.iss"))
+    check("installer AppVersion is APP_VERSION", iss and iss.group(1) == version,
+          iss and iss.group(1))
+    spec = read("bacpro.spec")
+    check("exe version resource reads APP_VERSION from server.py",
+          "APP_VERSION = _app_version()" in spec and "version=_version_resource()" in spec)
+    with S.app.test_client() as client:
+        ping = client.get("/api/ping").get_json()
+        status = client.get("/api/status").get_json()
+    check("/api/ping reports APP_VERSION", ping.get("version") == version, ping)
+    check("/api/status reports APP_VERSION", status.get("version") == version,
+          status.get("version"))
+
+
+def test_handlers_exist():
+    """Every function a console event handler calls is defined in app.js.
+
+    "Scan again" on the Discovered devices page called startScan(), which
+    never existed: the click threw a ReferenceError and did nothing.
+    """
+    import re
+    print("== console event handlers ==")
+    with open(os.path.join(HERE, "static", "app.js"), encoding="utf-8") as handle:
+        source = handle.read()
+    called = set(re.findall(
+        r'addEventListener\(\s*"[a-z]+"\s*,\s*(?:\([^)]*\)|\w+)\s*=>\s*\{?\s*'
+        r'(?:await\s+)?([A-Za-z_]\w*)\(', source))
+    called |= set(re.findall(r'addEventListener\(\s*"[a-z]+"\s*,\s*([A-Za-z_]\w*)\s*\)',
+                             source))
+    defined = set(re.findall(r'(?:async\s+)?function\s+([A-Za-z_]\w*)', source))
+    defined |= set(re.findall(r'(?:const|let|var)\s+([A-Za-z_]\w*)\s*=', source))
+    missing = sorted(called - defined)
+    check(f"all {len(called)} handler targets are defined", not missing, missing)
+    check("Scan again on the summary page starts a scan",
+          'scan.addEventListener("click", () => discover())' in source)
+
+
 if __name__ == "__main__":
+    test_versions()
+    test_handlers_exist()
     if shutil.which("node") is None:
-        print("SKIP  node is not installed; the console validator was not checked")
-        raise SystemExit(0)
-    test_parity()
+        testenv.skip("node is not installed; the console validator was not checked")
+    else:
+        test_parity()
     print(f"\n{PASS} passed, {FAIL} failed")
     raise SystemExit(1 if FAIL else 0)

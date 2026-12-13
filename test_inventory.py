@@ -16,6 +16,7 @@ import testenv  # noqa: F401  (first: a private data folder for this run)
 import os
 import sys
 import tempfile
+import threading
 import time
 
 import inventory as inv
@@ -200,7 +201,12 @@ def test_scan_engine():
                     networks=None, global_broadcast=True, unicast_only=False):
         return [dict(iam) for iam in fake_iams]
 
+    # Phase 2 waits until phase 1's rows have been checked: an instant fake
+    # read could otherwise finish a row before "rows start as probing" looks.
+    phase1_checked = threading.Event()
+
     def fake_summary(address, iam):
+        phase1_checked.wait(5)
         instance = iam["device_instance"]
         port = iam.get("port")
         if instance == 1002:
@@ -229,6 +235,7 @@ def test_scan_engine():
               all(row["status"] == "probing" for row in job["devices"]))
         check("I-Am max APDU is carried into the row",
               job["devices"][0]["max_apdu_from_iam"] == 480)
+        phase1_checked.set()
 
         deadline = time.time() + 6
         payload = job
@@ -374,8 +381,44 @@ def test_modbus_identification():
           ModbusMaster._exception_status(0x02) == (True, "exception"))
 
 
+def test_failed_save_is_retried():
+    """A save that fails (read-only or full data folder) keeps the records
+    dirty and logs why, so the next save writes them."""
+    import logging
+    import os
+    import tempfile
+    print("== inventory save failure ==")
+    real_path = inv._STORE_PATH
+    folder = tempfile.mkdtemp(prefix="bacpro-inv-")
+    blocker = os.path.join(folder, "not-a-folder")
+    with open(blocker, "w") as handle:
+        handle.write("x")
+    messages = []
+
+    class Grab(logging.Handler):
+        def emit(self, record):
+            messages.append(record.getMessage())
+
+    grab = Grab()
+    logging.getLogger("inventory").addHandler(grab)
+    try:
+        inv._DIRTY = True
+        inv._STORE_PATH = os.path.join(blocker, "inventory.json")   # parent is a file
+        inv.save(force=True)
+        check("a failed save leaves the registry dirty", inv._DIRTY is True)
+        check("the failure is logged", any("could not save" in m for m in messages), messages)
+        inv._STORE_PATH = os.path.join(folder, "inventory.json")
+        inv.save(force=True)
+        check("the next save writes the file", os.path.exists(inv._STORE_PATH))
+        check("and clears the dirty flag", inv._DIRTY is False)
+    finally:
+        logging.getLogger("inventory").removeHandler(grab)
+        inv._STORE_PATH = real_path
+
+
 def main():
     test_data_folder_is_private()
+    test_failed_save_is_retried()
     test_rtt_model()
     test_breaker()
     test_identity()

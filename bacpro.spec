@@ -50,6 +50,40 @@ try:
 except Exception:  # noqa: BLE001 - PyInstaller is always present in a build
     pass
 
+def _app_version():
+    """APP_VERSION from server.py, the one place the version is set."""
+    import re
+    with open(os.path.join(ROOT, "server.py"), encoding="utf-8") as handle:
+        match = re.search(r'^APP_VERSION = "([0-9.]+)"', handle.read(), re.M)
+    return match.group(1)
+
+
+APP_VERSION = _app_version()
+
+
+def _version_resource():
+    """The Windows version resource, so Explorer and the installer show the
+    same version as the console (Properties > Details)."""
+    try:
+        from PyInstaller.utils.win32 import versioninfo as vi
+    except Exception:  # noqa: BLE001 - only used on Windows
+        return None
+    parts = tuple(int(p) for p in (APP_VERSION.split(".") + ["0"] * 4)[:4])
+    strings = [vi.StringStruct(k, v) for k, v in (
+        ("CompanyName", "bacpro"),
+        ("FileDescription", "bacpro BACnet and Modbus commissioning console"),
+        ("FileVersion", APP_VERSION),
+        ("InternalName", "bacpro"),
+        ("OriginalFilename", "bacpro.exe"),
+        ("ProductName", "bacpro"),
+        ("ProductVersion", APP_VERSION),
+    )]
+    return vi.VSVersionInfo(
+        ffi=vi.FixedFileInfo(filevers=parts, prodvers=parts),
+        kids=[vi.StringFileInfo([vi.StringTable("040904B0", strings)]),
+              vi.VarFileInfo([vi.VarStruct("Translation", [0x0409, 1200])])])
+
+
 a = Analysis(
     ["run.py"],
     pathex=[ROOT],
@@ -97,4 +131,5 @@ exe = EXE(
     codesign_identity=None,
     entitlements_file=None,
     icon=os.path.join(ROOT, "assets", "icon.ico"),
+    version=_version_resource() if sys.platform == "win32" else None,
 )

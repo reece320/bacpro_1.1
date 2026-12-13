@@ -604,7 +604,44 @@ def test_reject_reason_is_reported():
         client.close()
 
 
+def test_segment_ack_follows_the_request_route():
+    """A SegmentACK leaves on the request's socket, to its destination, with
+    its DNET/DADR -- a router drops one without, and the device then never
+    sends the next segment."""
+    print("\n-- SegmentACK through a router --")
+    client = bc.BacnetClient(port=47868, demo_target=False)
+    sender = socket.socket(socket.AF_INET, socket.SOCK_DGRAM)
+    sender.bind(("127.0.0.1", 0))
+    router = socket.socket(socket.AF_INET, socket.SOCK_DGRAM)
+    router.bind(("127.0.0.1", 0))
+    router.settimeout(1.0)
+    try:
+        dest = router.getsockname()
+        slot = {"event": threading.Event(), "value": None, "error": None,
+                "segment_parser": lambda data: (_ for _ in ()).throw(ValueError()),
+                "route": (sender, dest, {"dnet": 5, "dadr": b"\x07"})}
+        with client._pending_lock:
+            client._pending[0x42] = slot
+        client._handle_segment(bytes([0x3C, 0x42, 0, 1]) + b"\x00" * 8, dest)
+        frame, peer = router.recvfrom(1500)
+        check("the ACK came from the request's socket", peer == sender.getsockname(),
+              (peer, sender.getsockname()))
+        info = client._parse_npdu_full(frame[4:])
+        check("the ACK carries the request's DNET 5 / DADR 07",
+              info and info.get("dnet") == 5 and bytes(info.get("dadr") or b"") == b"\x07",
+              frame.hex())
+        check("it is a SegmentACK for invoke 0x42, segment 0",
+              info and info["apdu"][:3] == bytes([0x40, 0x42, 0]), frame.hex())
+    finally:
+        with client._pending_lock:
+            client._pending.pop(0x42, None)
+        client.close()
+        sender.close()
+        router.close()
+
+
 if __name__ == "__main__":
+    test_segment_ack_follows_the_request_route()
     test_npdu_roundtrip()
     test_routed_discovery_and_read()
     test_bbmd_relayed_device()

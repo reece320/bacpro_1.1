@@ -1559,8 +1559,11 @@ Open **Network** and use the **BBMD / foreign device** card:
 
 * **BBMD address** — `10.0.0.5` or `10.0.0.5:47808`.
 * **TTL** — how long the registration lasts (default 300 s). bacpro renews it
-  automatically at roughly two-thirds of the TTL, so a long commissioning session keeps
-  working; if the link drops, the registration expires on its own and the BBMD forgets you.
+  automatically every half TTL (at least every 10 s), so a long commissioning session keeps
+  working and one lost renewal still leaves a second try before the BBMD's TTL + 30 s runs
+  out. A renewal that fails is shown on the card ("Renewal … failing", with the seconds
+  left before the BBMD drops this PC); if the link stays down, the registration expires on
+  its own and the BBMD forgets you.
 * **Register / Unregister** — sends *Register-Foreign-Device* (BVLC 0x05) and reports the
   BBMD's result code, or *Delete-Foreign-Device-Table-Entry* when you unregister.
 * **Read BDT** — the BBMD's Broadcast Distribution Table: the peer BBMDs it forwards to.
@@ -1796,17 +1799,25 @@ unaffected; a web page open in the same browser cannot drive a scan or a write.
 
 | Method | Route | Purpose |
 |---|---|---|
+| GET \| POST | `/api/ping` | Liveness check (`app`, `version`); the desktop window pings it to keep the server alive |
 | GET | `/api/status` | Transport, simulator, MS/TP link state |
 | GET | `/api/modbus/traffic` | Last transactions as raw hex (`limit` 1–200) |
 | POST | `/api/modbus/traffic/clear` | Empty the traffic buffer |
 | GET | `/api/interfaces` | Local IPv4 adapters, netmasks and directed broadcast addresses |
 | GET | `/api/discover` | Who-Is scan (`transport`, `timeout`, `targets`, `instances`, `iface`) |
 | POST | `/api/scan/start` | Two-phase scan job, JSON body (same fields); poll `/api/scan/status?id=` |
+| GET | `/api/scan/status` | Scan job progress and rows (`id`) |
+| POST | `/api/scan/cancel` | Stop a scan job (`id`); rows already read are kept |
+| GET | `/api/inventory` | The persisted identity registry (inventory.json) with address history per device |
 | GET | `/api/device` | Full object inventory for one device |
-| GET | `/api/read` | Read one property |
+| POST | `/api/read` | Read one property (`address`, `object_type`, `instance`, `property`, `array_index`) |
 | GET | `/api/priority` | Read a point's 16-slot priority array |
 | POST | `/api/write` | WriteProperty with priority / relinquish |
 | GET | `/api/audit` | Command log |
+| GET \| POST | `/api/settings` | Read or change settings (flat dict of keys; unknown keys ignored, out-of-range values clamped) |
+| POST | `/api/settings/reset` | Factory defaults for every setting |
+| POST | `/api/cache/clear` | Forget learned device data (`what`: `all`, `memory`, `disk`) |
+| GET | `/api/diagnose` | Try every route to a BACnet/IP device that answered Who-Is but not reads (`address`, `instance`) |
 | GET | `/api/mstp/ports` | Serial ports, converters first, with converter, chip family, product, default baud, latency timer, notes and problems; `problems` lists converters with no working driver (`?refresh=1` rescans); `directions` the direction modes |
 | POST | `/api/mstp/check` | Test adapter: `port`, `baud` (rate or `"auto"`), `direction`, `transmit`. Returns `verdict` (`pass`/`warn`/`fail`), `summary`, `fix` and the `checks` list |
 | POST | `/api/mstp/connect` | Open the RS-485 link: `port`, `baud` (rate or `"auto"`), `mac` (0-127 or `"auto"`, the default; the reply's `mac_choice` says which and why), `max_master`, `max_info_frames`, `direction` (`auto`, `rts`, `rts-inverted`), `join_wait` s. 400 bad settings, 409 port held by Modbus RTU, 502 open failure or no MS/TP traffic found |
@@ -1819,11 +1830,13 @@ unaffected; a web page open in the same browser cannot drive a scan or a write.
 | POST | `/api/bbmd/delete` | Delete one foreign-device entry |
 | GET | `/api/modbus/ports` | Enumerate serial ports |
 | POST | `/api/modbus/connect` \| `/disconnect` | Open / close a Modbus link |
+| POST | `/api/modbus/detect` | Find line settings for an RTU port (`serial_port`, `units`, `timeout`, `direction`, `probe`) |
 | GET | `/api/modbus/status` | Connection + simulator state |
 | POST | `/api/modbus/scan` | Scan a range of unit IDs |
 | POST | `/api/modbus/read` | Read registers or coils |
 | POST | `/api/modbus/write` | Write registers or coils |
-| POST | `/api/modbus/sim/start` \| `/stop` \| `/status` \| `/registers` | Built-in slave simulator |
+| POST | `/api/modbus/sim/start` \| `/stop` | Start / stop the built-in slave simulator |
+| GET | `/api/modbus/sim/status` \| `/registers` | Simulator state and register contents |
 
 ---
 

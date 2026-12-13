@@ -37,9 +37,13 @@ jobs:
       - name: Install dependencies
         run: |
           python -m pip install --upgrade pip
-          python -m pip install -r requirements.txt
+          python -m pip install -r requirements-dev.txt
 
       - name: Run tests
+        env:
+          # An interop check that skips for want of bacpypes3, pymodbus or
+          # Node fails the build instead (see testenv.skip).
+          BACPRO_REQUIRE_ORACLES: "1"
         run: |
           python test_protocol.py
           python test_mstp.py

@@ -1,0 +1,6 @@
+# Test-only extras. CI installs these so the interop checks run instead of
+# skipping: bacpypes3 is the independent BACnet oracle in test_discovery.py,
+# pymodbus the independent Modbus oracle and live server in test_modbus.py.
+-r requirements.txt
+bacpypes3==0.1.1
+pymodbus==3.16.3

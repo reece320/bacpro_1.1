@@ -6,7 +6,6 @@ registered with :func:`register`, which the server calls once at import time.
 from __future__ import annotations
 
 import time
-import traceback
 
 from flask import jsonify, request
 

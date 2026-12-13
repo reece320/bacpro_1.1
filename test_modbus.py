@@ -89,7 +89,7 @@ def test_codec():
             check(f"pymodbus match: {name}", oracle == ours,
                   f"pm={oracle.hex()} ours={ours.hex()}")
     else:
-        print("  SKIP  pymodbus not installed")
+        testenv.skip("pymodbus not installed")
 
     # Response parsing
     body = struct.pack(">HHHH", 1, 2, 3, 4)
@@ -402,7 +402,7 @@ def test_pymodbus_server():
         from pymodbus.server import StartTcpServer
         import threading
     except Exception as exc:  # noqa: BLE001
-        print(f"  SKIP  pymodbus server unavailable ({exc})")
+        testenv.skip(f"pymodbus server unavailable ({exc})")
         return
 
     # pymodbus addresses are 1-based internally; register 10 is block address 11.
