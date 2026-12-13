@@ -53,6 +53,7 @@ MAX_CACHE_HOURS = 720
 DEFAULT_CACHE_HOURS = 168
 
 DENSITIES = ("comfortable", "compact")
+PACES = ("gentle", "balanced", "fast")
 EXPORT_FORMATS = ("csv", "json")
 
 _LOCK = threading.Lock()
@@ -127,6 +128,8 @@ def _clean_poll(raw):
 SPEC = {
     # what to walk
     "enabled_types": (_clean_types, list(DEFAULT_ENABLED)),
+    # how hard bacpro may push a live network (requests in flight, scan width)
+    "net_pace": (lambda v: _as_choice(v, "balanced", PACES), "balanced"),
     # polling
     "poll_ms": (_clean_poll, DEFAULT_POLL_MS),
     "poll_pause_hidden": (lambda v: _as_bool(v, True), True),
@@ -138,8 +141,9 @@ SPEC = {
     "disc_reverify": (lambda v: _as_bool(v, False), False),
     "disc_report_missing": (lambda v: _as_bool(v, True), True),
     # writes
-    "write_priority": (lambda v: _as_int(v, DEFAULT_PRIORITY, MIN_PRIORITY, MAX_PRIORITY),
-                       DEFAULT_PRIORITY),
+    # Priority 6 is reserved (minimum on/off) and never a valid default.
+    "write_priority": (lambda v: (lambda p: DEFAULT_PRIORITY if p == 6 else p)(
+        _as_int(v, DEFAULT_PRIORITY, MIN_PRIORITY, MAX_PRIORITY)), DEFAULT_PRIORITY),
     "write_confirm": (lambda v: _as_bool(v, True), True),
     "write_relinquish_all": (lambda v: _as_bool(v, True), True),
     # display

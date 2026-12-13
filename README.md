@@ -445,13 +445,91 @@ looks like intermittent discovery.
 
 A scan also repeats the Who-Is. UDP broadcast is lossy and a cold controller can take a
 second or two to answer, so bacpro sends three bursts spread across the timeout window
-rather than one datagram and a long wait. That is why a 2-second scan finds devices a
+rather than one datagram and a long wait (one broadcast per adapter per burst). That is why a 2-second scan finds devices a
 single-shot tool misses.
 
 > **UDP port ownership matters.** A BACnet/IP client has to own 47808 to receive
 > broadcast I-Am. If another tool already holds it, bacpro says so in the status bar and
 > falls back to an ephemeral port rather than pretending the network is empty — but in
 > that state only directed/unicast targets will answer.
+
+### Safe on a live building (1.9.0)
+
+A full safety review of everything bacpro sends to a site. The rule throughout: bacpro
+must never be the reason a controller, router or trunk misbehaves.
+
+**MS/TP (RS-485) joins a live trunk by the book.**
+
+* *Listen first.* After **Connect to bus** nothing is transmitted for two seconds. bacpro
+  learns which masters are on the trunk and refuses to join if its MAC is already in use
+  (a duplicate MAC corrupts every frame on the trunk). The connect answer lists the
+  masters it heard.
+* *Never a second token.* The token is regenerated only after the line has been
+  completely silent for T<sub>no_token</sub> + T<sub>slot</sub>×MAC. On a working
+  trunk bacpro waits to be polled into the ring. (It used to claim the token after 0.6 s
+  without a token *addressed to it*, putting a second token on a live trunk.)
+* *Never hold the token waiting.* A reply is awaited for at most 300 ms; a
+  Reply-Postponed releases the token at once and the late answer is still delivered.
+* *One poll-for-master per token pass*, every 50 passes, as clause 9 specifies. The old
+  32-address poll burst on every pass is gone, and so is the bug that dropped the token
+  when the next master was more than 32 addresses away.
+* Echoing USB adapters are recognised. MAC above Max Master is refused, and only
+  standard baud rates are accepted.
+* **Direct MS/TP reads and writes work again.** Every server call passed a `device`
+  argument the MS/TP client did not accept, so point tables came back blank and writes
+  failed.
+
+**Writes never touch another system's command.**
+
+* **Relinquish releases only bacpro's own writes**: the selected priority plus every
+  priority bacpro wrote to that point this session. It used to clear *every* occupied
+  slot, including fire/smoke control at P1–P2, demand limiting, and the controller's own
+  program at P16.
+* Priority 6 (minimum on/off) is reserved and cannot be written. Priorities are named in
+  every picker (1 Manual life safety, 2 Automatic life safety, 5 Critical equipment,
+  8 Manual operator), and a write at 1–5 always asks for confirmation.
+* NaN, infinity, multi-state 0 and malformed binary values are refused before they
+  reach the wire.
+
+**A hard cap on load: Settings → Network load.** Every request (walk, poll, scan,
+fallback, write, BACnet or Modbus) passes one gate:
+
+| Pace | Per controller / router | Per device behind a router | Modbus scan connections |
+|---|---|---|---|
+| Gentle | 1 | 1 | 1 |
+| Balanced (default) | 4 | 2 | 2 |
+| Fast | 8 | 4 | 8 |
+
+The single-read fallback for controllers without ReadPropertyMultiple used to send up
+to 32 parallel requests at one device. It now obeys the same cap.
+
+* **Who-Is sends a quarter of the datagrams**: one broadcast per adapter instead of
+  limited *and* directed broadcasts, each repeated from the receive socket (24 → 6 per
+  scan on one adapter). That is 4× fewer I-Am replies flooding the VLAN and every
+  MS/TP trunk behind a router.
+* Routed requests are no longer sent twice (hop count 255, then 1), and the routed
+  path gets most of the timeout instead of a quarter.
+* **Polling adapts to the device**: the next sweep waits at least four times as long as
+  the last sweep took, so polling never keeps a slow controller or trunk more than
+  about 20 % busy.
+
+**Modbus.**
+
+* TCP replies are matched to their request by transaction id. A late reply used to be
+  taken as the answer to the *next* request: from then on every value shown belonged to
+  the previous register.
+* RTU replies from the wrong unit or function are rejected, and FC 43 identification
+  now works over RTU.
+* Unit 0 (broadcast) is refused. Writes are never retried automatically: a timed-out
+  write is reported, not sent again.
+* The unit sweep sends **one** request per unit (identification only for units that
+  answered) over a few persistent connections. It used to send four pipelined
+  requests per unit over 32 parallel connections: 128 requests at once on a gateway
+  the BMS is also using.
+
+**Exposure.** `python server.py` binds to 127.0.0.1 (it used to bind 0.0.0.0), and
+requests from any non-loopback peer are refused even when they forge `Host: localhost`.
+CSV exports escape cells that Excel would run as formulas.
 
 ### Discovery and point loads at site scale (1.8.1)
 
@@ -1352,8 +1430,15 @@ background refresh.
 Writing to a BACnet point changes real equipment. A command to a supply fan, valve, or
 damper affects the physical plant and the people in the building.
 
-* **Use priority 8 for manual commands.** Higher priorities (1–3) are usually reserved for
-  life-safety and critical interlocks; writing there can override protective logic.
+* **Use priority 8 for manual commands.** Priorities 1–5 belong to life safety and plant
+  protection; writing there can override protective logic, so bacpro always asks first.
+  Priority 6 is reserved and cannot be written.
+* **Relinquish only releases what bacpro wrote.** Commands held by other systems (fire
+  mode, demand limiting, the controller's own program) are never cleared.
+* **Start on Gentle on an unfamiliar or fragile site** (Settings → Network load). Every
+  request bacpro makes obeys that cap.
+* **On MS/TP, use a free MAC inside the other masters' Max Master range.** bacpro listens
+  before joining and refuses a MAC that is already in use.
 * **Always relinquish when you are done.** A forgotten override at priority 8 will hold a
   valve or fan at your value indefinitely, regardless of schedule.
 * **Check the point before you write it.** Writing a setpoint to a valve position, or a

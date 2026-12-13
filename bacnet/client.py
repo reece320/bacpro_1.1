@@ -1097,17 +1097,16 @@ class BacnetClient:
         snet, sadr = route.get("snet"), route.get("sadr")
         via = route.get("via")
 
+        # (A second copy with hop count 1 used to follow each routed rung.
+        # Every router treats 255 and 1 alike, so it only ever sent a slow
+        # MS/TP device the same request twice.)
         if via:
             # Behind a BBMD: address the device, send to the BBMD.
             add(base, tuple(via), {"dnet": snet, "dadr": sadr, "snet": 0})
-            add(base, tuple(via), {"dnet": snet, "dadr": sadr, "snet": 0,
-                                   "hop": 1})
         if snet is not None and sadr:
             # Behind a router: the IP is the router, the DNET is where the
             # device lives.
             add(base, (host, port), {"dnet": snet, "dadr": sadr, "snet": 0})
-            add(base, (host, port), {"dnet": snet, "dadr": sadr, "snet": 0,
-                                     "hop": 1})
 
         add(base, (host, port), {})
         if port != DEFAULT_PORT:
@@ -1192,6 +1191,11 @@ class BacnetClient:
                 remaining = max(0.0, deadline - time.time())
                 if pinned and index == 0:
                     wait = remaining
+                elif index == 0 and kwargs.get("dnet") is not None:
+                    # The routed rung is almost certainly the right one, and the
+                    # device behind it is slow (an MS/TP hop).  Give it most of
+                    # the time instead of re-asking another way after 0.75 s.
+                    wait = max(0.25, remaining * 0.7)
                 else:
                     rungs_left = max(1, len(plan) - index)
                     wait = remaining if rungs_left == 1 else max(0.25,
@@ -1590,13 +1594,17 @@ class BacnetClient:
 
         for entry in ([] if unicast_only else senders):
             sock = entry["sock"]
-            # Limited broadcast still helps on a flat, single-subnet job, and
-            # sending it from every adapter means a multi-homed laptop reaches
-            # all of its subnets rather than only the default-route one.
-            plan.append((sock, ("255.255.255.255", DEFAULT_PORT)))
+            # ONE broadcast per adapter.  The adapter's directed broadcast and
+            # 255.255.255.255 sent from the same adapter reach exactly the same
+            # hosts, so sending both made every controller answer twice -- and
+            # an I-Am to a global Who-Is is usually itself a global broadcast
+            # that every router copies onto every MS/TP trunk.  The limited
+            # broadcast is the fallback when the subnet is unknown.
             own = entry.get("broadcast")
             if own and own != "255.255.255.255":
                 plan.append((sock, (own, DEFAULT_PORT)))
+            else:
+                plan.append((sock, ("255.255.255.255", DEFAULT_PORT)))
 
         # Extra broadcasts the operator typed, plus anything the caller passed.
         extra = []
@@ -1610,7 +1618,12 @@ class BacnetClient:
                 extra.append(candidate)
         for dest in extra:
             if dest not in [d for _, d in plan]:
-                plan.append((senders[0]["sock"], dest))
+                # A directed broadcast must leave the adapter that owns it.
+                owner = next((e["sock"] for e in senders
+                              if e.get("broadcast") == dest[0]), senders[0]["sock"])
+                plan.append((owner, dest))
+
+        broadcast_dests = {dest for _sock, dest in plan}
 
         for dest in explicit:
             plan.append((sender_for(str(dest[0])), dest))
@@ -1621,9 +1634,19 @@ class BacnetClient:
         # the site's own BACnet software (the normal case on a BAS server) and
         # even when Windows Firewall blocks unsolicited inbound 47808, because
         # a reply to an outbound datagram is permitted by the stateful filter.
+        #
+        # Only for *unicast* destinations, though: a unicast reaches one host,
+        # so the second copy costs one datagram.  Repeating every broadcast
+        # from the receiver doubled the I-Am storm on the whole VLAN (and on
+        # every trunk behind a router) for no gain -- broadcast I-Ams to 47808
+        # reach the receiver anyway, and unicast I-Ams to a sender's port are
+        # read on that sender.
         receiver_entry = next((e for e in sockets if e.get("role") == "recv"), None)
         if receiver_entry:
             for _sock, dest in list(plan):
+                is_broadcast = dest in broadcast_dests
+                if is_broadcast:
+                    continue
                 if (receiver_entry["sock"], dest) not in plan:
                     plan.append((receiver_entry["sock"], dest))
 
@@ -1678,7 +1701,8 @@ class BacnetClient:
                     # unicast_only names devices, and 10.0.0.255 is an ordinary
                     # host inside a /23: it gets an Original-Unicast like the rest.
                     function = (BVLC_BROADCAST
-                                if not unicast_only and (host == "255.255.255.255"
+                                if not unicast_only and (dest in broadcast_dests
+                                                         or host == "255.255.255.255"
                                                          or host.endswith(".255"))
                                 else BVLC_UNICAST)
                     stats["sent"] += 1

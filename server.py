@@ -28,7 +28,7 @@ import inventory as inv
 import settings
 
 APP_NAME = "bacpro"
-APP_VERSION = "1.8.1"
+APP_VERSION = "1.9.0"
 
 
 def _data_dir() -> str:
@@ -103,6 +103,13 @@ def refuse_forged_requests():
     except ValueError:
         hostname = None
     if hostname not in _LOOPBACK_NAMES:
+        return jsonify({"error": "bacpro only answers on localhost"}), 403
+    # The Host header is chosen by the client, so it proves nothing about
+    # *where* the request came from: anyone on the site LAN could send
+    # "Host: localhost" to a console bound to 0.0.0.0 and write to the
+    # building's controllers through this laptop.  Check the peer address.
+    peer = request.remote_addr or ""
+    if peer and not (peer.startswith("127.") or peer in ("::1", "::ffff:127.0.0.1")):
         return jsonify({"error": "bacpro only answers on localhost"}), 403
     if not request.path.startswith("/api/"):
         return None
@@ -199,6 +206,107 @@ def _device_sem(key: str) -> threading.Semaphore:
             sem = threading.Semaphore(DEVICE_CONCURRENCY)
             _DEVICE_SEMS[key] = sem
         return sem
+
+
+
+# ---------------------------------------------------------------------------
+# Wire gate: the one place that limits how hard a controller is pushed
+#
+# Every confirmed request bacpro sends -- RPM, ReadProperty, WriteProperty,
+# from a walk, a poll, a scan or a fallback -- passes through ``_wire``.  The
+# pools above decide how much work is *queued*; this decides how many requests
+# are actually *outstanding on the network* at once:
+#
+# * per address: a controller, or a BACnet router and everything behind it
+#   (they share the router's buffers and the MS/TP trunk's bandwidth);
+# * per routed device: an MS/TP or ARCNET controller behind a router answers
+#   one request at a time anyway -- a queue of eight in front of it only makes
+#   the router drop frames;
+# * per MS/TP MAC, and for the whole RS-485 port when connected directly.
+#
+# The single-read fallback (devices without RPM, the smallest controllers on
+# site) used to fan out up to 32 parallel ReadProperty requests at one device
+# with no limit at all.  The limits come from the "Network load" setting.
+# ---------------------------------------------------------------------------
+PACE_LIMITS = {
+    #            per address, per routed device, MS/TP port
+    "gentle":   (1, 1, 1),
+    "balanced": (4, 2, 1),
+    "fast":     (8, 4, 2),
+}
+
+
+class _Gate:
+    """A semaphore whose size is read at acquire time (settings can change)."""
+
+    def __init__(self):
+        self._cond = threading.Condition()
+        self._busy = 0
+        self.peak = 0
+
+    def acquire(self, limit: int):
+        with self._cond:
+            while self._busy >= max(1, limit):
+                self._cond.wait(0.5)
+            self._busy += 1
+            self.peak = max(self.peak, self._busy)
+
+    def release(self):
+        with self._cond:
+            self._busy = max(0, self._busy - 1)
+            self._cond.notify()
+
+
+_GATES: dict = {}
+_GATES_GUARD = threading.Lock()
+
+
+def _gate(key) -> _Gate:
+    with _GATES_GUARD:
+        gate = _GATES.get(key)
+        if gate is None:
+            gate = _GATES[key] = _Gate()
+        return gate
+
+
+def pace_limits() -> tuple:
+    return PACE_LIMITS.get(settings.get("net_pace", "balanced"), PACE_LIMITS["balanced"])
+
+
+class _wire:
+    """``with _wire(address, device):`` around one confirmed request."""
+
+    def __init__(self, address, device=None):
+        self.held = []
+        try:
+            kind, addr = resolve_address(address)
+        except Exception:  # noqa: BLE001 - the request will fail on its own
+            kind, addr = "ip", None
+        per_addr, per_routed, per_port = pace_limits()
+        if kind == "mstp":
+            self.plan = [(("mstp-port",), per_port), (("mstp", addr), 1)]
+        else:
+            self.plan = [(("ip", addr), per_addr)]
+            if addr is not None and device is not None:
+                try:
+                    route = ip_client.route_for(addr, device)
+                except Exception:  # noqa: BLE001
+                    route = {}
+                if route.get("snet") is not None or route.get("via"):
+                    self.plan.append((("routed", addr, int(device)), per_routed))
+
+    def __enter__(self):
+        # Always acquired in the same order (address, then device): no cycles.
+        for key, limit in self.plan:
+            gate = _gate(key)
+            gate.acquire(limit)
+            self.held.append(gate)
+        return self
+
+    def __exit__(self, *exc):
+        while self.held:
+            self.held.pop().release()
+        return False
 
 
 class DeviceSilent(Exception):
@@ -974,6 +1082,11 @@ def _dev_key(address, device=None) -> str:
 
 
 def link_rpm(address, specs, timeout=4.0, device=None):
+    with _wire(address, device):
+        return _link_rpm(address, specs, timeout, device)
+
+
+def _link_rpm(address, specs, timeout=4.0, device=None):
     kind, addr = resolve_address(address)
     if kind == "mstp":
         if not mstp_connected():
@@ -1239,6 +1352,12 @@ def _single_reads(address, specs, key, device, deadline, out=None) -> dict:
 
 def link_read(address, obj_type, instance, prop, index=None, timeout=2.0,
               device=None):
+    with _wire(address, device):
+        return _link_read(address, obj_type, instance, prop, index, timeout, device)
+
+
+def _link_read(address, obj_type, instance, prop, index=None, timeout=2.0,
+               device=None):
     kind, addr = resolve_address(address)
     if kind == "mstp":
         if not mstp_connected():
@@ -1253,6 +1372,13 @@ def link_read(address, obj_type, instance, prop, index=None, timeout=2.0,
 
 def link_write(address, obj_type, instance, prop, value, priority=None,
                index=None, timeout=None, device=None):
+    with _wire(address, device):
+        return _link_write(address, obj_type, instance, prop, value, priority,
+                           index, timeout, device)
+
+
+def _link_write(address, obj_type, instance, prop, value, priority=None,
+                index=None, timeout=None, device=None):
     kind, addr = resolve_address(address)
     # A flat four seconds is what made every write feel like a five-second
     # operation: the ladder spent its budget before the device ever answered.
@@ -1295,6 +1421,8 @@ def safe_read(address, obj_type, instance, prop, index=None, timeout=None,
     key = _dev_key(address, device)
     if timeout is None:
         timeout = inv.timeout_for(key, 1.5)
+    gate = _wire(address, device)
+    gate.__enter__()
     started = time.time()
     try:
         if kind == "mstp":
@@ -1317,6 +1445,8 @@ def safe_read(address, obj_type, instance, prop, index=None, timeout=None,
         if _answered(exc):
             _heard(key)
         return None
+    finally:
+        gate.__exit__(None, None, None)
 
 def _hex_mac(raw) -> Optional[str]:
     """Render a downstream MAC (bytes) as a compact hex string, or None."""
@@ -2162,6 +2292,7 @@ def load_device(address, inst: int, refresh: bool = False,
     # unplugged).  The sweep gave up after one probe and every row keeps its
     # last value, so the console can say so instead of hanging for minutes.
     stale = False
+    sweep_ms = None
     if walked_now and has_live:
         live_objects = [dict(o) for o in meta["objects"]]
     elif not refresh and time.time() - meta.get("loaded_at", 0) <= fresh_window and has_live:
@@ -2183,7 +2314,9 @@ def load_device(address, inst: int, refresh: bool = False,
         if not stale:
             meta["loaded_at"] = time.time()
     else:
+        sweep_started = time.time()
         live_objects = read_live_batch(address, meta["objects"], device=inst)
+        sweep_ms = round((time.time() - sweep_started) * 1000)
         stale = device_silent(key)
         # Keep the cache in step with what the operator is now looking at, so
         # the next poll shows the refreshed values instead of the pre-refresh
@@ -2215,6 +2348,10 @@ def load_device(address, inst: int, refresh: bool = False,
             "truncated": meta.get("truncated", False),
             "skipped_types": meta.get("skipped_types", 0),
             "stale": stale,
+            # How long this poll's sweep took.  The console spaces polls by a
+            # multiple of it, so polling never occupies more than a fraction
+            # of a slow controller or MS/TP trunk.
+            "sweep_ms": sweep_ms,
         },
     }
 
@@ -3213,6 +3350,43 @@ def api_priority():
         return jsonify({"error": str(exc)}), 502
 
 
+RESERVED_PRIORITY = 6        # clause 19.2.3: minimum on/off, never written
+
+
+def write_value_problem(obj_type: int, value) -> Optional[str]:
+    """Why ``value`` must not be written as a present-value, or None.
+
+    The encoder would happily send NaN or infinity to an analog output, or
+    state 0 to a multi-state object; a controller may accept either and do
+    something nobody intended with it.
+    """
+    import math
+    if obj_type in (0, 1, 2):
+        try:
+            number = float(value)
+        except (TypeError, ValueError):
+            return "analog values must be a number"
+        if isinstance(value, bool) or not math.isfinite(number):
+            return "analog values must be a finite number"
+        if abs(number) > 3.4e38:
+            return "value is outside the REAL range"
+    elif obj_type in (3, 4, 5):
+        if isinstance(value, bool):
+            return None
+        text = str(value).strip().lower()
+        if text not in ("0", "1", "true", "false", "active", "inactive", "on", "off"):
+            return "binary values must be active/inactive (1/0)"
+    elif obj_type in (13, 14, 19):
+        try:
+            number = float(value)
+        except (TypeError, ValueError):
+            return None if isinstance(value, str) and value.strip() else \
+                "multi-state values must be a state number"
+        if number != int(number) or number < 1:
+            return "multi-state values are state numbers starting at 1"
+    return None
+
+
 @app.route("/api/write", methods=["POST"])
 def api_write():
     body = request.get_json(silent=True) or {}
@@ -3238,8 +3412,22 @@ def api_write():
 
     if priority is not None and not 1 <= priority <= 16:
         return jsonify({"error": "priority must be 1-16"}), 400
+    if priority == RESERVED_PRIORITY:
+        return jsonify({"error": "priority 6 is reserved for the device's own "
+                        "minimum on/off timing and must not be written"}), 400
     if not relinquish and value in (None, ""):
         return jsonify({"error": "value is required"}), 400
+    if not relinquish and prop == PROPERTIES["present-value"]:
+        problem = write_value_problem(obj_type, value)
+        if problem:
+            return jsonify({"error": problem}), 400
+
+    try:
+        kind, addr = resolve_address(address)
+    except (TypeError, ValueError) as exc:
+        return jsonify({"error": f"bad address: {exc}"}), 400
+    wkey = f"{kind}:{addr}/{device_instance}/{obj_type}:{instance}"
+    owned = set((WRITTEN.get(wkey) or {}).get("priorities") or [])
 
     started = time.time()
     entry = {
@@ -3257,35 +3445,36 @@ def api_write():
         "error": None,
     }
     try:
-        if relinquish and relinquish_all:
-            # Relinquish every priority that is actually driving the point,
-            # not just the one the operator happened to select.  A point held
-            # by the control program at P16 and by an operator at P8 needs both
-            # cleared before it returns to its own logic.
-            timeout = max(0.75, inv.timeout_for(_dev_key(address, device), 1.5))
-            try:
-                arr = link_read(address, obj_type, instance,
-                                PROPERTIES["priority-array"], timeout=timeout,
-                                device=device)
-            except Exception:  # noqa: BLE001
-                arr = None
-            if isinstance(arr, list) and arr:
-                slots = [i + 1 for i, v in enumerate(arr[:16]) if v is not None]
-            else:
-                slots = list(range(1, 17))
+        if relinquish:
+            # Release only what bacpro itself put there.  The priority array is
+            # shared with every other system on the site: fire and smoke
+            # control (P1-P2), demand limiting (P3-P5), the BMS front end and
+            # the controller's own program (often P16).  Clearing every
+            # occupied slot -- what "relinquish all" used to do -- could cancel
+            # a life-safety command or leave an output at its relinquish
+            # default.  So "all" means: the selected slot plus every slot this
+            # session wrote to this point, and nothing else.
+            slots = set()
+            if priority is not None:
+                slots.add(priority)
+            if relinquish_all:
+                slots |= owned
             if not slots:
-                slots = [priority] if priority else list(range(1, 17))
+                raise RuntimeError("Choose the priority to relinquish: bacpro has "
+                                   "not written this point in this session")
             cleared = []
-            for slot in slots:
+            failures = []
+            for slot in sorted(slots):
                 try:
                     link_write(address, obj_type, instance, prop, None,
                                priority=slot, device=device)
                     cleared.append(slot)
-                except Exception:  # noqa: BLE001 - keep clearing the rest
-                    pass
+                except Exception as exc:  # noqa: BLE001 - keep clearing the rest
+                    failures.append(f"P{slot}: {exc}")
             entry["priorities_cleared"] = cleared
             if not cleared:
-                raise RuntimeError("No priority accepted a relinquish")
+                raise RuntimeError("No priority accepted a relinquish ("
+                                   + "; ".join(failures) + ")")
         else:
             link_write(address, obj_type, instance, prop, value, priority=priority,
                        device=device)
@@ -3300,14 +3489,20 @@ def api_write():
     entry["elapsed_ms"] = round((time.time() - started) * 1000)
     audit(entry)
 
-    # Remember that this point was touched by hand, so the table can badge it.
-    kind, addr = resolve_address(address)
-    wkey = f"{kind}:{addr}/{device_instance}/{obj_type}:{instance}"
-    if relinquish and relinquish_all:
-        WRITTEN.pop(wkey, None)
+    # Remember that this point was touched by hand, so the table can badge it,
+    # and which priorities bacpro holds, so a relinquish can release exactly
+    # those and nothing that belongs to another system.
+    if relinquish:
+        left = owned - set(entry.get("priorities_cleared") or [])
+        if left:
+            WRITTEN[wkey]["priorities"] = sorted(left)
+            WRITTEN[wkey]["priority"] = min(left)
+        else:
+            WRITTEN.pop(wkey, None)
     else:
         WRITTEN[wkey] = {
             "priority": priority,
+            "priorities": sorted(owned | ({priority} if priority else set())),
             "value": json_safe(value),
             "time": entry["time"],
         }
@@ -3459,18 +3654,40 @@ def api_mstp_ports():
     return jsonify({"ports": ports})
 
 
+# Listen-only time before the laptop may transmit on a trunk.
+MSTP_LISTEN_SECONDS = float(os.environ.get("BACPRO_MSTP_LISTEN", "2.0"))
+MSTP_BAUDS = (9600, 19200, 38400, 57600, 76800, 115200)
+
+
 @app.route("/api/mstp/connect", methods=["POST"])
 def api_mstp_connect():
+    """Join an MS/TP trunk -- safely.
+
+    The node listens first (nothing is transmitted) so a duplicate MAC is
+    caught before it can corrupt the trunk, and the answer tells the operator
+    which masters were heard and whether bacpro has been polled into the ring.
+    """
     body = request.get_json(silent=True) or {}
     port = str(body.get("port", "")).strip()
-    baud = int(body.get("baud", 38400))
-    mac = int(body.get("mac", 1))
-    max_master = int(body.get("max_master", 127))
+    try:
+        baud = int(body.get("baud", 38400))
+        mac = int(body.get("mac", 1))
+        max_master = int(body.get("max_master", 127))
+    except (TypeError, ValueError):
+        return jsonify({"error": "baud, MAC and Max Master must be numbers"}), 400
 
     if not port:
         return jsonify({"error": "serial port is required"}), 400
+    if baud not in MSTP_BAUDS:
+        return jsonify({"error": "baud must be one of "
+                        + ", ".join(str(b) for b in MSTP_BAUDS)}), 400
     if not 0 <= mac <= 127:
-        return jsonify({"error": "MAC address must be 0-127"}), 400
+        return jsonify({"error": "MAC address must be 0-127 (MS/TP masters)"}), 400
+    if not 1 <= max_master <= 127:
+        return jsonify({"error": "Max Master must be 1-127"}), 400
+    if mac > max_master:
+        return jsonify({"error": f"MAC {mac} is above Max Master {max_master}: "
+                        "no master would ever poll it into the ring"}), 400
 
     disconnect_mstp()
     try:
@@ -3482,8 +3699,15 @@ def api_mstp_connect():
         MSTP["error"] = f"Could not open {port}: {exc}"
         return jsonify({"error": MSTP["error"]}), 502
 
-    transport = MstpTransport(serial_port, mac=mac, max_master=max_master)
+    transport = MstpTransport(serial_port, mac=mac, max_master=max_master,
+                              listen_time=MSTP_LISTEN_SECONDS)
     transport.start()
+    transport.wait_joined(MSTP_LISTEN_SECONDS + 1.0)
+    status = transport.status()
+    if transport.fault:
+        transport.stop()
+        MSTP["error"] = transport.fault
+        return jsonify({"error": transport.fault, "status": status}), 409
     MSTP.update({
         "transport": transport,
         "client": MstpClient(transport),
@@ -3494,8 +3718,11 @@ def api_mstp_connect():
         "connected": True,
         "error": None,
     })
-    time.sleep(0.8)  # let the token state machine settle
-    return jsonify({"connected": True, "status": transport.status()})
+    heard = status.get("masters_seen") or []
+    note = (f"Heard masters {', '.join(map(str, heard))}. bacpro joins the ring "
+            "when one of them polls its MAC." if heard else
+            "No other master heard: bacpro will run the token on this trunk.")
+    return jsonify({"connected": True, "status": status, "note": note})
 
 
 @app.route("/api/mstp/disconnect", methods=["POST"])
@@ -3533,4 +3760,6 @@ except Exception as exc:  # noqa: BLE001
 
 
 if __name__ == "__main__":
-    app.run(host="0.0.0.0", port=5001, threaded=True, use_reloader=False)
+    # Loopback only.  This console writes to live building controllers; it
+    # must never be reachable from the site network.
+    app.run(host="127.0.0.1", port=5001, threaded=True, use_reloader=False)

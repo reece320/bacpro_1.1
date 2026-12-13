@@ -113,9 +113,206 @@ def test_loopback():
         transport.stop()
 
 
+class ScriptNode:
+    """A scripted MS/TP master on the far end of a FakeSerial pair."""
+
+    def __init__(self, serial, mac, on_frame):
+        import threading
+        self.serial, self.mac, self.on_frame = serial, mac, on_frame
+        self.buffer = b""
+        self.seen = []
+        self.running = True
+        threading.Thread(target=self.loop, daemon=True).start()
+
+    def send(self, ftype, dest, data=b"", src=None):
+        self.serial.write(build_frame(ftype, dest, self.mac if src is None else src, data))
+
+    def loop(self):
+        while self.running:
+            n = self.serial.in_waiting
+            if not n:
+                time.sleep(0.002)
+                continue
+            self.buffer += self.serial.read(n)
+            while True:
+                parsed = parse_frame(self.buffer)
+                if not parsed:
+                    break
+                ftype, dest, src, data, used = parsed
+                self.buffer = self.buffer[used:]
+                if isinstance(ftype, int):
+                    self.seen.append((ftype, dest, src))
+                    self.on_frame(self, ftype, dest, src, data)
+
+
+def test_live_bus_safety():
+    from bacnet.mstp import (MstpTransport, MstpClient, FRAME_TOKEN,
+                             FRAME_POLL_FOR_MASTER, FRAME_REPLY_TO_POLL,
+                             FRAME_REPLY_POSTPONED, FRAME_DATA_NOT_EXPECTING_REPLY,
+                             npdu_to_apdu, apdu_to_npdu)
+    from bacnet.mstp_sim import make_bus
+    import threading
+    print("== live-bus safety ==")
+
+    # 1. An active ring (10 <-> 20) that never polls us: we must stay silent.
+    ours, far = make_bus()
+    node = ScriptNode(far, 10, lambda *a: None)
+    stop = threading.Event()
+
+    def ring():
+        while not stop.is_set():
+            node.send(FRAME_TOKEN, 20, src=10)
+            time.sleep(0.015)
+            node.send(FRAME_TOKEN, 10, src=20)
+            time.sleep(0.015)
+    threading.Thread(target=ring, daemon=True).start()
+    t = MstpTransport(ours, mac=5, listen_time=0.3)
+    t.start()
+    time.sleep(1.6)
+    check("never transmits on a live ring it was not polled into",
+          t.stats["frames_sent"] == 0 and not node.seen, (t.stats, node.seen[:3]))
+    check("learns the masters on the trunk", {10, 20} <= set(t.status()["masters_seen"]),
+          t.status()["masters_seen"])
+    # The ring polls our MAC: now we may answer.
+    node.send(FRAME_POLL_FOR_MASTER, 5, src=20)
+    time.sleep(0.2)
+    check("answers Poll-For-Master once joined",
+          (FRAME_REPLY_TO_POLL, 20, 5) in node.seen, node.seen[-3:])
+    stop.set(); t.stop(); node.running = False
+
+    # 2. Duplicate MAC during the listen phase: refuse to join.
+    ours, far = make_bus()
+    node = ScriptNode(far, 7, lambda *a: None)
+    t = MstpTransport(ours, mac=7, listen_time=0.5)
+    t.start()
+    time.sleep(0.1)
+    node.send(FRAME_TOKEN, 9, src=7)
+    time.sleep(1.2)
+    check("duplicate MAC detected", bool(t.fault) and "already used" in t.fault, t.fault)
+    check("nothing sent with a duplicate MAC", t.stats["frames_sent"] == 0, t.stats)
+    try:
+        t.request(b"\x10\x08", 0xFF, expecting_reply=False, timeout=0.5)
+        refused = False
+    except Exception:
+        refused = True
+    check("requests refused while faulted", refused)
+    t.stop(); node.running = False
+
+    # 3. Reply-Postponed: the token is released immediately and the late reply
+    #    (sent when the device next holds the token) is still delivered.
+    ours, far = make_bus()
+    pending = {}
+    holds = []
+
+    def device(node, ftype, dest, src, data):
+        if dest != node.mac:
+            return
+        if ftype == FRAME_POLL_FOR_MASTER:
+            node.send(FRAME_REPLY_TO_POLL, src)
+        elif ftype == 5:   # DATA_EXPECTING_REPLY
+            apdu = npdu_to_apdu(data)
+            pending["invoke"] = apdu[2]
+            pending["at"] = time.time()
+            node.send(FRAME_REPLY_POSTPONED, src)
+        elif ftype == FRAME_TOKEN:
+            if "at" in pending:
+                holds.append(time.time() - pending.pop("at"))
+            if "invoke" in pending:
+                ack = bytes([0x30, pending.pop("invoke"), 0x0C]) + bytes.fromhex(
+                    "0c00400065194d3e7503004f4b3f")
+                node.send(FRAME_DATA_NOT_EXPECTING_REPLY, src, apdu_to_npdu(ack))
+            node.send(FRAME_TOKEN, src)
+    node = ScriptNode(far, 2, device)
+    t = MstpTransport(ours, mac=1, max_master=4, listen_time=0.1)
+    t.start()
+    t.wait_joined(2)
+    value = None
+    try:
+        value = MstpClient(t).read_property(2, 0, 101, 77, timeout=2.0, retries=0,
+                                            device=12345)
+    except Exception as exc:  # noqa: BLE001
+        value = exc
+    check("late reply after Reply-Postponed is delivered", value == "OK", value)
+    check("token released right after Reply-Postponed",
+          bool(holds) and max(holds) < 0.25, holds)
+    t.stop(); node.running = False
+
+    # 4. Echoing adapter: our own frames come back; no fault, still works.
+    import queue
+    from bacnet.mstp_sim import FakeSerial, MstpSlaveSim
+    a_to_b, b_to_a = queue.Queue(), queue.Queue()
+
+    class Echo(FakeSerial):
+        def write(self, data):
+            self.rx.put(bytes(data))
+            return super().write(data)
+    ours, far = Echo(b_to_a, a_to_b), FakeSerial(a_to_b, b_to_a)
+    slave = MstpSlaveSim(far, mac=2, master_mac=1)
+    slave.start()
+    t = MstpTransport(ours, mac=1, listen_time=0.1)
+    t.start()
+    t.wait_joined(2)
+    try:
+        name = MstpClient(t).read_property(2, 1, 101, PROPERTIES["object-name"])
+    except Exception as exc:  # noqa: BLE001
+        name = exc
+    check("echoing adapter is not taken for a duplicate MAC",
+          t.fault is None and isinstance(name, str), (t.fault, name))
+    check("echoes recognised", t.stats["echoes"] > 0, t.stats)
+    t.stop(); slave.stop()
+
+    # 5. Next master far away (gap > 32 addresses): the token is still passed.
+    ours, far = make_bus()
+
+    def master60(node, ftype, dest, src, data):
+        if dest != node.mac:
+            return
+        if ftype == FRAME_POLL_FOR_MASTER:
+            node.send(FRAME_REPLY_TO_POLL, src)
+        elif ftype == FRAME_TOKEN:
+            node.send(FRAME_TOKEN, src)
+    node = ScriptNode(far, 60, master60)
+    t = MstpTransport(ours, mac=1, max_master=127, listen_time=0.1)
+    t.start()
+    deadline = time.time() + 12
+    while time.time() < deadline and t.status()["next_station"] != 60:
+        time.sleep(0.05)
+    check("finds a successor 59 addresses away", t.status()["next_station"] == 60,
+          t.status())
+    time.sleep(0.3)
+    tokens_to_60 = sum(1 for f in node.seen if f[0] == FRAME_TOKEN)
+    check("token circulates with the far master", tokens_to_60 > 3, tokens_to_60)
+    t.stop(); node.running = False
+
+    # 6. Configuration guards.
+    try:
+        MstpTransport(ours, mac=90, max_master=40)
+        bad = False
+    except ValueError:
+        bad = True
+    check("MAC above Max Master refused", bad)
+
+
+def test_who_is_range_encoding():
+    print("== MS/TP Who-Is range ==")
+    from bacnet.mstp import MstpTransport
+    sent = {}
+
+    class Grab(MstpTransport):
+        def request(self, apdu, dest, expecting_reply=True, timeout=3.0):
+            sent["apdu"] = apdu
+            return b""
+    t = Grab(None, mac=1)
+    t.who_is(low=1000, high=1000, timeout=0)
+    check("range limits are context Unsigned (16.10.1)",
+          sent["apdu"] == bytes.fromhex("1008 0a03e8 1a03e8".replace(" ", "")), sent["apdu"].hex())
+
+
 def main():
     test_framing()
     test_loopback()
+    test_live_bus_safety()
+    test_who_is_range_encoding()
     print(f"\n{PASS} passed, {FAIL} failed")
     return 1 if FAIL else 0
 

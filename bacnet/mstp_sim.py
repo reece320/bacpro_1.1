@@ -155,11 +155,13 @@ class MstpSlaveSim(BacnetSimulator):
             self._handle_rpm(apdu, None)
 
 
-def build_loopback(mac: int = 1, slave_mac: int = 2, max_master: int = 127):
+def build_loopback(mac: int = 1, slave_mac: int = 2, max_master: int = 127,
+                   listen_time: float = 0.2):
     """Create a started master transport talking to a simulated device."""
     master_serial, slave_serial = make_bus()
     slave = MstpSlaveSim(slave_serial, mac=slave_mac, master_mac=mac)
     slave.start()
-    transport = MstpTransport(master_serial, mac=mac, max_master=max_master)
+    transport = MstpTransport(master_serial, mac=mac, max_master=max_master,
+                              listen_time=listen_time)
     transport.start()
     return transport, slave

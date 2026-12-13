@@ -289,12 +289,185 @@ def test_pymodbus_server():
         master.close()
 
 
+class ScriptedTcpSlave:
+    """A raw Modbus/TCP server whose behaviour each test scripts."""
+
+    def __init__(self, handler):
+        import socket as _s
+        import threading as _t
+        self.handler = handler
+        self.requests = []
+        self.connections = 0
+        self.open_now = 0
+        self.peak_open = 0
+        self.lock = _t.Lock()
+        self.srv = _s.socket(_s.AF_INET, _s.SOCK_STREAM)
+        self.srv.setsockopt(_s.SOL_SOCKET, _s.SO_REUSEADDR, 1)
+        self.srv.bind(("127.0.0.1", 0))
+        self.srv.listen(32)
+        self.port = self.srv.getsockname()[1]
+        self.running = True
+        _t.Thread(target=self.accept, daemon=True).start()
+
+    def accept(self):
+        import threading as _t
+        while self.running:
+            try:
+                conn, _ = self.srv.accept()
+            except OSError:
+                return
+            with self.lock:
+                self.connections += 1
+                self.open_now += 1
+                self.peak_open = max(self.peak_open, self.open_now)
+            _t.Thread(target=self.serve, args=(conn,), daemon=True).start()
+
+    def serve(self, conn):
+        try:
+            while self.running:
+                head = conn.recv(7)
+                if len(head) < 7:
+                    break
+                txn, _p, length, unit = struct.unpack(">HHHB", head)
+                pdu = conn.recv(length - 1)
+                self.requests.append((txn, unit, pdu))
+                reply = self.handler(self, txn, unit, pdu)
+                if reply is not None:
+                    conn.sendall(struct.pack(">HHHB", txn, 0, len(reply) + 1, unit) + reply)
+        except OSError:
+            pass
+        finally:
+            with self.lock:
+                self.open_now -= 1
+            conn.close()
+
+    def close(self):
+        self.running = False
+        self.srv.close()
+
+
+def test_safety():
+    print("== Modbus safety ==")
+    from modbus.master import ModbusMaster, TcpTransport, RtuTransport
+
+    # 1. A reply that arrives after its request timed out must never be taken
+    #    as the answer to the next request.
+    def slow_first(server, txn, unit, pdu):
+        address = struct.unpack(">H", pdu[1:3])[0]
+        if len(server.requests) == 1:
+            time.sleep(0.5)
+        return bytes([3, 2]) + struct.pack(">H", address)   # value = address
+    srv = ScriptedTcpSlave(slow_first)
+    master = ModbusMaster(TcpTransport("127.0.0.1", srv.port, timeout=0.2),
+                          unit=1, timeout=0.2, retries=0)
+    try:
+        master.read_holding_registers(100, 1)
+        first = "answered"
+    except Exception:
+        first = "timed out"
+    time.sleep(0.5)
+    values = [master.read_holding_registers(addr, 1)[0] for addr in (200, 300)]
+    check("first read timed out", first == "timed out", first)
+    check("later reads get their own registers, not stale replies",
+          values == [200, 300], values)
+    master.close(); srv.close()
+
+    # 2. A write that gets no answer is reported, never re-sent.
+    srv = ScriptedTcpSlave(lambda server, txn, unit, pdu:
+                           None if pdu[0] == 6 else bytes([3, 2, 0, 1]))
+    master = ModbusMaster(TcpTransport("127.0.0.1", srv.port, timeout=0.2),
+                          unit=1, timeout=0.2, retries=2)
+    try:
+        master.write_register(10, 1234)
+        outcome = "ok"
+    except Exception:
+        outcome = "error"
+    time.sleep(0.1)
+    writes = [r for r in srv.requests if r[2][0] == 6]
+    check("unanswered write raises", outcome == "error", outcome)
+    check("unanswered write is sent exactly once", len(writes) == 1, len(writes))
+
+    # 3. Unit 0 is broadcast: refused before anything is sent.
+    before = len(srv.requests)
+    for label, call in (("write", lambda: master.write_register(1, 1, unit=0)),
+                        ("read", lambda: master.read_holding_registers(0, 1, unit=0))):
+        try:
+            call()
+            refused = False
+        except mc.ModbusError as exc:
+            refused = "broadcast" in str(exc)
+        check(f"unit 0 {label} refused", refused)
+    check("nothing sent for unit 0", len(srv.requests) == before)
+    master.close(); srv.close()
+
+    # 4. The unit sweep keeps few connections open, one request each.
+    def present_1_and_5(server, txn, unit, pdu):
+        if unit in (1, 5):
+            return bytes([3, 2, 0, 7]) if pdu[0] == 3 else bytes([pdu[0] | 0x80, 1])
+        return bytes([pdu[0] | 0x80, 0x0B])
+    srv = ScriptedTcpSlave(present_1_and_5)
+    master = ModbusMaster(TcpTransport("127.0.0.1", srv.port, timeout=0.3),
+                          unit=1, timeout=0.3)
+    results = master.scan(units=range(1, 21), timeout=0.3, workers=2)
+    online = [r["unit"] for r in results if r["online"]]
+    check("sweep finds units 1 and 5", online == [1, 5], online)
+    check("sweep opens at most 2 connections", srv.connections <= 2, srv.connections)
+    absent_requests = [r for r in srv.requests if r[1] not in (1, 5)]
+    check("one request per absent unit", len(absent_requests) == 18, len(absent_requests))
+    master.close(); srv.close()
+
+    # 5. RTU: a reply from the wrong unit is rejected; FC 43 is read whole.
+    class FakeLine:
+        def __init__(self):
+            self.rx = bytearray()
+            self.reply = b""
+
+        @property
+        def in_waiting(self):
+            return len(self.rx)
+
+        def read(self, n=1):
+            chunk = bytes(self.rx[:n]); del self.rx[:n]
+            return chunk
+
+        def write(self, data):
+            self.rx += self.reply
+
+        def flush(self):
+            pass
+
+        def reset_input_buffer(self):
+            self.rx.clear()
+
+        def close(self):
+            pass
+    rtu = RtuTransport.__new__(RtuTransport)
+    rtu.port, rtu.baudrate, rtu.timeout = "fake", 19200, 0.2
+    rtu._serial, rtu._lock = FakeLine(), __import__("threading").Lock()
+    rtu._frame_gap = 0.002
+    master = ModbusMaster(rtu, unit=3, timeout=0.2, retries=0)
+    rtu._serial.reply = mc.build_rtu(4, bytes([3, 2, 0, 9]))      # unit 4 answers
+    try:
+        master.read_holding_registers(0, 1)
+        wrong = "accepted"
+    except mc.ModbusError as exc:
+        wrong = str(exc)
+    check("RTU reply from another unit is rejected", "does not match" in wrong, wrong)
+    ident = bytes([0x2B, 0x0E, 1, 1, 0, 0, 3, 0, 4]) + b"ACME" + bytes([1, 3]) + b"X10" \
+        + bytes([2, 3]) + b"1.2"
+    rtu._serial.reply = mc.build_rtu(3, ident)
+    info = master.read_device_identification(3)
+    check("RTU FC 43 identification read whole",
+          info["named"].get("VendorName") == "ACME" or "ACME" in str(info), info)
+
+
 def main():
     started = time.time()
     test_codec()
     test_formats()
     test_tcp()
     test_rtu()
+    test_safety()
     test_pymodbus_server()
     elapsed = time.time() - started
     print(f"\n{PASS} passed, {FAIL} failed  ({elapsed:.1f}s)")

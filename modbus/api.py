@@ -76,6 +76,43 @@ def _require_master():
     return master
 
 
+# Parallel TCP connections a unit sweep may open, per "Network load" pace.
+SCAN_WORKERS = {"gentle": 1, "balanced": 2, "fast": 8}
+
+
+def _scan_workers() -> int:
+    try:
+        import settings
+        return SCAN_WORKERS.get(settings.get("net_pace", "balanced"), 2)
+    except Exception:  # noqa: BLE001
+        return 2
+
+
+def _float(body, key, default, low, high):
+    try:
+        value = float(body.get(key, default) or default)
+    except (TypeError, ValueError):
+        return default
+    if value != value:
+        return default
+    return max(low, min(high, value))
+
+
+def _unit_arg(body, master):
+    """The request's unit id (None = the connection's), or raise ValueError."""
+    unit = body.get("unit")
+    if unit in (None, ""):
+        return None
+    try:
+        unit = int(unit)
+    except (TypeError, ValueError):
+        raise ValueError("unit id must be a number")
+    try:
+        return master.check_unit(unit)
+    except mc.ModbusError as exc:
+        raise ValueError(str(exc))
+
+
 def _int(body, key, default):
     try:
         return int(body.get(key, default))
@@ -109,8 +146,8 @@ def register(app, audit=None):
         body = request.get_json(silent=True) or {}
         mode = str(body.get("mode", "tcp")).lower()
         unit = _int(body, "unit", 1)
-        timeout = float(body.get("timeout", 2.0) or 2.0)
-        if not 1 <= unit <= 247:
+        timeout = _float(body, "timeout", 2.0, 0.1, 30.0)
+        if not (1 <= unit <= 247 or (unit == 255 and mode != "rtu")):
             return jsonify({"error": "unit id must be 1-247"}), 400
 
         _disconnect()
@@ -169,14 +206,14 @@ def register(app, audit=None):
         function = _int(body, "function", mc.FC_READ_HOLDING_REGISTERS)
         address = _int(body, "address", 0)
         count = max(1, min(125, _int(body, "count", 1)))
-        timeout = float(body.get("timeout", 0.4) or 0.4)
+        timeout = _float(body, "timeout", 0.4, 0.05, 5.0)
         if end - start + 1 > MAX_SCAN_UNITS:
             return jsonify({"error": "range too large"}), 400
 
         started = time.time()
         results = master.scan(units=range(start, end + 1), function=function,
                               address=address, count=count, timeout=timeout,
-                              workers=32)
+                              workers=_scan_workers())
         online = [r for r in results if r.get("online")]
         return jsonify({
             "start": start,
@@ -201,8 +238,10 @@ def register(app, audit=None):
         function = _int(body, "function", mc.FC_READ_HOLDING_REGISTERS)
         address = _int(body, "address", 0)
         count = _int(body, "count", 10)
-        unit = body.get("unit")
-        unit = int(unit) if unit not in (None, "") else None
+        try:
+            unit = _unit_arg(body, master)
+        except ValueError as exc:
+            return jsonify({"error": str(exc)}), 400
         fmt = str(body.get("format", "u16"))
         if function not in (mc.FC_READ_COILS, mc.FC_READ_DISCRETE_INPUTS,
                             mc.FC_READ_HOLDING_REGISTERS, mc.FC_READ_INPUT_REGISTERS):
@@ -257,10 +296,14 @@ def register(app, audit=None):
             return jsonify({"error": str(exc)}), 409
 
         kind = str(body.get("kind", "register")).lower()
-        unit = body.get("unit")
-        unit = int(unit) if unit not in (None, "") else None
+        try:
+            unit = _unit_arg(body, master)
+        except ValueError as exc:
+            return jsonify({"error": str(exc)}), 400
         address = _int(body, "address", 0)
         fmt = str(body.get("format", "u16"))
+        if not 0 <= address <= 65535:
+            return jsonify({"error": "address must be 0-65535"}), 400
 
         try:
             if kind == "coil":

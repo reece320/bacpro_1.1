@@ -131,7 +131,12 @@ def main():
     check("traffic records a unit", last["unit"] in units_seen, str(last))
     check("traffic records a function code", last["function"] in (1, 2, 3, 4, 5, 6, 15, 16), str(last))
     check("traffic keeps request hex", " " in last["request"] and len(last["request"]) >= 11, last["request"])
-    check("traffic keeps response hex", len(last["response"]) >= 11, last["response"])
+    answered = [item for item in traffic if item["response"]]
+    check("traffic keeps response hex",
+          bool(answered) and all(len(item["response"]) >= 11 for item in answered),
+          str(answered[-1:]))
+    check("absent units are logged as timeouts",
+          any(item["unit"] == 6 and item["error"] for item in traffic), str(traffic[-1:]))
     check("traffic times the exchange", isinstance(last["ms"], (int, float)), str(last))
     check("traffic honours the limit", len(client.get("/api/modbus/traffic?limit=2").get_json()["traffic"]) <= 2)
     r = client.post("/api/modbus/traffic/clear")

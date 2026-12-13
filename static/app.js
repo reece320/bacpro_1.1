@@ -34,6 +34,7 @@
   // returns.
   const CFG_DEFAULTS = {
     poll_ms: POLL_MS,
+    net_pace: "balanced",
     poll_pause_hidden: true,
     disc_timeout: 3,
     disc_global: true,
@@ -218,7 +219,7 @@
         max_master: Number($("#maxMasterInput").value),
       });
       renderMstpStatus(data);
-      toast(`MS/TP master online on ${port}`, "info");
+      toast(data.note || `MS/TP master online on ${port}`, "info", 6000);
       setConnPill("ok", "MS/TP online");
     } catch (err) {
       $("#mstpStatus").innerHTML = `<span class="bad">${esc(err.message)}</span>`;
@@ -249,6 +250,12 @@
       `<span class="ok">Connected</span> · ${esc(st.port || $("#serialPort").value)}`,
       `MAC ${esc(st.mac)} · ${esc(st.baud)} baud · max ${esc(st.max_master)}`,
     ];
+    if (st.masters_seen && st.masters_seen.length) {
+      rows.push(`masters heard: ${esc(st.masters_seen.join(", "))}`);
+    }
+    if (st.state === "waiting-for-token") {
+      rows.push('<span class="muted">Waiting to be polled into the token ring</span>');
+    }
     if (st.stats) {
       const s = st.stats;
       rows.push(
@@ -1621,7 +1628,7 @@ async function loadDevice(refresh) {
       }
       if (event.target.closest("#livePill")) {
         state.live = !state.live;
-        $("#statusPoll").textContent = state.live ? "Live polling 4 s" : "Live polling paused";
+        $("#statusPoll").textContent = state.live ? "Live polling on" : "Live polling paused";
         renderPoints(panel, points);
       }
     });
@@ -2335,11 +2342,9 @@ async function loadDevice(refresh) {
     form.innerHTML =
       `<div class="row"><label>Value${valueControl}</label>` +
       `<label>Priority<select id="cmdPriority">` +
-      Array.from({ length: 16 }, (_, i) => {
-        const p = i + 1;
+      PRIORITY_CHOICES.map((p) => {
         const sel = p === Number(cfg("write_priority")) ? " selected" : "";
-        const label = p === 8 ? "8 — operator" : String(p);
-        return `<option value="${p}"${sel}>${label}</option>`;
+        return `<option value="${p}"${sel}>${esc(priorityLabel(p))}</option>`;
       }).join("") +
       "</select></label></div>" +
       '<div class="command-actions">' +
@@ -2396,9 +2401,15 @@ async function loadDevice(refresh) {
       else if (o.type === 19) value = Number(raw);
       else if (o.type === 0 || o.type === 1 || o.type === 2) value = Number(raw);
     }
-    if (cfg("write_confirm")) {
+    const critical = !relinquish && priority >= 1 && priority <= 5;
+    if (cfg("write_confirm") || critical) {
       const what = relinquish
-        ? `Relinquish ${o.name}? The point returns to automatic control.`
+        ? `Relinquish ${o.name}? bacpro releases ${cfg("write_relinquish_all")
+            ? "every priority it wrote to this point" : "priority " + priority}; ` +
+          "commands held by other systems stay in place."
+        : critical
+        ? `Priority ${priorityLabel(priority)} outranks life-safety and plant-protection ` +
+          `logic on most sites.\n\nWrite ${value} to ${o.name} at priority ${priority} anyway?`
         : `Write ${value} to ${o.name} at priority ${priority}?`;
       if (!window.confirm(what)) return;
     }
@@ -2432,7 +2443,7 @@ async function loadDevice(refresh) {
       const cleared = res.audit && res.audit.priorities_cleared;
       toast(
         relinquish
-          ? `Relinquished ${o.name}${cleared && cleared.length ? ` (P${cleared.join(", P")})` : " on all priorities"}`
+          ? `Relinquished ${o.name}${cleared && cleared.length ? ` (P${cleared.join(", P")})` : ""}`
           : `Wrote ${value} to ${o.name} @ P${priority}`,
         "info"
       );
@@ -2672,7 +2683,11 @@ async function loadDevice(refresh) {
       ["CRC errors", stats.crc_errors],
       ["Timeouts", stats.timeouts],
       ["Polls", stats.polls],
-      ["Next station", mstpStatus.ns],
+      ["Reply postponed", stats.postponed],
+      ["Link state", mstpStatus.state],
+      ["Next station", mstpStatus.next_station],
+      ["Masters heard", (mstpStatus.masters_seen || []).join(", ") || null],
+      ["Fault", mstpStatus.fault],
     ];
     statRows.forEach(([k, v]) => {
       const row = el("div", "info-row");
@@ -3563,6 +3578,17 @@ async function loadDevice(refresh) {
         .join("");
   }
 
+  /* ---------------------------------------------------------- priorities */
+  // ASHRAE 135 Table 19-1.  Shown everywhere a priority is chosen, because on
+  // a live building P1-P5 belong to life-safety and plant protection, and P6
+  // is reserved for the device's minimum on/off timing.
+  const PRIORITY_NAMES = {
+    1: "Manual life safety", 2: "Automatic life safety", 5: "Critical equipment",
+    6: "Minimum on/off (reserved)", 8: "Manual operator",
+  };
+  const PRIORITY_CHOICES = Array.from({ length: 16 }, (_, i) => i + 1).filter((p) => p !== 6);
+  const priorityLabel = (p) => (PRIORITY_NAMES[p] ? `${p} — ${PRIORITY_NAMES[p]}` : String(p));
+
   /* ---------------------------------------------------------------- settings */
   async function loadSettings() {
     try {
@@ -3580,26 +3606,41 @@ async function loadDevice(refresh) {
     {
       id: "discovery",
       title: "Discovery",
-      note: "How bacpro looks for controllers. The global broadcast reaches "
-        + "segments behind a BACnet router.",
+      note: "How a scan looks for controllers. A scan sends Who-Is and reads "
+        + "only each device's name and model; points are read when you open one.",
       fields: [
-        { key: "disc_timeout", label: "Who-Is wait", type: "number",
+        { key: "disc_timeout", label: "Listen for replies", type: "number",
           min: 1, max: 30, step: 0.5, unit: "s",
-          hint: "3 s suits most sites." },
-        { key: "disc_global", label: "Global broadcast", type: "toggle",
-          hint: "Reaches routers downstream." },
-        { key: "disc_networks", label: "Routed networks", type: "text",
-          placeholder: "100, 200", hint: "ARCNET / MS-TP numbers." },
-        { key: "disc_reverify", label: "Re-verify known devices", type: "toggle",
-          hint: "Re-read devices already known." },
-        { key: "disc_report_missing", label: "Report devices that stopped answering", type: "toggle" },
+          hint: "3 s suits most sites. Raise it for large MS/TP trunks behind routers." },
+        { key: "disc_global", label: "Include devices behind routers", type: "toggle",
+          hint: "Global broadcast: reaches MS/TP and ARCNET networks. Off = local subnet only." },
+        { key: "disc_networks", label: "Network numbers to ask directly", type: "text",
+          placeholder: "100, 200",
+          hint: "Only for routers that do not forward a global broadcast." },
+        { key: "disc_reverify", label: "Also ask known devices directly", type: "toggle",
+          hint: "Sends one Who-Is to each address already in the inventory. Finds devices whose broadcast reply was lost." },
+        { key: "disc_report_missing", label: "Flag known devices that did not answer", type: "toggle" },
+      ],
+    },
+    {
+      id: "load",
+      title: "Network load",
+      note: "How hard bacpro may push a live site. Every read, write, walk and "
+        + "scan obeys this, BACnet and Modbus alike.",
+      fields: [
+        { key: "net_pace", label: "Pace", type: "select",
+          options: [["gentle", "Gentle"], ["balanced", "Balanced (recommended)"],
+                    ["fast", "Fast"]],
+          hint: "Gentle for fragile or busy sites, Fast only on a quiet network. " +
+            "Requests in flight per controller: 1 / 4 / 8; per device behind a router: " +
+            "1 / 2 / 4; Modbus scan connections: 1 / 2 / 8." },
       ],
     },
     {
       id: "polling",
       title: "Polling",
-      note: "How often the open device is re-read. The interval grows with the "
-        + "object count.",
+      note: "How often the open device is re-read. The interval stretches "
+        + "automatically for large or slow devices so polling never keeps one busy.",
       fields: [
         { key: "poll_ms", label: "Refresh interval", type: "number", scale: 1000,
           min: 1, max: 60, step: 1, unit: "s" },
@@ -3613,11 +3654,11 @@ async function loadDevice(refresh) {
         + "device accepts.",
       fields: [
         { key: "write_priority", label: "Default priority", type: "select",
-          options: Array.from({ length: 16 }, (_, i) => [String(i + 1),
-            i + 1 === 8 ? "8 — operator" : String(i + 1)]) },
+          options: PRIORITY_CHOICES.map((p) => [String(p), priorityLabel(p)]),
+          hint: "8 is the normal operator level. 1–5 belong to life safety and plant protection." },
         { key: "write_confirm", label: "Ask before writing", type: "toggle" },
-        { key: "write_relinquish_all", label: "Relinquish clears every priority", type: "toggle",
-          hint: "Off releases only the slot selected in the drawer." },
+        { key: "write_relinquish_all", label: "Relinquish releases all of bacpro's writes", type: "toggle",
+          hint: "Every priority bacpro wrote to the point this session. Slots held by other systems are never touched." },
       ],
     },
     {
@@ -3641,16 +3682,15 @@ async function loadDevice(refresh) {
     {
       id: "routing",
       title: "Routing & BBMD",
-      note: "For sites the local broadcast cannot reach: register with the site "
-        + "BBMD, or name the networks a router hides.",
+      note: "For sites the local broadcast cannot reach (another subnet, a VPN): "
+        + "register with the site BBMD as a foreign device.",
       fields: [
         { key: "route_bbmd", label: "BBMD address", type: "text",
           placeholder: "10.0.0.5 or 10.0.0.5:47808" },
         { key: "route_ttl", label: "Foreign-device TTL", type: "number",
           min: 30, max: 3600, step: 30, unit: "s" },
-        { key: "route_foreign", label: "Register as a foreign device automatically", type: "toggle" },
-        { key: "route_networks", label: "Networks behind the router", type: "text",
-          placeholder: "100, 200" },
+        { key: "route_foreign", label: "Register as a foreign device automatically", type: "toggle",
+          hint: "Re-registers every TTL/2 while bacpro runs." },
       ],
     },
     {
@@ -4230,8 +4270,16 @@ async function loadDevice(refresh) {
         o.status,
       ]);
     });
+    // A point name that starts with = + - @ is a formula to Excel; a name
+    // like '=HYPERLINK(...)' read from a device would run when the file is
+    // opened.  Prefix text cells with ' so they stay text (numbers are left
+    // alone, so a negative value is still a number).
+    const safeCell = (cell) => {
+      const text = String(cell === null || cell === undefined ? "" : cell);
+      return /^[=+\-@\t\r]/.test(text) && !/^-?\d+(\.\d+)?$/.test(text) ? "'" + text : text;
+    };
     const csv = rows
-      .map((r) => r.map((cell) => `"${String(cell).replace(/"/g, '""')}"`).join(","))
+      .map((r) => r.map((cell) => `"${safeCell(cell).replace(/"/g, '""')}"`).join(","))
       .join("\r\n");
     const blob = new Blob([csv], { type: "text/csv;charset=utf-8" });
     const link = document.createElement("a");
@@ -4476,7 +4524,12 @@ async function loadDevice(refresh) {
       const count = (state.data && state.data.objects)
         ? state.data.objects.length : 0;
       const base = (state.settings && state.settings.poll_ms) || POLL_MS;
-      return Math.min(30000, base + Math.floor(count / 250) * 1000);
+      const bySize = base + Math.floor(count / 250) * 1000;
+      // Duty-cycle cap: wait at least four sweep-times between sweeps, so a
+      // slow device (an MS/TP trunk behind a router, an old controller) is
+      // never kept more than ~20% busy by polling, whatever the interval.
+      const sweep = (state.data && state.data.stats && state.data.stats.sweep_ms) || 0;
+      return Math.min(60000, Math.max(bySize, sweep * 4));
     };
     const poll = () => {
       // Never stack polls.  A device with thousands of objects can take longer

@@ -1037,6 +1037,13 @@ def test_scan_safeguards():
           client.get("/api/status", headers={"Host": "attacker.example:5001"}).status_code == 403)
     check("a foreign Host cannot load the console either",
           client.get("/", headers={"Host": "attacker.example"}).status_code == 403)
+    lan = {"REMOTE_ADDR": "10.20.30.40"}
+    check("a site-LAN peer spoofing Host: localhost is refused",
+          client.post("/api/write", json={}, headers={"Host": "localhost:5001"},
+                      environ_base=lan).status_code == 403)
+    check("a site-LAN peer cannot load the console",
+          client.get("/", headers={"Host": "127.0.0.1:5001"},
+                     environ_base=lan).status_code == 403)
     check("a cross-site request is refused",
           client.get("/api/status", headers={"Sec-Fetch-Site": "cross-site"}).status_code == 403)
     check("a foreign Origin is refused",

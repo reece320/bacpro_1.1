@@ -1,3 +1,19 @@
+# ROUND M — v1.9.0 (live-building safety review)
+
+- [x] MS/TP: listen-before-join, duplicate-MAC refusal, token only on silent line
+- [x] MS/TP: bounded token hold, Reply-Postponed, one PFM per pass, far successor
+- [x] MS/TP: server read/write path fixed (device kwarg), Who-Is range encoding
+- [x] Relinquish releases only bacpro's own priorities; P6 blocked; P1-5 confirm
+- [x] Write value validation (finite analog, multi-state >= 1, binary)
+- [x] Network load setting + wire gate on every request (incl. single-read fallback)
+- [x] Who-Is: one broadcast per adapter; routed ladder de-duplicated
+- [x] Adaptive polling (<= ~20 % duty)
+- [x] Modbus: txn matching, RTU unit check, no unit 0, no write retries
+- [x] Modbus: one-probe unit sweep on few persistent connections; RTU FC 43
+- [x] server.py binds loopback; non-loopback peers refused; CSV formula escaping
+- [x] Settings copy rewritten; duplicate routed-networks field removed
+- [x] Full suite green (759 checks, was 724)
+
 # ROUND L — v1.8.0
 
 ## 1. Scan always lands on Discovered devices
