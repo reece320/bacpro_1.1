@@ -5,7 +5,9 @@
       baud-mismatch garbling, converter latency / echo, collision log)
 - [x] tools/interop_modbus_rtu.py vs pymodbus: PASS 9600-115200, 16 ms latency, echo
 - [x] tools/interop_mstp.py vs bacnet-stack bacserv (smoke run: join 4.2 s, Who-Is, reads)
-- [ ] Full bacnet-stack run through the server API at every baud rate (needs approval)
+- [x] Full bacnet-stack run through the server API at 38400 (4 devices: join 3.4 s, discover 2.3 s, 40 points, read 73 ms, 0 collisions)
+- [x] BACnet error names corrected to ASHRAE 135 numbering (40 write-access-denied, 31 unknown-object, ...); harness writes to a point the device reports
+- [ ] bacnet-stack run at 9600/19200/76800/115200 (needs approval)
 - [x] test_rs485_pty.py: MS/TP + RTU through real OS serial ports (42 checks)
 
 ## 2. Modbus RTU fixes

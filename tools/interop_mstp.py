@@ -80,6 +80,7 @@ def run(bacserv: str, baud: int, count: int, latency: float, echo: bool,
 
         loads = []
         points = 0
+        first_objects = []
         for mac in macs:
             started = time.perf_counter()
             res = client.get(f"/api/device?address=mstp:{mac}&instance={100000 + mac}&refresh=1")
@@ -98,40 +99,61 @@ def run(bacserv: str, baud: int, count: int, latency: float, echo: bool,
                 result["errors"].append(f"mstp:{mac}: {len(blank)} points without a name")
             loads.append(elapsed)
             points += len(objects)
+            if mac == macs[0]:
+                first_objects = objects
         result["points"] = points
         result["load_s_each"] = [round(x, 2) for x in loads]
 
-        # Write, read back, relinquish -- on the first controller's AV 0.
+        # Write, read back, relinquish -- on a commandable point the first
+        # controller actually reported (analog value/output first, then binary).
         mac = macs[0]
         dev = 100000 + mac
-        started = time.perf_counter()
-        res = client.post("/api/write", json={"address": f"mstp:{mac}", "object_type": 2,
-                                              "instance": 0, "value": 42.5, "priority": 8,
-                                              "device_instance": dev})
-        result["write_ms"] = round((time.perf_counter() - started) * 1000)
-        if res.status_code != 200 or not (res.get_json() or {}).get("ok"):
-            result["errors"].append(f"write: {res.status_code} {res.get_json()}")
-        value = (client.post("/api/read", json={"address": f"mstp:{mac}", "object_type": 2,
-                                                "instance": 0, "device_instance": dev})
-                 .get_json() or {}).get("value")
-        if value is None or abs(float(value) - 42.5) > 0.01:
-            result["errors"].append(f"read back after write: {value}")
-        pa = (client.get(f"/api/priority?address=mstp:{mac}&object_type=2&instance=0"
-                         f"&device={dev}").get_json() or {}).get("priority_array") or []
-        if len(pa) != 16 or pa[7] is None or abs(float(pa[7]) - 42.5) > 0.01:
-            result["errors"].append(f"priority array slot 8: {pa[7] if len(pa) == 16 else pa}")
-        res = client.post("/api/write", json={"address": f"mstp:{mac}", "object_type": 2,
-                                              "instance": 0, "relinquish": True,
-                                              "priority": 8, "device_instance": dev})
-        if res.status_code != 200 or not (res.get_json() or {}).get("ok"):
-            result["errors"].append(f"relinquish: {res.status_code} {res.get_json()}")
+        target = None
+        for wanted in (2, 1, 5, 4):
+            target = next((o for o in first_objects if o.get("type") == wanted), None)
+            if target is not None:
+                break
+        if target is None:
+            result["errors"].append(f"mstp:{mac}: no commandable AV/AO/BV/BO to write")
+        else:
+            otype, inst = target["type"], target["instance"]
+            analog = otype in (1, 2)
+            wrote = 42.5 if analog else 1
+            result["write_target"] = f"{target.get('type_name') or otype}:{inst}"
+            point = {"address": f"mstp:{mac}", "object_type": otype, "instance": inst,
+                     "device_instance": dev}
 
-        # Read speed: 20 back-to-back present-value reads.
-        started = time.perf_counter()
-        for _ in range(20):
-            client.post("/api/read", json={"address": f"mstp:{mac}", "object_type": 2,
-                                           "instance": 0, "device_instance": dev})
-        result["read_ms_avg"] = round((time.perf_counter() - started) * 1000 / 20, 1)
+            def same(value):
+                if value is None:
+                    return False
+                if analog:
+                    return abs(float(value) - wrote) < 0.01
+                return value in (1, True, "active")
+
+            started = time.perf_counter()
+            res = client.post("/api/write", json=dict(point, value=wrote, priority=8))
+            result["write_ms"] = round((time.perf_counter() - started) * 1000)
+            if res.status_code != 200 or not (res.get_json() or {}).get("ok"):
+                result["errors"].append(f"write {result['write_target']}: "
+                                        f"{res.status_code} {res.get_json()}")
+            value = (client.post("/api/read", json=point).get_json() or {}).get("value")
+            if not same(value):
+                result["errors"].append(f"read back after write: {value}")
+            pa = (client.get(f"/api/priority?address=mstp:{mac}&object_type={otype}"
+                             f"&instance={inst}&device={dev}").get_json() or {}
+                  ).get("priority_array") or []
+            if len(pa) != 16 or not same(pa[7]):
+                result["errors"].append(
+                    f"priority array slot 8: {pa[7] if len(pa) == 16 else pa}")
+            res = client.post("/api/write", json=dict(point, relinquish=True, priority=8))
+            if res.status_code != 200 or not (res.get_json() or {}).get("ok"):
+                result["errors"].append(f"relinquish: {res.status_code} {res.get_json()}")
+
+            # Read speed: 20 back-to-back present-value reads.
+            started = time.perf_counter()
+            for _ in range(20):
+                client.post("/api/read", json=point)
+            result["read_ms_avg"] = round((time.perf_counter() - started) * 1000 / 20, 1)
 
         status = (client.get("/api/mstp/status").get_json() or {}).get("status") or {}
         stats = status.get("stats") or {}

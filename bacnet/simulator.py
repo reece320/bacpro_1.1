@@ -671,7 +671,12 @@ class BacnetSimulator:
             return
         value, kind = self._lookup(obj_type, obj_instance, prop_id, index, owner)
         if value is None and kind is None:
-            self._send_error(invoke, obj_type, obj_instance, prop_id, addr)
+            if self._lookup(obj_type, obj_instance, 75, None, owner) == (None, None):
+                # No such object: class object (1), unknown-object (31)
+                self._send_error(invoke, obj_type, obj_instance, prop_id, addr,
+                                 error_class=1, code=31)
+            else:
+                self._send_error(invoke, obj_type, obj_instance, prop_id, addr)
             return
 
         body = self._encode_value(value, kind)
@@ -1070,14 +1075,15 @@ class BacnetSimulator:
                     break
 
         if point is None or device is None:
+            # class object (1), unknown-object (31)
             self._send_error(invoke, obj_type, obj_instance, prop_id, addr,
-                             service=0x0F)
+                             error_class=1, code=31, service=0x0F)
             return
 
         if prop_id != P_PRESENT_VALUE or obj_type not in COMMANDABLE:
             # write-access-denied
             self._send_error(invoke, obj_type, obj_instance, prop_id, addr,
-                             error_class=2, code=9, service=0x0F)
+                             error_class=2, code=40, service=0x0F)
             self._log_write(device, point, value, priority, "denied")
             return
 

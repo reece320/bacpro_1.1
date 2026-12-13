@@ -46,15 +46,36 @@ BVLC_RESULT_CODES = {
 }
 
 ERROR_CODES = {
+    # BACnetErrorCode, ASHRAE 135 clause 21.  Real controllers (ALC, Distech,
+    # bacnet-stack...) send these numbers, so the names must match them.
     0: "other",
-    9: "write access denied",
+    2: "configuration in progress",
+    3: "device busy",
+    5: "file access denied",
+    7: "inconsistent parameters",
+    9: "invalid data type",
+    13: "invalid parameter data type",
+    16: "missing required parameter",
+    17: "no objects of the specified type",
+    18: "no space for object",
+    20: "no space to write property",
+    25: "operational problem",
+    26: "password failure",
+    27: "read access denied",
+    29: "service request denied",
+    30: "timeout",
+    31: "unknown object",
     32: "unknown property",
+    36: "unsupported object type",
     37: "value out of range",
-    40: "invalid data type",
-    42: "invalid configuration data",
-    45: "invalid priority",
+    40: "write access denied",
+    41: "character set not supported",
+    42: "invalid array index",
+    44: "not a COV property",
+    45: "optional functionality not supported",
+    46: "invalid configuration data",
+    47: "datatype not supported",
     50: "property is not an array",
-    51: "invalid array index",
 }
 
 DEFAULT_PORT = 47808

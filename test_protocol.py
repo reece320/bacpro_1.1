@@ -82,6 +82,26 @@ def main():
         except BacnetError as exc:
             text = str(exc).lower()
             check("analog-input write rejected", "denied" in text or "write" in text, exc)
+            check("write-access-denied is code 40 and named so",
+                  exc.error_code == 40 and "write access denied" in text, exc)
+        try:
+            client.write_property(addr, 2, 4000, PROPERTIES["present-value"], 1.0, priority=8)
+            check("write to a missing object rejected", False, "no error raised")
+        except BacnetError as exc:
+            check("missing object is class object / unknown-object (31)",
+                  exc.error_class == 1 and exc.error_code == 31
+                  and "unknown object" in str(exc).lower(), exc)
+        try:
+            client.read_property(addr, 2, 4000, PROPERTIES["present-value"])
+            check("read of a missing object rejected", False, "no error raised")
+        except BacnetError as exc:
+            check("read of a missing object names unknown-object",
+                  exc.error_code == 31 and "unknown object" in str(exc).lower(), exc)
+        from bacnet.client import ERROR_CODES
+        check("error names follow ASHRAE 135 numbering",
+              ERROR_CODES[9] == "invalid data type" and ERROR_CODES[40] == "write access denied"
+              and ERROR_CODES[42] == "invalid array index" and ERROR_CODES[31] == "unknown object",
+              ERROR_CODES)
 
         print("== ReadPropertyMultiple ==")
         before = sim.requests
