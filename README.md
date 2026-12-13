@@ -154,7 +154,11 @@ signing the binary resolves this.
    *device-instance-range* parameters (ASHRAE 135 clause 16.10.1), so a controller
    answers only if its instance falls inside the window. This is the fastest way to
    find one known device on a busy network, and it also works over MS/TP, where the
-   range is applied to the I-Am replies.
+   range is applied to the I-Am replies. A filter bacpro cannot use exactly as typed is
+   refused with the part it could not read (`'abc' is not a device ID or range`), so
+   `1001, abc` or `99999999` never turns into a different scan from the one you meant.
+   Device IDs run 0 -- 4194302; a range that runs past the top (`1001-9999999`) means "to
+   the end".
 4. Check **Network adapter**. This is the NIC the Who-Is leaves by, and it matters
    more than anything else on this page. A commissioning laptop is usually on three
    networks at once — wired to the plant, Wi-Fi to the office, VPN to head office —
@@ -1148,63 +1152,293 @@ the problem is permissions, range, or addressing.
 ## 5. MS/TP over RS-485
 
 BACnet MS/TP is the two-wire RS-485 field bus used by VAVs, fan coils, and unitary
-controllers. bacpro implements the full MS/TP master node: token passing, Poll-For-Master,
-frame CRC, and the master state machine — so a USB-to-RS-485 converter on your laptop
-becomes a BACnet MS/TP station.
+controllers. bacpro implements the MS/TP master node of ASHRAE 135 clause 9 — frame
+format and CRCs exactly as Annex G specifies them, the receive state machine, token
+passing, Poll For Master, Reply Postponed, and every master-node state — so a USB-to-RS-485
+converter on your laptop becomes a well-behaved MS/TP station that joins a live trunk
+without disturbing it.
 
-### Hardware
+### Supported USB to RS-485 converters
 
-You need a **USB to RS-485 converter** (FTDI, CH340, CP2102, or similar) that appears as a
-COM port. Two-wire, half-duplex. Most industrial converters handle the direction control
-automatically; if yours has a separate RTS toggle, it must be set to auto.
+Every USB to RS-485 converter is a USB UART chip behind an RS-485 transceiver, and the chip
+decides what matters: the driver, how long received bytes are held before the PC sees them,
+and which baud rates it can generate. bacpro identifies the chip from the converter's USB
+IDs and descriptor strings, lists it by name, budgets its timing for that chip, and tells
+you what to do when it is not working.
 
-### Wiring
+| Converter / chip | Driver | Receive latency | Notes |
+|---|---|---|---|
+| **NOVUS USB-i485** (FTDI) | FTDI VCP (Windows Update); Linux `ftdi_sio`; macOS built in | 16 ms default, set to 1 ms | Automatic direction. See below |
+| **Carrier / ALC USB Link (USB-L)** (Silicon Labs CP210x) | CP210x VCP (installed with i-Vu / WebCTRL, Windows Update or silabs.com); Linux `cp210x` | about 2 ms | Local Access port at 115200. See below |
+| Any **FTDI** converter (FT232R, FT-X, FT2232/4232, FT232H), B&B / Advantech, Sealevel, Elsner | as NOVUS | 16 ms default, set to 1 ms | Counterfeit chips (product ID 0000) are flagged |
+| **Silicon Labs CP210x** (CP2102/4/5/8, CP2102N) | as USB-L | about 2 ms | |
+| **WCH CH340 / CH341 / CH343 / CH9102** | WCH CH341SER (Windows Update); Linux `ch341` / `cdc_acm` | about 4 ms | On Ubuntu `brltty` grabs CH340s: bacpro says so |
+| **Prolific PL2303** | Prolific driver | about 2 ms | Old / counterfeit chips are refused by the current Windows driver (code 10); some round 76800 |
+| **MaxLinear / Exar XR21V14xx** | MaxLinear driver; Linux `xr_serial` | about 1 ms | |
+| **Moxa UPort** | Moxa driver | about 2 ms | Set the port to RS-485 2-wire in the Moxa utility |
+| USB CDC serial (MCP2200, ttyACM) | built in | about 1 ms | |
+| Built-in COM / ttyS ports | built in | — | Need an external RS-485 transceiver |
+
+* **A converter with no driver** never appears as a serial port at all. bacpro looks past
+  the port list at the USB bus — Windows Device Manager's problem codes, Linux sysfs — and
+  shows, above the port list, *which* converter is plugged in and what is wrong: *no driver
+  installed (code 28)*, *disabled (code 22)*, *driver refused to start (code 10 — on a
+  PL2303 the phased-out-chip message)*, *Linux has no `cp210x` driver bound (`sudo modprobe
+  cp210x`)*, *claimed by `brltty`* (`sudo apt remove brltty`), and so on.
+* **Direction control.** Almost every converter (all those above) switches its transmitter
+  on and off by itself. For the rare one that needs the PC to drive RTS, set **Direction**
+  next to Max Master to *RTS = send* or *RTS low = send*: bacpro then uses the Linux
+  kernel's RS-485 mode where the driver offers it, and otherwise raises RTS for each frame
+  and drops it the moment the last bit has left. Leave it on **Automatic** otherwise.
+* **Test adapter** (next to Connect) checks a converter end to end and gives a verdict with
+  the reason and the fix — see [Test adapter](#test-adapter).
+
+### The NOVUS USB-i485
+
+bacpro is tested against the behaviour of the **NOVUS USB-i485**.
+
+* **What it is.** A USB-to-RS-485 converter built on an FTDI USB UART, with *automatic
+  direction control* in 2-wire (half-duplex) mode: it switches its driver on while the PC
+  transmits and off afterwards, so there is no RTS setting to get right. Its 300 bps –
+  250 kbps range covers every MS/TP baud rate (9600 – 115200).
+* **Drivers.** Windows: the FTDI VCP driver, normally installed by Windows Update the first
+  time the converter is plugged in (otherwise from NOVUS or FTDI); it appears as
+  *USB Serial Port (COMn)*. Linux: the kernel's `ftdi_sio` driver, port `/dev/ttyUSB0`.
+  macOS: the built-in FTDI driver, port `/dev/cu.usbserial-…`. No vendor software is
+  needed.
+* **In bacpro.** The port list shows NOVUS and FTDI converters first and labels them
+  (*/dev/ttyUSB0 — NOVUS USB-i485*). A unit whose USB descriptor carries FTDI's default
+  strings is listed as *FTDI FT232R* — the same hardware. Press the ⟳ button next to the
+  list after plugging the converter in.
+
+#### Wiring
 
 ```
-   bacpro laptop                         MS/TP trunk
+   NOVUS USB-i485                        MS/TP trunk (daisy chain)
    ┌──────────────┐                    ┌───────────────┐
-   │ USB → RS-485 │  A (+) ────────────┤  A  device 1  ├──── A  device 2 ...
-   │  converter   │  B (−) ────────────┤  B            │
-   │              │  GND  ─────────────┤  GND / REF    │
+   │ D1  (+)      │ ───────────────────┤ + / A / Net+  ├──── + device 2 ...
+   │ D0  (−)      │ ───────────────────┤ − / B / Net−  ├──── −
+   │ GND          │ ───────────────────┤ REF / shield  ├──── REF
    └──────────────┘                    └───────────────┘
 ```
 
-* **A** to **A**, **B** to **B**. If you get no replies, swap A and B — manufacturers are
-  inconsistent about which line is "+".
-* Connect **signal ground / reference** between the converter and the trunk. RS-485 tolerates
-  a common-mode offset, but not an unbounded one.
-* **120 Ω termination at both physical ends of the trunk.** Not at every device — just the
-  two ends. bacpro's converter is normally one end.
-* **Bias resistors** (typically 560 Ω pull-up on A, pull-down on B) somewhere on the segment,
-  usually at the master. Many USB converters include switchable bias and termination —
-  enable them only if the segment needs it.
-* Keep the trunk as a **daisy chain**, not a star. Stubs should be short (< 1 m).
+* **D1 to the trunk's +, D0 to −, GND to the trunk's signal reference** (or the shield
+  drain, at one point only). The terminal names and any 2-wire / 4-wire mode selector differ
+  between hardware revisions: follow the diagram printed on your converter's label. MS/TP
+  needs **2-wire half-duplex**.
+* **Polarity.** BACnet controllers label the pair `+/−`, `A/B` or `Net+/Net−`, and vendors
+  disagree about which of A and B is +. If bacpro reports *"Bytes are arriving but no valid
+  MS/TP frame has been decoded"* at the right baud rate, swap D1 and D0.
+* **Termination: 120 Ω at the two physical ends of the trunk only.** The USB-i485 carries a
+  120 Ω terminator that is switched in by a jumper or a terminal link (marked RT on most
+  revisions — see the label). Enable it only if the laptop really is at an end of the
+  trunk; clipped on at a controller in the middle, leave it off.
+* **Bias.** The segment needs fail-safe bias in one place, usually a controller or the
+  router. An unbiased, idle line produces noise that bacpro reports as an unreadable line.
+* **Cable.** Shielded twisted pair, 24 AWG or heavier, as a daisy chain with short stubs.
+
+#### The latency timer (the setting that matters most)
+
+FTDI converters hold received bytes for up to their **latency timer** — 16 ms by default —
+before passing them to the PC. MS/TP gives a station 20 ms to answer a Poll For Master or
+start using the token, so at 16 ms a laptop may never be admitted to the ring.
+
+* **Linux:** nothing to do. bacpro sets the port's low-latency mode when it opens it (no
+  root needed) and reads the result back from sysfs. To make it permanent for every program,
+  add a udev rule:
+  `ACTION=="add", SUBSYSTEM=="usb-serial", DRIVER=="ftdi_sio", ATTR{latency_timer}="1"`.
+  If opening the port fails with *Permission denied*, add yourself to the serial group and
+  log in again: `sudo usermod -aG dialout $USER` (Arch: `uucp`).
+* **Windows:** set it once per converter: **Device Manager → Ports (COM & LPT) → USB Serial
+  Port (COMn) → Properties → Port Settings → Advanced → Latency Timer (msec) = 1**, then
+  OK and reconnect in bacpro. bacpro reads the driver's setting and shows a warning with
+  these steps while it is above 2 ms.
+
+bacpro also stretches its own waits by the adapter latency it detects, and reports Poll For
+Master frames it answered too late, so a slow adapter is diagnosed rather than silently
+failing.
+
+### The Carrier / ALC USB Link (USB-L)
+
+The **USB Link** (Carrier part *USB-L*, from Automated Logic) is the service cable for
+Carrier and ALC controllers: a USB to RS-485 converter on a **Silicon Labs CP210x** chip
+with a cable for the controller's **Local Access** port. bacpro recognises it by its USB
+descriptor (*Carrier / ALC USB Link (USB-L)*); a USB Link whose descriptor carries only the
+Silicon Labs defaults is listed as *Silicon Labs CP2102 / CP2104*, with a note that it may
+be a USB Link.
+
+* **Driver.** The Silicon Labs CP210x VCP driver, installed with i-Vu / WebCTRL v5 and
+  later, by Windows Update, or from silabs.com. It appears as *Silicon Labs CP210x USB to
+  UART Bridge (COMn)*. Linux: the kernel's `cp210x` driver; macOS 10.15 and later: built in.
+  CP210x chips have no latency timer to set and answer within about 2 ms.
+* **Baud.** The Local Access port runs at **115200**. Choosing the USB Link sets the baud
+  to 115200, and Auto-detect tries 115200 first on it (and on any CP210x).
+* **Connect the cable to the controller's Local Access port**, then Connect to bus (or
+  Test adapter first). The controller and anything it routes to appear in a Scan.
+* **Polarity and grounding — read this before plugging in.** Carrier warns that if the
+  laptop is earthed through its AC adapter and the controller's power is wired with the
+  opposite polarity, the USB Link *and the controller can be damaged*. Run the laptop on
+  battery, or put a USB isolator between the laptop and the USB Link.
+* **Some controllers turn the Local Access port off while their MS/TP port is
+  connected** (for example the ALC M0320 family). If the Local Access line is silent,
+  unplug the controller's MS/TP connector and cycle its power.
+* **What it cannot do.** Newer ALC / Carrier controllers (OptiFlex, TruVu, XT-LB) have an
+  Ethernet or USB service port instead of an RS-485 Local Access port: connect to those over
+  BACnet/IP. An **ARC156** trunk is ARCNET, not MS/TP, and no UART converter can read it:
+  read those devices through their router over BACnet/IP (see routed discovery). On an
+  ARC156 trunk bacpro reports *bytes arrive but none decode* and says this.
+* **On an MS/TP trunk** the USB Link works like any converter: wire it to the trunk and
+  use the trunk's baud rate.
+
+The USB Link's Local Access protocol is not published. bacpro speaks BACnet MS/TP, and the
+**Test adapter** check tells you plainly whether MS/TP frames are present on the line it
+is connected to.
+
+### Test adapter
+
+**Test adapter** checks the selected converter and reports, in order:
+
+1. **Identified** — which converter and chip it is, its driver, and known problems
+   (a counterfeit FTDI chip — product ID 0000 — fails the test).
+2. **Driver** — whether the operating system has a working driver for it; a missing port
+   is explained by the converter's Device Manager / sysfs problem.
+3. **Port opens** — or why not: in use by another program, held by Modbus RTU in bacpro,
+   permission denied (with the `dialout` fix), unplugged.
+4. **Baud rates** — that the chip accepts every MS/TP rate.
+5. **Latency** — the receive latency; an FTDI latency timer above 2 ms is flagged with the
+   Device Manager steps.
+6. **Line** — it *listens* (at every MS/TP rate, the USB Link's 115200 first, when baud is
+   Auto): valid MS/TP frames and the stations heard (pass), a share of corrupted frames
+   (warning: termination / bias), bytes that never decode (fail: swap the wires, wrong
+   baud, or an ARC156 trunk), or silence (warning, with the wiring checklist).
+7. **Transmit** — only when the line is silent, so a working trunk is never disturbed: four
+   idle bytes are sent and, if the converter echoes, the echo is compared (pass when they
+   match). Most converters do not echo; that is reported as normal.
+
+The verdict is **Working**, **Working, with warnings** or **Not working**, with the reason
+and the fix. While bacpro is connected to the bus, the test checks the live link instead:
+being admitted to the token ring proves the converter transmits and receives.
 
 ### Settings in bacpro
 
 | Setting | Recommended | Notes |
 |---|---|---|
-| **COM port** | your converter | The dropdown lists every serial port the OS reports |
-| **Baud** | **38400** | Must match the trunk exactly. 9600 and 76800 also common |
-| **MAC address** | **1** | Your station address. Must be unique on the segment. Avoid 0 (often the router/BBMD) and 255 (broadcast) |
-| **Max Master** | **127** | Highest MAC in use on the segment. Lower it (e.g. 32) to speed up token rotation on small trunks |
+| **Serial port** | your converter | Named converters (NOVUS, USB Link) are listed first, then every other USB converter by chip |
+| **Baud** | **Auto-detect** or the trunk's rate | Auto-detect only *listens*, at each MS/TP rate in turn, and picks the one that carries valid frames. 38400 and 76800 are the most common |
+| **Our MAC** | **auto** | bacpro listens to the trunk, maps the token ring and takes the free address the ring will poll soonest (see below). Or type 0 – 127 |
+| **Max Master** | **127** | The highest address bacpro polls. Must be at least bacpro's own MAC |
+| **Direction** | **Automatic** | Only for a converter that needs the PC to drive RTS |
 
-Press **Connect**. The status line shows the token state and frame counters. Then run a
-**Scan** exactly as with IP — Who-Is goes out over MS/TP and every controller answers.
+Press **Connect to bus**. bacpro then:
 
-The **Network** view shows live MS/TP link statistics: tokens received, frames sent and
-received, CRC errors, timeouts, and Poll-For-Master count. **CRC errors climbing** almost
-always means wiring, termination, or a baud mismatch.
+1. listens without transmitting -- with **auto** MAC it maps the ring and picks its
+   address here; with a typed MAC it listens for a second so a clash with another
+   station's MAC shows up before bacpro has sent anything;
+2. waits for an existing master to poll its MAC with Poll For Master, answers, and is
+   passed the token; on a trunk with no other master it becomes the *sole master*;
+3. reports **In token ring** (or **Sole master**) with the number of other masters, the
+   token rotation time and how long joining took.
+
+#### Why auto MAC joins in a second or two
+
+A master counts 50 token passes, then *sweeps* the empty addresses between itself and the
+next master -- one Poll For Master per token visit -- and starts counting again (clause
+9.5.6.6). An address is therefore polled once per cycle, and on a trunk whose controllers
+sit at contiguous addresses (1, 2, 3, ...) the one gap after the last controller is
+100-plus addresses wide: a typed MAC in the middle of it can wait a whole sweep, tens of
+seconds on a busy 9600-baud trunk. **auto** listens until it has seen a full token
+rotation, then takes either the address the sweep in progress reaches just after bacpro
+can answer, or the address the next sweep starts with -- never an address any station was
+heard from, slaves included, and never above Max Master. The status shows which MAC was
+chosen and why, and the expected join time. On a simulated trunk of controllers at 1, 2,
+3 bacpro joins in 0.8 s with auto, against 3 -- 6 s with MAC 4 or 60 typed in.
+
+Some masters (bacnet-stack among them) sweep their whole gap in **one** hold of the token
+rather than one poll per visit, so a few seconds of listening may hear nothing but that
+sweep and no token at all. auto still follows the sweep and takes the address just ahead
+of it.
+
+Joining is only half the cost. A master that has just joined does not know its next
+station: it polls the addresses after its own, one by one, until a master answers (clause
+9.5.6.5), and holds the token while it does, so the whole trunk waits. Joining right after
+the highest master means polling all the way round to the lowest, about 3 s with 4
+controllers. auto ranks every candidate by expected join time **plus** this search, so on a
+trunk of 2, 3, 7, 12 it takes 4 (3 polls to find 7), not 13 (117 polls to find 2).
+Against four bacnet-stack controllers bacpro joined in 0.5 s at 9600 -- 76800 baud.
+
+Then run a **Scan** exactly as with IP. MS/TP requests carry at most 480 octets and never
+ask for segmented replies, as clause 9 requires.
+
+### Devices behind a router on the trunk (ALC Local Access, ARC156, other networks)
+
+The Who-Is goes out as a **global broadcast** (DNET 0xFFFF), as it does on BACnet/IP (the
+*Global broadcast* scan setting turns it off for both). The controllers on the trunk
+answer it as usual, and every BACnet router on the trunk forwards it to its other
+networks, so a controller whose Local Access port routes to the ARC156 or MS/TP network it
+sits on, or a BACnet/IP router on the trunk, brings back the devices behind it. They are
+listed with their **network number** and remote address, *via router* MS/TP MAC n; their
+points load and write like any other device: bacpro sends each request to the router's
+MAC with the device's network and address, waits out the router's Reply Postponed, and
+matches the reply. A device-ID range in the scan goes into the Who-Is itself, so on a big
+site only the devices asked for answer. The Network view marks routers and the networks
+behind them.
+
+### bacpro never disrupts a working trunk
+
+* **MAC clash:** if bacpro hears a frame sent from its own MAC, or a Token addressed to its
+  MAC before any master has polled it, another device owns that address. bacpro stops
+  transmitting at once, shows **MAC n already in use**, and suggests a free address.
+* **Wrong baud rate or swapped wires:** if bytes arrive but no frame decodes, bacpro stays
+  silent (**Unreadable line**) instead of adding its own frames at the wrong speed, and says
+  why.
+* **Idle sole master:** when bacpro holds the token alone and has nothing to send, it falls
+  silent for longer than every station's token-recovery slot every few seconds, so
+  controllers that power up later always get to start their own ring.
+* **Echo:** converters that hear their own transmission are detected and the echo is
+  filtered.
+* **Reply Postponed** from slow controllers is honoured: the token is released and the reply
+  collected when the controller next holds it.
+* **Unplugged USB cable:** requests fail at once with a clear message, and bacpro reopens
+  the same converter (found by its USB serial number, even if it comes back as a different
+  port name) and rejoins the ring automatically.
+* **One adapter, one protocol:** a port open for MS/TP cannot also be opened for Modbus RTU
+  in another tab, and vice versa.
+
+### Network view
+
+The **Network** view shows the link: adapter and latency timer, link state, tokens received
+and passed, token rotation, next station, frames, CRC errors, frame aborts, reply timeouts,
+Reply Postponed count and echo detection, plus every station heard on the trunk with its
+role, the station it passes the token to, and its device instance once it has answered a
+Who-Is. **CRC errors climbing** almost always means wiring, termination or bias.
 
 ### Troubleshooting MS/TP
 
-| Symptom | Likely cause |
+| What bacpro says | Likely cause and fix |
 |---|---|
-| Connects but no devices answer | A/B swapped, baud mismatch, or wrong Max Master |
-| CRC errors climbing | Missing/extra termination, star wiring, no ground reference |
-| Tokens but no data | MAC conflict with another master on the segment |
-| `could not open port` | Another program (or a previous bacpro session) holds the COM port |
-| Works on short bench cable, fails on site | Bias/termination missing, or cable too long for the baud rate |
+| *Nothing has been heard on the RS-485 trunk* | Wiring (D1/D0/GND), controllers unpowered, or the converter not in 2-wire mode |
+| *Bytes are arriving but no valid MS/TP frame* / **Unreadable line** | Wrong baud rate (use Auto-detect) or D1/D0 swapped |
+| *Masters … are passing the token, but none has polled MAC n* | The controllers' Max_Master is below bacpro's MAC, or the gap is large: use the suggested MAC |
+| *MAC n was polled but never received the token* | The reply arrives too late: set the latency timer to 1 ms |
+| **MAC n already in use** | Another device has that address: disconnect and use the suggested MAC |
+| *The adapter latency timer is 16 ms* | Windows: Device Manager → Port Settings → Advanced → Latency Timer = 1 |
+| *corrupted frames against … good ones* | Termination (two ends only), bias, shield and reference |
+| *… is in use by another program* | Close the other serial tool (or the Modbus RTU connection in bacpro) |
+| *Permission denied opening /dev/ttyUSB0* | Linux: `sudo usermod -aG dialout $USER`, then log in again |
+| **Adapter lost — reconnecting** | USB cable unplugged or the converter reset; bacpro reconnects by itself |
+| Works on the bench, fails on site | Missing bias/termination, or the cable too long for the baud rate |
+| *… is plugged in but … has no driver installed* | Install the driver named in the message, unplug and replug the converter, press ⟳ |
+| *… has a driver problem (code 10)* on a PL2303 | Old or counterfeit chip refused by the current driver: use an FTDI or CP210x converter |
+| *counterfeit FTDI chip* | Product ID 0000: replace the converter |
+| *claimed by brltty* (Linux) | `sudo apt remove brltty`, then replug |
+| USB Link: *nothing has been heard* on Local Access | Baud 115200; the controller may disable Local Access while its MS/TP port is connected |
+| *bytes arrive but none decode* on an ALC trunk | It is ARC156 (ARCNET), not MS/TP: use BACnet/IP through the router |
+| *…stopped responding: it was unplugged or lost power* | USB cable or hub; bacpro reopens the converter by itself (MS/TP and Modbus RTU), under a new port name if need be |
+| *…the driver reports the device is not working* (Windows) | Counterfeit PL2303/FTDI chip or a broken driver: another USB socket, reinstall the driver, or another converter |
+| *…stopped answering its driver ("semaphore timeout")* (Windows) | Unplug for five seconds; avoid unpowered hubs and long USB extensions |
+| *The driver for COMn refused 76800 baud* | The chip cannot make that speed (older PL2303 / CH340): another baud rate or an FTDI / CP210x converter |
+| *…the FTDI driver is set not to create a COM port ("Load VCP" is off)* | Device Manager → USB Serial Converter → Properties → Advanced → tick Load VCP, replug |
+| *…bound to the WinUSB driver, so it has no COM port* | Zadig or a firmware tool replaced the driver: Update driver → pick the vendor's COM-port driver |
 
 ---
 
@@ -1218,8 +1452,39 @@ valve actuators and anything else speaking Modbus TCP or Modbus RTU over RS-485.
 Pick **Modbus TCP** (host + port, default 502) or **RTU · RS-485** (COM port, baud,
 parity). The unit ID and timeout live in the same bar. *Connect* opens the link and keeps
 it open; every subsequent read and write reuses it, exactly like a bench master. RTU uses
-the same USB→RS-485 converter as the MS/TP section — A→A, B→B, GND→GND, 120 Ω at
-both ends.
+the same USB→RS-485 converter as the MS/TP section (the NOVUS USB-i485 works as is) —
+D1/+ to +, D0/− to −, GND to reference, 120 Ω at both ends — and the same port handling:
+the FTDI latency timer is lowered on Linux, a converter that echoes its own request is
+detected, and a port already open for MS/TP is refused with a clear message. Framing is
+8N1, 8E1, 8O1 or **8N2** (the Modbus specification's choice when there is no parity;
+some meters and drives insist on it).
+
+If the converter is unplugged, or its driver resets, the next request says so in plain
+words and every following request tries to reopen it -- under its new name if the
+operating system gave it one (matched by the converter's USB serial number) -- so a
+replugged converter just carries on. A unit sweep stops with that message instead of
+reporting every unit absent.
+
+### Find line settings
+
+The slowest part of Modbus RTU on site is guessing the baud rate and parity. **Find line
+settings** (RTU, under Connect) finds them and fills the form:
+
+1. **It listens first.** If another master -- a BMS controller, a PLC -- is polling the
+   trunk, bacpro must not talk: two masters corrupt each other's frames. It listens at
+   each common speed and parity for CRC-valid Modbus frames and reports the settings and
+   the unit IDs that master polls, without sending a byte. An MS/TP trunk, swapped wires
+   or noise are reported as such, also without sending.
+2. **On a silent line it probes** the unit ID in the form (or up to ten, e.g. `1-5`) with a
+   one-register read at 16 common settings, most common first: 9600 and 19200 8N1/8E1,
+   38400, 115200, 8N2, 4800, 57600, odd parity, 2400. Any CRC-valid answer -- data or a
+   Modbus exception -- proves the settings. A typical find takes 1--2 s; a unit that never
+   answers is reported after about 5 s with what to check (unit ID, A/B swapped,
+   termination, power).
+
+Stop bits cannot be heard (a receiver set to one stop bit reads two as well), so listening
+reports 1. Even and odd parity read the same on most drivers; listening then reports even,
+the Modbus default, and says so.
 
 ### What is online
 
@@ -1232,7 +1497,11 @@ where the slave supports FC 43/14, the round-trip time, and its status. Exceptio
 read as meaning, not as failure: `0x0B` *gateway target failed to respond* means the unit
 is absent, `0x0A` *gateway path unavailable* is a gateway fault, and `0x06` *slave busy*
 means the unit exists and should be retried later. All 247 IDs sweep in about two seconds
-at 32-way concurrency. RTU sweeps are sequential, because the bus is.
+at 32-way concurrency. RTU sweeps are sequential, because the bus is, and each absent
+unit costs the sweep's own short timeout (0.3 s) once -- not the connection's read
+timeout twice -- so units 1 -- 247 on RS-485 take about 80 s instead of many minutes.
+Read Device Identification (FC 43) is read whole over RTU, and unit 0 writes go out as a
+broadcast that waits for no reply, as the RTU specification says.
 
 ### Registers
 
@@ -1294,8 +1563,11 @@ Open **Network** and use the **BBMD / foreign device** card:
 
 * **BBMD address** — `10.0.0.5` or `10.0.0.5:47808`.
 * **TTL** — how long the registration lasts (default 300 s). bacpro renews it
-  automatically at roughly two-thirds of the TTL, so a long commissioning session keeps
-  working; if the link drops, the registration expires on its own and the BBMD forgets you.
+  automatically every half TTL (at least every 10 s), so a long commissioning session keeps
+  working and one lost renewal still leaves a second try before the BBMD's TTL + 30 s runs
+  out. A renewal that fails is shown on the card ("Renewal … failing", with the seconds
+  left before the BBMD drops this PC); if the link stays down, the registration expires on
+  its own and the BBMD forgets you.
 * **Register / Unregister** — sends *Register-Foreign-Device* (BVLC 0x05) and reports the
   BBMD's result code, or *Delete-Foreign-Device-Table-Entry* when you unregister.
 * **Read BDT** — the BBMD's Broadcast Distribution Table: the peer BBMDs it forwards to.
@@ -1307,6 +1579,17 @@ Once registered, Who-Is is sent as *Distribute-Broadcast-To-Network* (BVLC 0x09)
 replies come back wrapped in *Forwarded-NPDU* (BVLC 0x04), so devices on the far side of
 the router show up in the station tree like local ones. Everything else — ReadProperty,
 WriteProperty, priority arrays — is unicast and works unchanged.
+
+**Register automatically.** In **Settings, Routing & BBMD**, save the BBMD address and turn
+on *Register as a foreign device automatically*. Every BACnet/IP scan then registers with
+that BBMD first if this PC is not already registered there, and the scan log says so. If
+the BBMD does not answer, the scan carries on without it and says why, and bacpro waits a
+minute before trying that BBMD again so the scans stay fast.
+
+**Leaving.** When bacpro exits (window closed, Ctrl+C, or a terminate request from a
+service manager) it unregisters from the BBMD, so the BBMD stops forwarding its subnet's
+broadcasts to this PC at once instead of for the rest of the TTL. It also leaves the MS/TP
+ring and closes any Modbus link, so the serial port is free for the next program.
 
 The **demo network** acts as a BBMD too: register against `127.0.0.1:47809` and you can
 watch the BDT/FDT fill in and a Who-Is travel the whole foreign-device path on one machine.
@@ -1390,8 +1673,12 @@ bacnet/
   encoding.py           ASHRAE 135 tag encode/decode (app + context tags, NULL)
   client.py             BACnet/IP client: Who-Is, ReadProperty, WriteProperty, BBMD
   simulator.py          Virtual BACnet/IP device with priority arrays + BBMD behaviour
-  mstp.py               MS/TP: CRC-16/X.25, frame codec, master state machine, transport
-  mstp_sim.py           Loopback MS/TP slave for hardware-free testing
+  mstp.py               MS/TP (clause 9): Annex G CRCs, frame codec, receive and master
+                        node state machines, transport, baud probe, MS/TP client
+  mstp_sim.py           Simulated RS-485 trunk (octet timing, echo, latency, collisions)
+                        and MS/TP controllers for hardware-free testing
+  rs485.py              USB RS-485 adapters: identification (NOVUS / FTDI / CP210x /
+                        CH340), latency timer, port claims, open errors, reconnect
 
 modbus/
   codec.py              RTU CRC-16, MBAP framing, PDU builders/parsers, register formats
@@ -1406,14 +1693,53 @@ static/
 
 tools/make_icon.py      Generates assets/icon.png + icon.ico
 installer/bacpro.iss    Inno Setup script (optional Windows installer)
-test_protocol.py        31 assertions: IP discover/read/write/relinquish
-test_mstp.py            24 assertions: MS/TP frame codec + loopback discover/read/write
-test_bbmd.py            13 assertions: foreign-device registration, BDT/FDT, large device
-test_modbus.py          54 assertions: codec, CRC, TCP/RTU master-slave, live pymodbus server
-test_modbus_api.py      43 assertions: Modbus HTTP API end to end
-test_discovery.py       73 assertions: device-instance ranges, socket layout, live scan,
-                        host-machine port busy, demo isolation, localised ipconfig
-test_ui.py              Console Device IP validator vs. server parser, run under Node
+testenv.py              Imported first by every test: private data folder, loopback-only
+                        network guard (drops any packet for a real network and reports
+                        it), and skip() that fails under BACPRO_REQUIRE_ORACLES=1
+test_protocol.py        IP discover/read/write/relinquish, error codes
+test_mstp.py            Annex G vectors, receiver edge cases, master node
+                        on a simulated trunk (join, echo, latency, Reply Postponed, MAC
+                        clash, empty trunk, wrong baud, unplug), adapter layer, server
+test_adapters.py        Converter identification (NOVUS, USB Link, FTDI,
+                        CP210x, CH34x, PL2303, Exar, Moxa, CDC, counterfeit), driver
+                        problems (Device Manager codes, FTDI "Load VCP" off, WinUSB /
+                        Zadig, fake sysfs), Windows and Linux driver errors in words, RTS
+                        direction at open, Test adapter verdicts, /api/mstp/check and
+                        USB Link on a 115200 link
+test_bbmd.py            Foreign-device registration, renewal, renewal failure, unregister
+                        (Delete-FDT-Entry), expiry, BDT/FDT, the BBMD API, large device
+test_modbus.py          Codec, CRC, TCP/RTU master-slave, RTU adapter + echo, gateway
+                        exceptions 0x0A/0x0B, a slow (350 ms) unit, thread-safe traffic
+                        log, live pymodbus server
+test_modbus_api.py      Modbus HTTP API end to end, RTU connect
+test_discovery.py       Device-instance ranges, socket layout, live scan, host-machine
+                        port busy, demo isolation, localised ipconfig, bacpypes3 interop
+test_inventory.py       Identity registry, two-phase scan job, save retry
+test_routing.py         Routed devices (DNET/DADR), ghost routers, routed segmentation,
+                        a route the PC cannot send on
+test_points.py          All nine point types, speed guarantees, awkward controllers
+test_api.py             Every HTTP route: scan job, read, writes at priorities 1-16,
+                        relinquish, audit, settings, cache, diagnose, request guard
+test_scale.py           250 controllers at 50 ms latency, 50 back-to-back scans with no
+                        leaked threads or sockets, a 247-unit Modbus TCP sweep
+test_run.py             The launcher: headless, single instance, a foreign program on the
+                        port, window close, idle timeout, unbindable port, log rotation
+test_ui.py              Console Device IP validator vs. server parser (Node), event
+                        handlers all defined, version strings agree
+test_browser.py         The console end to end in Chromium (drives tools/ui_e2e.js):
+                        scan, routing, history, drawer, writes, 20,000-point virtual
+                        table, offline device, ghost router, BBMD, every rail view
+tools/ui_e2e.js         The Playwright script test_browser.py runs
+tools/smoke_exe.py      Smoke test of a built bacpro.exe: demo scan, load, write, read
+                        back, relinquish, log file (run by CI after PyInstaller)
+test_rs485_pty.py       MS/TP and Modbus RTU through real OS serial ports (pseudo-terminals
+                        joined by tools/rs485_hub.py): auto-baud, join, scan, load, write,
+                        16 ms converter latency, wrong baud, Find line settings (8E1,
+                        listening to a BMS master, echo), unplug and replug of the
+                        converter for MS/TP and RTU; Linux / macOS only
+tools/rs485_hub.py      A virtual RS-485 trunk of pseudo-terminals, for interop testing
+tools/interop_mstp.py   bacpro against the open-source bacnet-stack MS/TP server
+tools/interop_modbus_rtu.py  bacpro's RTU master against pymodbus RTU slaves
 ```
 
 Every API route is transport-agnostic. The server resolves a device reference to either an
@@ -1421,24 +1747,66 @@ Every API route is transport-agnostic. The server resolves a device reference to
 interface on either client. Adding a transport means implementing one client class, not
 touching the UI.
 
+### Testing against other implementations
+
+The suites above test bacpro against its own simulators. Three tools test it against
+independent implementations, over the operating system's real serial path (pyserial,
+termios, tty buffering), on Linux or macOS:
+
+* `tools/rs485_hub.py` joins pseudo-terminals into one RS-485 trunk: octets reach the
+  other stations as they leave the wire. A bit-level UART model garbles octets between
+  stations at different baud rates or parity as a real line does (mostly framing errors).
+  A port can echo or buffer like a USB converter, or be unplugged and plugged back in, and
+  talking over another station is counted as a collision.
+* `tools/interop_modbus_rtu.py` runs pymodbus RTU slaves (`pip install pymodbus`) and
+  drives bacpro through the console's API: connect, unit sweep with Device
+  Identification, FC 1/2/3/4 reads (125 registers, 2000 bits), FC 5/6/15/16 writes and read
+  back, an illegal address (exception 2) and an absent unit. Passes at 9600 -- 115200 baud,
+  with a 16 ms converter latency and with an echoing converter. Find line settings runs
+  last and finds pymodbus at 9600 only: pymodbus frames requests by length and never by
+  the RTU silence timer, so after the first probe at a wrong speed it stays out of step
+  until restarted. A slave that follows the Modbus RTU silence rule, as bacpro's own
+  slave does, recovers after one silent gap. The
+  harness reports this as a note, not a failure.
+* `tools/interop_mstp.py --bacserv <path>` runs the open-source bacnet-stack server
+  (`make BACDL=mstp server`) as third-party MS/TP controllers and drives connect with
+  auto-baud, join, scan, point loads, write / priority array / relinquish at every MS/TP
+  baud rate. Passes with 4 controllers at 9600, 19200, 38400, 76800 and 115200: bacpro
+  joins in 0.5 s (2.7 s at 115200), finds all 4, loads 40 points with every value and
+  name, and commands an analog output at priority 8. Collisions between two of the other
+  controllers are listed as notes; one that involves bacpro fails the run.
+
 ### Tests
 
 ```bash
-python test_protocol.py     # 32 passed, 0 failed
-python test_mstp.py         # 24 passed, 0 failed
-python test_bbmd.py         # 23 passed, 0 failed
-python test_modbus.py       # 54 passed, 0 failed
-python test_modbus_api.py   # 45 passed, 0 failed
+pip install -r requirements-dev.txt   # bacpypes3 + pymodbus: the independent oracles
+python test_protocol.py     # 36 passed, 0 failed
+python test_mstp.py         # 145 passed, 0 failed (about 2 minutes: real bus timing)
+python test_adapters.py     # 85 passed, 0 failed
+python test_rs485_pty.py    # 64 passed, 0 failed (Linux / macOS; skipped on Windows)
+python test_bbmd.py         # 49 passed, 0 failed
+python test_modbus.py       # 93 passed, 0 failed
+python test_modbus_api.py   # 53 passed, 0 failed
 python test_discovery.py    # 177 passed, 0 failed
-python test_inventory.py    # 70 passed, 0 failed
-python test_routing.py      # 75 passed, 0 failed
-python test_points.py       # 168 passed, 0 failed
-python test_ui.py           # 61 passed, 0 failed (needs Node; skipped without it)
+python test_inventory.py    # 74 passed, 0 failed
+python test_routing.py      # 81 passed, 0 failed
+python test_points.py       # 176 passed, 0 failed
+python test_ui.py           # 68 passed, 0 failed (the Node checks need Node)
+python test_api.py          # 108 passed, 0 failed
+python test_scale.py        # 20 passed, 0 failed
+python test_run.py          # 25 passed, 0 failed (Linux / macOS; skipped on Windows)
+python test_browser.py      # 47 passed, 0 failed (needs Node + Playwright; about 2 minutes)
 ```
 
-729 checks in total, and CI runs every file. Every test file imports `testenv` first,
+1301 checks in total with the oracles installed, and CI runs every file with
+`BACPRO_REQUIRE_ORACLES=1`, so a missing bacpypes3 or pymodbus fails the build instead of
+skipping checks. Without them installed, those checks print SKIP and the counts above are
+lower. Every test file imports `testenv` first,
 which points the run at its own temporary data folder (`BACPRO_DATA_DIR`) and deletes it
-at exit, so the suite never reads or writes your real inventory, settings or device cache. `test_ui.py` runs the console's Device IP
+at exit, so the suite never reads or writes your real inventory, settings or device cache. It also
+installs a network guard: any packet addressed off this machine (a Who-Is broadcast, a write,
+a BBMD registration) is dropped and listed at exit, so the suite cannot touch a real site.
+`test_ui.py` runs the console's Device IP
 validator under Node and checks it accepts, refuses and counts exactly what the server
 does, so the hint can never promise a scan the server will not run. `test_points.py` covers all nine standard point types end to end and
 asserts the speed guarantees directly: a 3,000-object device must load in under ten
@@ -1456,13 +1824,16 @@ in any shape is read and a missing one is *not* "Unknown", that a missed sweep k
 last good value, that Refresh with `only_types` touches only those types, that relinquish
 clears every occupied priority, that the written badge appears and clears, that the device
 cache round-trips without stale values, and that a controller which rejects wide requests is
-learned once and pays no rejects on the next sweep. The MS/TP test runs against an in-process loopback slave, so it needs
-no serial hardware: real frame encoding, CRC validation, token passing, Who-Is,
-ReadProperty, WriteProperty, priority-array readback, and relinquish.
+learned once and pays no rejects on the next sweep. The MS/TP test needs no serial
+hardware: it runs bacpro's master node on a simulated RS-485 trunk with real octet timing
+against simulated controllers that follow clause 9, and the bus counts collisions — bacpro
+must cause none while joining a running ring, behind an echoing adapter, with a 16 ms
+latency timer, against controllers that postpone their replies, with a clashing MAC, at the
+wrong baud rate, or when its USB cable is pulled and plugged back in.
 
 The protocol encoders are checked against independent implementations rather than against
 themselves — `bacpypes3` for BVLC headers, ASHRAE 135 tag encoding and WriteProperty
-payloads, the reference `bacnet-stack` CRC routines for MS/TP, and `pymodbus` for every
+payloads, the worked CRC examples of ASHRAE 135 Annex G for MS/TP, and `pymodbus` for every
 Modbus PDU, the RTU CRC, and a live Modbus TCP server that the master reads and writes
 through. If a test passes, an independent stack agrees with our bytes.
 
@@ -1476,21 +1847,30 @@ unaffected; a web page open in the same browser cannot drive a scan or a write.
 
 | Method | Route | Purpose |
 |---|---|---|
+| GET \| POST | `/api/ping` | Liveness check (`app`, `version`); the desktop window pings it to keep the server alive |
 | GET | `/api/status` | Transport, simulator, MS/TP link state |
 | GET | `/api/modbus/traffic` | Last transactions as raw hex (`limit` 1–200) |
 | POST | `/api/modbus/traffic/clear` | Empty the traffic buffer |
 | GET | `/api/interfaces` | Local IPv4 adapters, netmasks and directed broadcast addresses |
 | GET | `/api/discover` | Who-Is scan (`transport`, `timeout`, `targets`, `instances`, `iface`) |
 | POST | `/api/scan/start` | Two-phase scan job, JSON body (same fields); poll `/api/scan/status?id=` |
+| GET | `/api/scan/status` | Scan job progress and rows (`id`) |
+| POST | `/api/scan/cancel` | Stop a scan job (`id`); rows already read are kept |
+| GET | `/api/inventory` | The persisted identity registry (inventory.json) with address history per device |
 | GET | `/api/device` | Full object inventory for one device |
-| GET | `/api/read` | Read one property |
+| POST | `/api/read` | Read one property (`address`, `object_type`, `instance`, `property`, `array_index`) |
 | GET | `/api/priority` | Read a point's 16-slot priority array |
 | POST | `/api/write` | WriteProperty with priority / relinquish |
 | GET | `/api/audit` | Command log |
-| GET | `/api/mstp/ports` | Enumerate serial ports |
-| POST | `/api/mstp/connect` | Open the RS-485 link |
+| GET \| POST | `/api/settings` | Read or change settings (flat dict of keys; unknown keys ignored, out-of-range values clamped) |
+| POST | `/api/settings/reset` | Factory defaults for every setting |
+| POST | `/api/cache/clear` | Forget learned device data (`what`: `all`, `memory`, `disk`) |
+| GET | `/api/diagnose` | Try every route to a BACnet/IP device that answered Who-Is but not reads (`address`, `instance`) |
+| GET | `/api/mstp/ports` | Serial ports, converters first, with converter, chip family, product, default baud, latency timer, notes and problems; `problems` lists converters with no working driver (`?refresh=1` rescans); `directions` the direction modes |
+| POST | `/api/mstp/check` | Test adapter: `port`, `baud` (rate or `"auto"`), `direction`, `transmit`. Returns `verdict` (`pass`/`warn`/`fail`), `summary`, `fix` and the `checks` list |
+| POST | `/api/mstp/connect` | Open the RS-485 link: `port`, `baud` (rate or `"auto"`), `mac` (0-127 or `"auto"`, the default; the reply's `mac_choice` says which and why), `max_master`, `max_info_frames`, `direction` (`auto`, `rts`, `rts-inverted`), `join_wait` s. 400 bad settings, 409 port held by Modbus RTU, 502 open failure or no MS/TP traffic found |
 | POST | `/api/mstp/disconnect` | Close the link |
-| GET | `/api/mstp/status` | MS/TP statistics |
+| GET | `/api/mstp/status` | Link state, ring membership, join hint, warnings, stations heard, statistics |
 | POST | `/api/simulator/start` \| `/stop` | Demo network control |
 | GET | `/api/bbmd/status` | Foreign-device state + simulator BDT/FDT |
 | POST | `/api/bbmd/register` \| `/unregister` | Register as a foreign device |
@@ -1498,11 +1878,13 @@ unaffected; a web page open in the same browser cannot drive a scan or a write.
 | POST | `/api/bbmd/delete` | Delete one foreign-device entry |
 | GET | `/api/modbus/ports` | Enumerate serial ports |
 | POST | `/api/modbus/connect` \| `/disconnect` | Open / close a Modbus link |
+| POST | `/api/modbus/detect` | Find line settings for an RTU port (`serial_port`, `units`, `timeout`, `direction`, `probe`) |
 | GET | `/api/modbus/status` | Connection + simulator state |
 | POST | `/api/modbus/scan` | Scan a range of unit IDs |
 | POST | `/api/modbus/read` | Read registers or coils |
 | POST | `/api/modbus/write` | Write registers or coils |
-| POST | `/api/modbus/sim/start` \| `/stop` \| `/status` \| `/registers` | Built-in slave simulator |
+| POST | `/api/modbus/sim/start` \| `/stop` | Start / stop the built-in slave simulator |
+| GET | `/api/modbus/sim/status` \| `/registers` | Simulator state and register contents |
 
 ---
 
@@ -1515,7 +1897,8 @@ Device Instance is non-zero.
 
 **"Address in use" on launch**
 Another program holds UDP 47808 or TCP 5001. Close other BACnet tools, or start bacpro with
-`--port 5002`.
+`--port 5002`. If another program holds TCP 5001, bacpro says "TCP port 5001 is used by
+another program" and exits instead of opening a window onto that program's page.
 
 **Values don't update**
 Live polling is on by default; check the **LIVE** pill in the points toolbar. If a device is
@@ -1532,9 +1915,10 @@ client is not in the device's write list. Check the object type first.
 Something at a higher priority is holding the point. Open the drawer and look at the
 priority array — a slot numbered lower than yours is winning.
 
-**MS/TP: connects, then immediately drops**
-Usually a MAC conflict or a baud mismatch. Confirm no other master uses your MAC, and that
-the trunk baud matches the setting exactly.
+**MS/TP: connected but not in the token ring**
+Read the line under the status: bacpro says what it is waiting for (nothing heard, an
+unreadable line, never polled, polled but too slow, MAC in use) and what to change. The
+full table is in [Troubleshooting MS/TP](#troubleshooting-mstp).
 
 **The window opens blank**
 The local service may still be starting. Wait a second and refresh. If it persists, run

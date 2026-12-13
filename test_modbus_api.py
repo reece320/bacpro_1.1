@@ -131,7 +131,18 @@ def main():
     check("traffic records a unit", last["unit"] in units_seen, str(last))
     check("traffic records a function code", last["function"] in (1, 2, 3, 4, 5, 6, 15, 16), str(last))
     check("traffic keeps request hex", " " in last["request"] and len(last["request"]) >= 11, last["request"])
-    check("traffic keeps response hex", len(last["response"]) >= 11, last["response"])
+    # The sweep's offline units are logged too (a probe that timed out used
+    # to leave nothing behind), so the newest entry may be a timeout.  Every
+    # answered frame keeps its response hex; every silent one says timeout.
+    answered = [item for item in traffic if not item.get("error")]
+    silent = [item for item in traffic if item.get("error")]
+    check("traffic keeps response hex",
+          answered and all(len(item["response"]) >= 11 for item in answered),
+          [item["response"] for item in answered][-3:])
+    check("silent probes are logged as timeouts with no response",
+          silent and all(item["error"] == "timeout" and item["response"] == ""
+                         for item in silent),
+          silent[-3:])
     check("traffic times the exchange", isinstance(last["ms"], (int, float)), str(last))
     check("traffic honours the limit", len(client.get("/api/modbus/traffic?limit=2").get_json()["traffic"]) <= 2)
     r = client.post("/api/modbus/traffic/clear")
@@ -146,6 +157,37 @@ def main():
 
     client.post("/api/modbus/sim/stop")
     check("sim stopped", client.get("/api/modbus/sim/status").get_json()["simulator"] is None)
+
+    print("\nRTU connect")
+    from bacnet import rs485
+    from modbus.slave import ModbusRtuSlave, make_rtu_pair
+    master_serial, slave_serial = make_rtu_pair()
+    slave = ModbusRtuSlave(slave_serial, units=[1])
+    slave.start()
+    real_open = rs485.open_port
+    rs485.open_port = lambda device, baudrate, **kw: (master_serial, {
+        "device": device, "adapter": "NOVUS USB-i485", "latency_ms": 1, "warnings": []})
+    try:
+        r = client.post("/api/modbus/connect", json={
+            "mode": "rtu", "serial_port": "/dev/ttyRTU9", "baudrate": 19200,
+            "parity": "E", "stopbits": 1, "bytesize": 8, "unit": 1, "timeout": 1})
+        body = r.get_json()
+        check("rtu connect", r.status_code == 200 and body.get("connected"), body)
+        check("rtu target shows the framing", body.get("target") == "/dev/ttyRTU9 @ 19200 8E1",
+              body.get("target"))
+        r = client.post("/api/modbus/read", json={"function": 3, "address": 0, "count": 2})
+        check("rtu read", r.status_code == 200, r.get_json())
+        check("rtu port claimed", rs485.holder("/dev/ttyRTU9") == "Modbus RTU")
+        client.post("/api/modbus/disconnect")
+        check("rtu disconnect releases the port", rs485.holder("/dev/ttyRTU9") is None)
+    finally:
+        rs485.open_port = real_open
+        slave.stop()
+    r = client.post("/api/modbus/connect", json={
+        "mode": "rtu", "serial_port": "/dev/ttyDOESNOTEXIST", "baudrate": 9600})
+    check("missing RTU port gives a clear error", r.status_code == 502
+          and "not found" in r.get_json().get("error", ""), r.get_json())
+    check("failed RTU open leaves no claim", rs485.holder("/dev/ttyDOESNOTEXIST") is None)
 
     print(f"\n{PASS} passed, {FAIL} failed")
     if FAILURES:

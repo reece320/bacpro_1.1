@@ -377,27 +377,80 @@ class ModbusRtuSlave(SlaveCore):
         self._thread = threading.Thread(target=self._loop, daemon=True)
         self._thread.start()
 
-    def _loop(self):
-        while self._running:
-            head = self.serial.read(7)
-            if len(head) < 7:
-                continue
-            function = head[1]
-            if function in (mc.FC_WRITE_MULTIPLE_COILS, mc.FC_WRITE_MULTIPLE_REGISTERS):
-                nbytes = head[6]
-                rest = self.serial.read(nbytes + 2)
-                frame = head + rest
-            else:
-                rest = self.serial.read(1)
-                frame = head + rest
-            try:
-                unit, pdu = mc.parse_rtu(frame)
-            except mc.ModbusError:
-                continue
-            response = self.handle_pdu(unit, pdu)
-            if not response:
-                continue
+    @staticmethod
+    def _request_length(buf) -> int | None:
+        """Length of the request that starts *buf*, once knowable."""
+        if len(buf) < 2:
+            return None
+        function = buf[1]
+        if function in (1, 2, 3, 4, 5, 6, 8):
+            return 8
+        if function in (mc.FC_WRITE_MULTIPLE_COILS, mc.FC_WRITE_MULTIPLE_REGISTERS):
+            return None if len(buf) < 7 else 9 + buf[6]
+        if function == mc.FC_READ_DEVICE_IDENTIFICATION:
+            return 7                    # unit 2B 0E code object crc crc
+        if function in (0x07, 0x0B, 0x0C, 0x11):
+            return 4
+        if function == 0x16:
+            return 10
+        if function == 0x17:
+            return None if len(buf) < 11 else 13 + buf[10]
+        return None
+
+    def _answer(self, frame: bytes) -> bool:
+        try:
+            unit, pdu = mc.parse_rtu(frame)
+        except mc.ModbusError:
+            return False
+        response = self.handle_pdu(unit, pdu)
+        if response:
             self.serial.write(mc.append_crc(bytes([unit]) + response))
+        return True
+
+    def _loop(self):
+        """Frame requests the way a real slave does.
+
+        A request is complete when its function code says so; anything that
+        does not check out (another speed or parity, line noise, another
+        slave's reply) is dropped on the 3.5-character silence that ends every
+        RTU frame, so the slave is back in step for the next request.
+        """
+        baud = int(getattr(self.serial, "baudrate", 0) or 9600)
+        gap = max(0.002, 3.5 * 11.0 / baud)
+        try:
+            self.serial.timeout = gap
+        except Exception:  # noqa: BLE001
+            pass
+        buf = bytearray()
+        last = None
+        while self._running:
+            try:
+                waiting = self.serial.in_waiting
+                chunk = self.serial.read(waiting or 1)
+            except Exception:  # noqa: BLE001 - port closed under us
+                if not self._running:
+                    return
+                time.sleep(0.05)
+                continue
+            now = time.monotonic()
+            if chunk:
+                buf.extend(chunk)
+                last = now
+            while buf:
+                length = self._request_length(buf)
+                if length is None or len(buf) < length:
+                    break
+                if not self._answer(bytes(buf[:length])):
+                    break               # not a request after all: wait for silence
+                del buf[:length]
+            if buf and last is not None and now - last >= gap:
+                # The frame ended.  Noise ahead of a good request (a slave
+                # catching the tail of a garbled burst) is skipped over.
+                for start in range(1, len(buf)):
+                    tail = bytes(buf[start:])
+                    if self._request_length(tail) == len(tail) and self._answer(tail):
+                        break
+                buf.clear()
 
     def stop(self):
         self._running = False

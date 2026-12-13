@@ -18,6 +18,11 @@
       .replace(/</g, "&lt;")
       .replace(/>/g, "&gt;")
       .replace(/"/g, "&quot;");
+  const DIRECTION_OPTIONS = [
+    ["auto", "Automatic"],
+    ["rts", "RTS = send"],
+    ["rts-inverted", "RTS low = send"],
+  ];
   const icon = (name, cls) =>
     `<svg class="ico ${cls || ""}"><use href="#i-${name}"></use></svg>`;
 
@@ -178,26 +183,110 @@
     if (which === "mstp") loadPorts();
   }
 
-  async function loadPorts() {
+  async function loadPorts(refresh) {
     const select = $("#serialPort");
     try {
-      const data = await api("/api/mstp/ports");
+      const data = await api("/api/mstp/ports" + (refresh ? "?refresh=1" : ""));
       const ports = data.ports || [];
+      state.serialPorts = ports;
+      state.serialProblems = data.problems || [];
       if (!ports.length) {
-        select.innerHTML = '<option value="">No serial ports found</option>';
+        select.innerHTML = '<option value="">No serial ports found — plug in the USB-i485</option>';
+        showPortHint();
         return;
       }
       const current = select.value;
       select.innerHTML = ports
         .map((p) => {
-          const label = p.description ? `${p.device} — ${p.description}` : p.device;
+          let label = p.label || (p.description ? `${p.device} — ${p.description}` : p.device);
+          if (p.in_use_by && p.in_use_by !== "MS/TP") label += ` (in use: ${p.in_use_by})`;
           return `<option value="${esc(p.device)}">${esc(label)}</option>`;
         })
         .join("");
       if (current && ports.some((p) => p.device === current)) select.value = current;
+      else select.value = ports[0].device;   // the server lists NOVUS / FTDI adapters first
+      showPortHint();
     } catch (err) {
       select.innerHTML = '<option value="">Port scan failed</option>';
     }
+  }
+
+  function showPortHint() {
+    const hint = $("#portHint");
+    if (!hint) return;
+    const device = $("#serialPort").value;
+    const port = (state.serialPorts || []).find((p) => p.device === device);
+    const lines = [];
+    (state.serialProblems || []).forEach((p) => lines.push(`${p.message} ${p.fix || ""}`));
+    if (port) {
+      (port.problems || []).forEach((p) => lines.push(p));
+      if (port.in_use_by && port.in_use_by !== "MS/TP") {
+        lines.push(`${port.device} is open in bacpro's ${port.in_use_by} connection; disconnect it first.`);
+      }
+      if (port.latency_advice) lines.push(port.latency_advice);
+      (port.notes || []).forEach((n) => lines.push(n));
+      // The Carrier / ALC USB Link is made for 115.2 kbps Local Access ports.
+      const baud = $("#baudSelect");
+      if (port.default_baud && baud && !baud.dataset.touched) baud.value = String(port.default_baud);
+    }
+    hint.hidden = !lines.length;
+    hint.innerHTML = lines.map((l) => `<div>${esc(l)}</div>`).join("");
+  }
+
+  const CHECK_MARK = { pass: "✓", warn: "!", fail: "✕", info: "i", skip: "–" };
+
+  async function testAdapter() {
+    const port = $("#serialPort").value;
+    if (!port) {
+      toast("Select a serial port first", "error");
+      return;
+    }
+    const btn = $("#adapterTest");
+    const box = $("#adapterReport");
+    btn.disabled = true;
+    btn.innerHTML = '<span class="spinner"></span> Testing…';
+    box.hidden = false;
+    box.innerHTML = '<span class="muted">Identifying the converter and listening to the line…</span>';
+    try {
+      const baud = $("#baudSelect").value;
+      const report = await postJson("/api/mstp/check", {
+        port,
+        baud: baud === "auto" ? "auto" : Number(baud),
+        direction: $("#directionSelect").value,
+      });
+      renderAdapterReport(report);
+      const line = (report.checks || []).find((c) => c.id === "line" && c.baud);
+      if (line && $("#baudSelect").value === "auto") {
+        $("#baudSelect").value = String(line.baud);
+        $("#baudSelect").dataset.touched = "1";
+      }
+      toast(report.summary, report.verdict === "fail" ? "error" : "info");
+    } catch (err) {
+      box.innerHTML = `<span class="bad">${esc(err.message)}</span>`;
+    } finally {
+      btn.disabled = false;
+      btn.innerHTML = icon("check") + " Test adapter";
+    }
+  }
+
+  function renderAdapterReport(report) {
+    const box = $("#adapterReport");
+    const head = report.verdict === "pass" ? "ok" : report.verdict === "warn" ? "warn" : "bad";
+    const rows = (report.checks || [])
+      .map((c) => {
+        const notes = "";   // product notes are already shown under the port list
+        return (
+          `<li class="chk ${esc(c.status)}"><span class="chk-mark">${CHECK_MARK[c.status] || "·"}</span>` +
+          `<div><b>${esc(c.title)}</b> ${esc(c.detail)}` +
+          (c.fix && c.status !== "pass" ? `<div class="chk-fix">Fix: ${esc(c.fix)}</div>` : "") +
+          notes + "</div></li>"
+        );
+      })
+      .join("");
+    box.hidden = false;
+    box.innerHTML =
+      `<div class="${head}">${esc(report.summary)}</div>` +
+      `<ul class="chk-list">${rows}</ul>`;
   }
 
   async function connectMstp() {
@@ -206,20 +295,45 @@
       toast("Select a serial port first", "error");
       return;
     }
+    const macText = String($("#macInput").value || "").trim().toLowerCase();
+    const autoMac = macText === "" || macText === "auto";
+    const mac = autoMac ? "auto" : Number(macText);
+    const maxMaster = Number($("#maxMasterInput").value);
+    if (!autoMac && (!Number.isInteger(mac) || mac < 0 || mac > 127)) {
+      toast("Our MAC must be auto or 0-127 (masters live at 0-127)", "error");
+      return;
+    }
+    if (!Number.isInteger(maxMaster) || maxMaster > 127 || (!autoMac && maxMaster < mac)) {
+      toast(`Max Master must be between our MAC (${autoMac ? 0 : mac}) and 127`, "error");
+      return;
+    }
+    const baud = $("#baudSelect").value;
     const btn = $("#mstpBtn");
     btn.disabled = true;
     btn.innerHTML = '<span class="spinner"></span> Connecting…';
-    $("#mstpStatus").innerHTML = '<span class="muted">Opening port…</span>';
+    $("#mstpStatus").innerHTML = baud === "auto"
+      ? '<span class="muted">Listening for MS/TP traffic at each baud rate…</span>'
+      : autoMac
+        ? '<span class="muted">Listening to the token ring to pick a free MAC…</span>'
+        : '<span class="muted">Opening port and joining the token ring…</span>';
     try {
       const data = await postJson("/api/mstp/connect", {
         port,
-        baud: Number($("#baudSelect").value),
-        mac: Number($("#macInput").value),
-        max_master: Number($("#maxMasterInput").value),
+        baud: baud === "auto" ? "auto" : Number(baud),
+        mac,
+        max_master: maxMaster,
+        direction: $("#directionSelect").value,
       });
-      renderMstpStatus(data);
-      toast(`MS/TP master online on ${port}`, "info");
-      setConnPill("ok", "MS/TP online");
+      const st = data.status || {};
+      renderMstpStatus({ connected: true, status: st, adapter: data.adapter,
+        mac_choice: data.mac_choice });
+      if (data.in_ring) {
+        toast(`Joined the MS/TP token ring on ${port} at ${data.baud} baud`, "info");
+        setConnPill("ok", "MS/TP online");
+      } else {
+        toast(st.join_hint || "Port open; waiting to be admitted to the token ring", "info");
+        setConnPill("warn", "MS/TP joining…");
+      }
     } catch (err) {
       $("#mstpStatus").innerHTML = `<span class="bad">${esc(err.message)}</span>`;
       toast(err.message, "error");
@@ -243,20 +357,87 @@
     refreshStatus();
   }
 
+  function syncMstpButton(connected) {
+    const btn = $("#mstpBtn");
+    if (!btn || btn.disabled) return;
+    btn.innerHTML = connected ? icon("close") + " Disconnect" : icon("cable") + " Connect to bus";
+    ["#serialPort", "#baudSelect", "#macInput", "#maxMasterInput", "#portRefresh",
+      "#directionSelect"].forEach((sel) => {
+      const node = $(sel);
+      if (node) node.disabled = !!connected;
+    });
+  }
+
+  /* Summarise an MS/TP link: where it is in the token ring, and why not. */
+  function mstpHealth(st) {
+    if (!st || !st.running) return { kind: "bad", text: "Stopped" };
+    if (st.link && st.link !== "up") return { kind: "bad", text: "Adapter lost — reconnecting" };
+    if (st.conflict) return { kind: "bad", text: `MAC ${st.mac} already in use` };
+    if (st.state === "garbled-line") return { kind: "bad", text: "Unreadable line — silent" };
+    if (st.in_ring) return { kind: "ok", text: st.sole_master ? "Sole master" : "In token ring" };
+    if (st.state === "listening") return { kind: "warn", text: "Listening before joining" };
+    return { kind: "warn", text: "Waiting for the token" };
+  }
+
   function renderMstpStatus(data) {
     const st = (data && data.status) || {};
+    const choice = (data && data.mac_choice) || null;
+    const health = mstpHealth(st);
+    const adapter = st.adapter || (data && data.adapter && data.adapter.adapter);
     const rows = [
-      `<span class="ok">Connected</span> · ${esc(st.port || $("#serialPort").value)}`,
-      `MAC ${esc(st.mac)} · ${esc(st.baud)} baud · max ${esc(st.max_master)}`,
+      `<span class="${health.kind}">${esc(health.text)}</span> · ${esc(st.port || $("#serialPort").value)}`,
+      `MAC ${esc(st.mac)}${choice && choice.mac === st.mac ? " (auto)" : ""} · ${esc(st.baud)} baud · Max_Master ${esc(st.max_master)}`,
     ];
+    if (choice && choice.mac === st.mac && !st.in_ring && choice.reason) {
+      rows.push(`<span class="muted">${esc(choice.reason)}` +
+        (choice.expected_join_s !== null && choice.expected_join_s !== undefined
+          ? ` · expected to join in about ${esc(Math.max(1, Math.round(choice.expected_join_s)))} s` : "") +
+        "</span>");
+    }
+    const hw = [];
+    if (adapter) hw.push(esc(adapter));
+    if (st.latency_ms !== undefined && st.latency_ms !== null) hw.push(`latency ${esc(st.latency_ms)} ms`);
+    if (st.echo === true) hw.push("echo on");
+    if (st.direction && st.direction.mode && st.direction.mode !== "auto") hw.push(`RTS direction (${esc(st.direction.method)})`);
+    if (hw.length) rows.push(hw.join(" · "));
+    if (st.in_ring) {
+      const masters = (st.masters || []).length;
+      rows.push(
+        `${masters} other master${masters === 1 ? "" : "s"}` +
+          (st.token_rotation_ms ? ` · token every ${esc(st.token_rotation_ms)} ms` : "") +
+          (st.joined_after_s ? ` · joined in ${esc(st.joined_after_s)} s` : "")
+      );
+    }
     if (st.stats) {
       const s = st.stats;
       rows.push(
-        `tokens ${esc(s.tokens)} · frames ${esc(s.frames_sent)}/${esc(s.frames_received)}` +
-          ` · crc ${esc(s.crc_errors)} · timeouts ${esc(s.timeouts)}`
+        `frames ${esc(s.frames_sent)}/${esc(s.frames_received)} · crc ${esc(s.crc_errors)}` +
+          ` · no reply ${esc(s.reply_timeouts)}`
       );
     }
-    $("#mstpStatus").innerHTML = rows.join("<br>");
+    let html = rows.join("<br>");
+    if (!st.in_ring && st.join_hint) html += `<div class="hint">${esc(st.join_hint)}</div>`;
+    const warnings = (st.warnings || []).filter((w) => w && w !== st.join_hint);
+    if (warnings.length) html += "<ul>" + warnings.map((w) => `<li>${esc(w)}</li>`).join("") + "</ul>";
+    $("#mstpStatus").innerHTML = html;
+    // While joining, follow progress more closely than the 6 s status poll.
+    clearTimeout(state.mstpPollTimer);
+    if (st.running && (!st.in_ring || (st.link && st.link !== "up"))) {
+      state.mstpPollTimer = setTimeout(pollMstp, 1500);
+    }
+  }
+
+  async function pollMstp() {
+    try {
+      const data = await api("/api/mstp/status");
+      if (!data.status) return;
+      if (state.status) state.status.mstp = data;
+      renderMstpStatus(data);
+      const health = mstpHealth(data.status);
+      setConnPill(health.kind, health.kind === "ok" ? "MS/TP online" : "MS/TP: " + health.text);
+    } catch (err) {
+      /* the next status poll reports it */
+    }
   }
 
   function setConnPill(kind, text) {
@@ -1466,7 +1647,7 @@ async function loadDevice(refresh) {
       }
     });
     const scan = $("#sumScan");
-    if (scan) scan.addEventListener("click", () => startScan());
+    if (scan) scan.addEventListener("click", () => discover());
     const exp = $("#sumExport");
     if (exp) exp.addEventListener("click", exportInventory);
   }
@@ -1621,7 +1802,7 @@ async function loadDevice(refresh) {
       }
       if (event.target.closest("#livePill")) {
         state.live = !state.live;
-        $("#statusPoll").textContent = state.live ? "Live polling 4 s" : "Live polling paused";
+        showPollInterval();
         renderPoints(panel, points);
       }
     });
@@ -2642,10 +2823,13 @@ async function loadDevice(refresh) {
         ? [
             ["Mode", "MS/TP master"],
             ["Serial port", (st.mstp && st.mstp.port) || "—"],
+            ["Adapter", (st.mstp && st.mstp.status && st.mstp.status.adapter) || "—"],
+            ["Latency timer", st.mstp && st.mstp.status && st.mstp.status.latency_ms != null
+              ? st.mstp.status.latency_ms + " ms" : "—"],
             ["Baud", (st.mstp && st.mstp.baud) || "—"],
-            ["Our MAC", (st.mstp && st.mstp.mac) || "—"],
+            ["Our MAC", st.mstp && st.mstp.mac != null ? st.mstp.mac : "—"],
             ["Max master", (st.mstp && st.mstp.max_master) || "—"],
-            ["Connected", st.mstp && st.mstp.connected ? "Yes" : "No"],
+            ["Link", st.mstp && st.mstp.connected ? mstpHealth(st.mstp.status).text : "Not connected"],
           ]
         : [
             ["Mode", "BACnet/IP"],
@@ -2666,13 +2850,17 @@ async function loadDevice(refresh) {
     const mstpStatus = (st.mstp && st.mstp.status) || {};
     const stats = mstpStatus.stats || {};
     const statRows = [
-      ["Tokens passed", stats.tokens],
-      ["Frames sent", stats.frames_sent],
-      ["Frames received", stats.frames_received],
+      ["Tokens received", stats.tokens],
+      ["Tokens passed", stats.tokens_passed],
+      ["Token rotation", mstpStatus.token_rotation_ms != null ? mstpStatus.token_rotation_ms + " ms" : null],
+      ["Next station", mstpStatus.next_station],
+      ["Frames sent / received", stats.frames_sent != null ? `${stats.frames_sent} / ${stats.frames_received}` : null],
       ["CRC errors", stats.crc_errors],
-      ["Timeouts", stats.timeouts],
-      ["Polls", stats.polls],
-      ["Next station", mstpStatus.ns],
+      ["Frame aborts", stats.frame_aborts],
+      ["No reply (timeouts)", stats.reply_timeouts],
+      ["Reply postponed", stats.postponed],
+      ["Polls answered", stats.poll_replies],
+      ["Adapter echo", mstpStatus.echo === true ? "Yes (filtered)" : mstpStatus.echo === false ? "No" : null],
     ];
     statRows.forEach(([k, v]) => {
       const row = el("div", "info-row");
@@ -2681,6 +2869,38 @@ async function loadDevice(refresh) {
     });
     grid.appendChild(card2);
     main.appendChild(grid);
+
+    const stations = mstpStatus.stations || [];
+    const warnings = mstpStatus.warnings || [];
+    if (state.transport === "mstp" && (stations.length || warnings.length || mstpStatus.join_hint)) {
+      const card3 = el("div", "mod-card");
+      card3.style.marginTop = "12px";
+      const rows = stations
+        .map((stn) =>
+          "<tr>" +
+          `<td class="mono">${esc(stn.mac)}</td>` +
+          `<td>${stn.master ? "Master" : "Slave"}${stn.router
+            ? ` · router to network ${esc((stn.networks || []).join(", "))}` : ""}</td>` +
+          `<td class="mono">${stn.next_station == null ? "—" : esc(stn.next_station)}</td>` +
+          `<td class="mono">${stn.device_instance == null ? "—" : esc(stn.device_instance)}</td>` +
+          `<td class="mono">${esc(stn.frames)}</td>` +
+          `<td class="mono">${esc(stn.age_s)} s</td>` +
+          "</tr>"
+        )
+        .join("");
+      card3.innerHTML =
+        "<h3>Stations heard on the trunk</h3>" +
+        (mstpStatus.join_hint && !mstpStatus.in_ring
+          ? `<div class="mstp-status" style="margin-bottom:8px">${esc(mstpStatus.join_hint)}</div>` : "") +
+        (warnings.length
+          ? `<div class="mstp-status" style="margin-bottom:8px"><ul>${warnings.map((w) => `<li>${esc(w)}</li>`).join("")}</ul></div>` : "") +
+        (stations.length
+          ? '<table class="reg"><thead><tr><th>MAC</th><th>Role</th><th>Passes token to</th>' +
+            "<th>Device</th><th>Frames</th><th>Last heard</th></tr></thead>" +
+            `<tbody>${rows}</tbody></table>`
+          : '<div class="muted">No other station heard yet.</div>');
+      main.appendChild(card3);
+    }
 
     /* ---- BBMD / foreign device ---- */
     const bbmdCard = el("div", "mod-card");
@@ -2700,11 +2920,14 @@ async function loadDevice(refresh) {
       '<button class="btn" id="bbmdFdtBtn">' + icon("clipboard") + " Read FDT</button>" +
       "</div>" +
       '<div class="mod-status" style="margin-top:10px">' +
-      `<i class="dot ${foreign ? "on" : ""}"></i>` +
+      `<i class="dot ${foreign && foreign.ok !== false ? "on" : ""}"></i>` +
       "<span>" +
       (foreign
-        ? `Registered with ${esc(foreign.bbmd)} \u00b7 TTL ${esc(foreign.ttl)} s \u00b7 ` +
-          `${esc(foreign.age)} s ago`
+        ? (foreign.ok === false
+          ? `Renewal with ${esc(foreign.bbmd)} failing: ${esc(foreign.last_error)} \u00b7 ` +
+            `the BBMD drops this PC in ${esc(Math.round(foreign.expires_in))} s`
+          : `Registered with ${esc(foreign.bbmd)} \u00b7 TTL ${esc(foreign.ttl)} s \u00b7 ` +
+            `renewed ${esc(Math.round(foreign.renewed_age != null ? foreign.renewed_age : foreign.age))} s ago`)
         : "Not registered \u2014 broadcasts from other subnets will not reach this tool") +
       "</span></div>" +
       '<div class="mod-note">A BBMD forwards BACnet/IP broadcasts between IP subnets. ' +
@@ -2770,6 +2993,8 @@ async function loadDevice(refresh) {
       serial_port: "",
       baudrate: 9600,
       parity: "N",
+      stopbits: 1,
+      direction: "auto",
       unit: 1,
       timeout: 2,
       connected: false,
@@ -2822,7 +3047,10 @@ async function loadDevice(refresh) {
     m.port = Number(val("#modPort", m.port)) || m.port;
     m.serial_port = val("#modSerial", m.serial_port);
     m.baudrate = Number(val("#modBaud", m.baudrate)) || m.baudrate;
-    m.parity = val("#modParity", m.parity);
+    const framing = val("#modParity", modFraming(m)) || "N";
+    m.parity = framing[0];
+    m.stopbits = framing.endsWith("2") ? 2 : 1;
+    m.direction = val("#modDirection", m.direction) || "auto";
     m.unit = Number(val("#modUnit", m.unit)) || m.unit;
     m.timeout = Number(val("#modTimeout", m.timeout)) || m.timeout;
     m.function = Number(val("#modFunction", m.function));
@@ -2880,8 +3108,13 @@ async function loadDevice(refresh) {
       (!tcp
         ? '<div class="field-row" style="margin-top:8px">' +
           '<label class="field" style="flex:0 0 92px"><span>Parity</span><select id="modParity">' +
-          [["N", "8N1"], ["E", "8E1"], ["O", "8O1"]]
-            .map(([p, label]) => `<option value="${p}"${p === m.parity ? " selected" : ""}>${label}</option>`)
+          [["N", "8N1"], ["E", "8E1"], ["O", "8O1"], ["N2", "8N2"]]
+            .map(([p, label]) => `<option value="${p}"${p === modFraming(m) ? " selected" : ""}>${label}</option>`)
+            .join("") +
+          "</select></label>" +
+          '<label class="field" style="flex:0 0 120px" title="How the converter switches between sending and receiving"><span>Direction</span><select id="modDirection">' +
+          DIRECTION_OPTIONS
+            .map(([d, label]) => `<option value="${d}"${d === (m.direction || "auto") ? " selected" : ""}>${label}</option>`)
             .join("") +
           "</select></label>" +
           '<label class="field grow"><span>Unit ID</span>' +
@@ -2904,6 +3137,15 @@ async function loadDevice(refresh) {
       '<div class="sb-field" data-field="timeout">' +
       `<button class="btn ${m.connected ? "" : "primary"} block" id="modConnectBtn">` +
       `${m.connected ? icon("close") + " Disconnect" : icon("cable") + " Connect"}</button>` +
+      (!tcp && !m.connected
+        ? `<button class="btn block" id="modFindBtn" style="margin-top:6px" ${m.finding ? "disabled" : ""}` +
+          ' title="Listen to the line, then try common baud rates and parities until the unit answers">' +
+          `${icon("search")} ${m.finding ? "Finding line settings\u2026" : "Find line settings"}</button>`
+        : "") +
+      (m.findResult ? `<div class="mstp-status"><span class="${m.findResult.found ? "ok" : "bad"}">` +
+        `${esc(m.findResult.message)}</span>` +
+        (m.findResult.note ? `<br><span class="muted">${esc(m.findResult.note)}</span>` : "") +
+        "</div>" : "") +
       "</div>" +
       (m.error ? `<div class="mstp-status"><span class="bad">${esc(m.error)}</span></div>` : "") +
       '<div class="sb-field" data-field="log">' +
@@ -2928,6 +3170,8 @@ async function loadDevice(refresh) {
         else modConnect();
       });
     }
+    const findBtn = $("#modFindBtn", host);
+    if (findBtn) findBtn.addEventListener("click", () => modFindSettings());
     // Respect the field customiser here too.
     const ui = uiState();
     $$(".sb-field", host).forEach((node) => {
@@ -3162,7 +3406,8 @@ async function loadDevice(refresh) {
       .map(
         (p) =>
           `<option value="${esc(p.device)}"${p.device === m.serial_port ? " selected" : ""}>` +
-          `${esc(p.device)}${p.description ? " — " + esc(p.description) : ""}</option>`
+          `${esc(p.label || (p.device + (p.description ? " — " + p.description : "")))}` +
+          `${p.in_use_by && p.in_use_by !== "Modbus RTU" ? " (in use: " + esc(p.in_use_by) + ")" : ""}</option>`
       )
       .join("");
   }
@@ -3283,6 +3528,8 @@ async function loadDevice(refresh) {
             serial_port: m.serial_port,
             baudrate: m.baudrate,
             parity: m.parity,
+            stopbits: m.stopbits || 1,
+            direction: m.direction || "auto",
             unit: m.unit,
             timeout: m.timeout,
           }
@@ -3298,6 +3545,47 @@ async function loadDevice(refresh) {
     } catch (err) {
       m.error = err.message;
       toast(err.message, "error");
+      renderModbusView();
+    }
+  }
+
+  function modFraming(m) {
+    return (m.parity || "N") + (Number(m.stopbits) === 2 ? "2" : "");
+  }
+
+  async function modFindSettings() {
+    modCapture();
+    const m = mod();
+    if (!m.serial_port) {
+      toast("Choose the serial port of the RS-485 converter first", "error");
+      return;
+    }
+    m.finding = true;
+    m.findResult = null;
+    renderModbusView();
+    toast("Listening to the line, then trying common settings (up to about 15 s)\u2026", "info");
+    try {
+      const data = await postJson("/api/modbus/detect", {
+        serial_port: m.serial_port,
+        units: String(m.unit || 1),
+        direction: m.direction || "auto",
+      });
+      m.findResult = data;
+      if (data.found) {
+        m.baudrate = data.baudrate;
+        m.parity = data.parity;
+        m.stopbits = data.stopbits || 1;
+        if (data.unit) m.unit = data.unit;
+        else if (data.units && data.units.length) m.unit = data.units[0];
+        toast(data.message, "info");
+      } else {
+        toast(data.message, "error");
+      }
+    } catch (err) {
+      m.findResult = { found: false, message: err.message };
+      toast(err.message, "error");
+    } finally {
+      m.finding = false;
       renderModbusView();
     }
   }
@@ -3504,8 +3792,11 @@ async function loadDevice(refresh) {
 
   async function bbmdUnregister() {
     try {
-      await postJson("/api/bbmd/unregister", {});
-      toast("Foreign device registration stopped", "info");
+      const res = await postJson("/api/bbmd/unregister", {});
+      const deleted = res && res.deleted;
+      toast(deleted && deleted.ok === false
+        ? `Registration stopped; the BBMD did not confirm removal (${deleted.message})`
+        : "Foreign device registration stopped and removed from the BBMD", "info");
       await refreshBbmd();
     } catch (err) {
       toast(err.message, "error");
@@ -3915,7 +4206,8 @@ async function loadDevice(refresh) {
     ["demo", "Demo network"],
     ["serial", "Serial port"],
     ["baud", "Baud / our MAC"],
-    ["maxmaster", "Max master"],
+    ["maxmaster", "Max master / direction"],
+    ["adaptertest", "Test adapter"],
     ["mstpbtn", "Connect to bus"],
     ["scanstrip", "Scan progress"],
     ["log", "Activity log"],
@@ -4191,6 +4483,13 @@ async function loadDevice(refresh) {
   }
 
   /* ------------------------------------------------------------------- csv */
+  // The rows the point table is showing: same filter chips, type filter,
+  // search and sort.  Exports use this, so "CSV" is the table on screen.
+  function tablePoints() {
+    const points = ((state.data && state.data.objects) || []).filter((o) => o.type !== 8);
+    return sortRows(filteredPoints(points));
+  }
+
   function exportCsv() {
     if (!state.data) return;
     const name = state.selected ? state.selected.device.name.replace(/[^\w-]+/g, "_") : "device";
@@ -4201,7 +4500,7 @@ async function loadDevice(refresh) {
               address: state.selected.address }
           : null,
         exported: new Date().toISOString(),
-        objects: (state.data.objects || []).map((o) => ({
+        objects: tablePoints().map((o) => ({
           type: o.type, type_name: o.type_name, instance: o.instance,
           name: o.name, description: o.description || "",
           present_value: o.present_value, display: o.present_value_display,
@@ -4219,7 +4518,7 @@ async function loadDevice(refresh) {
       return;
     }
     const rows = [["type", "instance", "name", "description", "present_value", "units", "status"]];
-    (state.data.objects || []).forEach((o) => {
+    tablePoints().forEach((o) => {
       rows.push([
         o.type_name,
         o.instance,
@@ -4277,9 +4576,11 @@ async function loadDevice(refresh) {
       const data = await api("/api/status");
       state.status = data;
       const mstp = data.mstp || {};
+      syncMstpButton(!!mstp.connected);
       if (mstp.connected) {
-        renderMstpStatus({ status: mstp.status || {} });
-        setConnPill("ok", "MS/TP online");
+        renderMstpStatus(mstp);
+        const health = mstpHealth(mstp.status || {});
+        setConnPill(health.kind, health.kind === "ok" ? "MS/TP online" : "MS/TP: " + health.text);
       } else if (state.transport === "mstp") {
         $("#mstpStatus").innerHTML = mstp.error
           ? `<span class="bad">${esc(mstp.error)}</span>`
@@ -4372,6 +4673,13 @@ async function loadDevice(refresh) {
       if (connected) disconnectMstp();
       else connectMstp();
     });
+    $("#portRefresh").addEventListener("click", () => loadPorts(true));
+    $("#serialPort").addEventListener("change", () => {
+      $("#adapterReport").hidden = true;
+      showPortHint();
+    });
+    $("#baudSelect").addEventListener("change", (e) => { e.target.dataset.touched = "1"; });
+    $("#adapterTest").addEventListener("click", testAdapter);
     $$(".rail-btn").forEach((btn) =>
       btn.addEventListener("click", () => setView(btn.dataset.view))
     );
@@ -4386,11 +4694,8 @@ async function loadDevice(refresh) {
       })
     );
     document.addEventListener("keydown", (event) => {
-      if (event.key === "Escape") {
-        const shell = $(".shell");
-        if (shell && shell.classList.contains("sb-mobile-open")) setSidebarSheet(false);
-        else closeDrawer();
-      }
+      // Escape is handled once, in boot(): two handlers each took a step, so
+      // one press closed the drawer *and* left the controller.
       if (event.key === "Enter" && !event.isComposing &&
           (event.target.id === "targetsInput" ||
            event.target.id === "instanceInput")) discover();
@@ -4455,8 +4760,12 @@ async function loadDevice(refresh) {
       }
       if (state.selected) backToSummary(false);
     });
+    // Escape steps back exactly one level: the mobile sidebar sheet, then
+    // the point drawer, then the open controller.
     document.addEventListener("keydown", (event) => {
       if (event.key !== "Escape") return;
+      const shell = $(".shell");
+      if (shell && shell.classList.contains("sb-mobile-open")) { setSidebarSheet(false); return; }
       const drawer = $("#drawer");
       if (drawer && !drawer.hidden) { closeDrawer(); return; }
       if (state.selected && state.view === "devices") backToSummary();
@@ -4473,10 +4782,9 @@ async function loadDevice(refresh) {
     // that every four seconds keeps the device too busy to answer the
     // operator's writes.  The delay grows with the object count.
     const pollDelay = () => {
-      const count = (state.data && state.data.objects)
-        ? state.data.objects.length : 0;
-      const base = (state.settings && state.settings.poll_ms) || POLL_MS;
-      return Math.min(30000, base + Math.floor(count / 250) * 1000);
+      const delay = pollDelayMs();
+      showPollInterval(delay);
+      return delay;
     };
     const poll = () => {
       // Never stack polls.  A device with thousands of objects can take longer
@@ -4503,6 +4811,24 @@ async function loadDevice(refresh) {
     };
     beat();
     setInterval(beat, 5000);
+  }
+
+  // The interval the live poll really runs at: the Refresh interval setting,
+  // plus a second per 250 objects so a large controller is not kept busy.
+  function pollDelayMs() {
+    const count = (state.data && state.data.objects)
+      ? state.data.objects.length : 0;
+    const base = (state.settings && state.settings.poll_ms) || POLL_MS;
+    return Math.min(30000, base + Math.floor(count / 250) * 1000);
+  }
+
+  // The status bar used to say "Live polling 4 s" whatever the setting was.
+  function showPollInterval(delay) {
+    const el = $("#statusPoll");
+    if (!el) return;
+    const ms = delay == null ? pollDelayMs() : delay;
+    const secs = Math.round(ms / 100) / 10;
+    el.textContent = state.live ? `Live polling ${secs} s` : "Live polling paused";
   }
 
   document.addEventListener("DOMContentLoaded", boot);

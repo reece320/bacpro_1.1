@@ -89,14 +89,22 @@ class TcpTransport(ModbusTransport):
                 try:
                     self._sock.settimeout(min(remaining, 0.25))
                     header = self._recv_exact(7)
-                except (socket.timeout, OSError):
+                except (socket.timeout, OSError, mc.ModbusError):
+                    # _recv_exact reports a quiet slice as ModbusError.  It used
+                    # to escape here, so the first quiet 250 ms ended the whole
+                    # probe: a unit answering in 300 ms was called absent even
+                    # with a 1 s scan timeout, and the probe logged nothing.
                     if time.monotonic() >= deadline:
                         break
                     continue
                 if len(header) < 7:
                     break
                 txn, _proto, length, _unit = struct.unpack(">HHHB", header)
-                body = self._recv_exact(max(0, length - 1))
+                try:
+                    self._sock.settimeout(max(0.05, deadline - time.monotonic()))
+                    body = self._recv_exact(max(0, length - 1))
+                except (socket.timeout, OSError, mc.ModbusError):
+                    break
                 if len(body) < max(0, length - 1):
                     break
                 if txn in wanted:
@@ -133,25 +141,50 @@ class TcpTransport(ModbusTransport):
 
 
 class RtuTransport(ModbusTransport):
+    """Modbus RTU over a serial port (typically a USB RS-485 converter).
+
+    The port is opened through :func:`bacnet.rs485.open_port`, which lowers an
+    FTDI adapter's latency timer (the NOVUS USB-i485 is FTDI based), refuses a
+    port that bacpro's MS/TP link already holds, and turns OS errors into
+    sentences an operator can act on.
+    """
+
     kind = "rtu"
+    OWNER = "Modbus RTU"
 
     def __init__(self, port: str, baudrate: int = 9600, parity: str = "N",
-                 stopbits: int = 1, bytesize: int = 8, timeout: float = 1.0):
-        try:
-            import serial  # noqa: F401
-        except ImportError as exc:  # pragma: no cover
-            raise mc.ModbusError(
-                "pyserial is required for Modbus RTU; install pyserial") from exc
-        import serial
+                 stopbits: int = 1, bytesize: int = 8, timeout: float = 1.0,
+                 serial_factory=None, direction: str = "auto"):
+        from bacnet import rs485
 
         self.port = port
         self.baudrate = int(baudrate)
+        self.parity = (str(parity or "N").upper()[:1]) or "N"
+        if self.parity not in ("N", "E", "O", "M", "S"):
+            raise mc.ModbusError("parity must be N, E or O")
+        self.stopbits = int(stopbits)
+        if self.stopbits not in (1, 2):
+            raise mc.ModbusError("stop bits must be 1 or 2")
+        self.bytesize = int(bytesize)
+        if self.bytesize not in (7, 8):
+            raise mc.ModbusError("data bits must be 7 or 8")
         self.timeout = timeout
-        self._serial = serial.Serial(
-            port=port, baudrate=int(baudrate), bytesize=int(bytesize),
-            parity=str(parity).upper()[:1] or "N", stopbits=int(stopbits),
-            timeout=timeout, write_timeout=timeout,
-        )
+        # None: unknown yet; True: the adapter hands back our own request
+        # before the reply (2-wire converters with the receiver always on).
+        self.echo = None
+        self._serial_factory = serial_factory
+        self.direction = direction
+        # "up", or "lost" after the converter failed (unplugged, driver
+        # fault); the next request reopens it, under a new name if need be.
+        self.link_state = "up"
+        self.link_error: str | None = None
+        self.reconnects = 0
+        rs485.claim(port, self.OWNER)
+        try:
+            self._serial, self.adapter = self._open(port)
+        except Exception:
+            rs485.release(port, self.OWNER)
+            raise
         self._lock = threading.Lock()
         # Modbus RTU defines a frame boundary as 3.5 character times of silence.
         # A slave that has only just finished its reply is still parsing; writing
@@ -165,43 +198,238 @@ class RtuTransport(ModbusTransport):
         except Exception:
             pass
 
-    def exchange(self, adu: bytes) -> bytes:
-        with self._lock:
-            # Honour the silent interval before starting a new frame.
-            time.sleep(getattr(self, "_frame_gap", 0.004))
-            self._serial.reset_input_buffer()
-            self._serial.write(adu)
-            self._serial.flush()
-            head = self._read_exact(3)
-            if len(head) < 3:
-                raise mc.ModbusError("timed out waiting for the slave")
-            function = head[1]
-            if function & 0x80:
-                tail = self._read_exact(2)
-            elif function in (mc.FC_READ_COILS, mc.FC_READ_DISCRETE_INPUTS,
-                              mc.FC_READ_HOLDING_REGISTERS, mc.FC_READ_INPUT_REGISTERS):
-                tail = self._read_exact(head[2] + 2)
-            else:
-                tail = self._read_exact(5)
-            return head + tail
+    def _open(self, device: str):
+        from bacnet import rs485
+        return rs485.open_port(
+            device, self.baudrate, parity=self.parity, stopbits=self.stopbits,
+            bytesize=self.bytesize, timeout=0.02, write_timeout=max(1.0, self.timeout),
+            serial_factory=self._serial_factory, direction=self.direction)
 
-    def _read_exact(self, count: int) -> bytes:
-        chunks = bytearray()
-        deadline = time.time() + max(0.05, self.timeout)
-        while len(chunks) < count and time.time() < deadline:
-            chunk = self._serial.read(count - len(chunks))
+    def _link_lost(self, exc: Exception) -> mc.ModbusError:
+        from bacnet import rs485
+        try:
+            self._serial.close()
+        except Exception:  # noqa: BLE001
+            pass
+        self._serial = None
+        self.link_state = "lost"
+        self.link_error = rs485.explain_io_error(self.port, exc)
+        return mc.LinkLostError(self.link_error)
+
+    def _reopen(self):
+        """Open the converter again after it was lost; raise while it is absent."""
+        from bacnet import rs485
+        info = getattr(self, "adapter", None) or {}
+        device = None
+        try:
+            device = rs485.find_port(info.get("serial_number"), info.get("vid"),
+                                     info.get("pid"), fallback=self.port)
+        except Exception:  # noqa: BLE001
+            device = None
+        if self._serial_factory is not None and device is None:
+            device = self.port          # test doubles are not in the OS port list
+        if not device:
+            raise mc.LinkLostError(self.link_error or (
+                f"The RS-485 converter on {self.port} is missing. Plug it back in; "
+                "bacpro reopens it on the next request."))
+        if device != self.port:
+            rs485.claim(device, self.OWNER)
+            rs485.release(self.port, self.OWNER)
+            self.port = device
+        try:
+            self._serial, self.adapter = self._open(device)
+        except Exception as exc:  # noqa: BLE001
+            raise mc.LinkLostError(f"{exc} (before that: {self.link_error})") from exc
+        self.link_state = "up"
+        self.link_error = None
+        self.reconnects += 1
+        self.echo = None
+        time.sleep(0.05)
+
+    def _char_time(self) -> float:
+        return 11.0 / float(getattr(self, "baudrate", 9600) or 9600)
+
+    def reconfigure(self, baudrate: int, parity: str = "N", stopbits: int = 1):
+        """Change the line settings of the open port in place."""
+        with self._lock:
+            self.baudrate = int(baudrate)
+            self.parity = (str(parity or "N").upper()[:1]) or "N"
+            self.stopbits = int(stopbits)
+            self._frame_gap = max(0.0015, (3.5 * 11) / float(self.baudrate))
+            self.echo = None
+            if self._serial is not None:
+                self._serial.baudrate = self.baudrate
+                self._serial.parity = self.parity
+                self._serial.stopbits = self.stopbits
+                try:
+                    self._serial.reset_input_buffer()
+                except Exception:  # noqa: BLE001
+                    pass
+
+    # Replies whose length is fixed by the function code alone.
+    _FIXED_REPLY = {0x05: 8, 0x06: 8, 0x0F: 8, 0x10: 8, 0x07: 5, 0x08: 8, 0x0B: 8,
+                    0x16: 10}
+    # Replies of the form unit, function, byte count, data..., CRC.
+    _COUNTED_REPLY = {mc.FC_READ_COILS, mc.FC_READ_DISCRETE_INPUTS,
+                      mc.FC_READ_HOLDING_REGISTERS, mc.FC_READ_INPUT_REGISTERS,
+                      0x0C, 0x11, 0x14, 0x15, 0x17}
+
+    @classmethod
+    def _expected_length(cls, buf: bytes):
+        """Total length of the reply that starts with *buf*, once knowable.
+
+        ``None`` means "not known yet" (or never, for a function this table
+        does not describe): the receiver then ends the frame on the 3.5
+        character silence the RTU framing defines.
+        """
+        if len(buf) < 2:
+            return None
+        function = buf[1]
+        if function & 0x80:
+            return 5
+        if function in cls._FIXED_REPLY:
+            return cls._FIXED_REPLY[function]
+        if function in cls._COUNTED_REPLY:
+            return None if len(buf) < 3 else 3 + buf[2] + 2
+        if function == 0x18:                       # Read FIFO: 2-octet byte count
+            return None if len(buf) < 4 else 4 + ((buf[2] << 8) | buf[3]) + 2
+        if function == mc.FC_READ_DEVICE_IDENTIFICATION:
+            # unit fc mei code conformity more next count {id len value}* crc
+            if len(buf) < 8 or buf[2] != mc.MEI_READ_DEVICE_ID:
+                return None
+            pos, objects = 8, buf[7]
+            for _ in range(objects):
+                if len(buf) < pos + 2:
+                    return None
+                pos += 2 + buf[pos + 1]
+            return pos + 2
+        return None
+
+    def exchange(self, adu: bytes, timeout: float | None = None,
+                 expect_reply: bool = True, settle: float = 0.1) -> bytes:
+        with self._lock:
+            if getattr(self, "_serial", None) is None:
+                self._reopen()
+            try:
+                return self._exchange_locked(adu, timeout, expect_reply, settle)
+            except mc.ModbusError:
+                raise
+            except Exception as exc:  # noqa: BLE001 - SerialException, OSError, ...
+                raise self._link_lost(exc) from exc
+
+    def _exchange_locked(self, adu: bytes, timeout: float | None,
+                         expect_reply: bool, settle: float = 0.1) -> bytes:
+        # Honour the silent interval before starting a new frame.
+        time.sleep(getattr(self, "_frame_gap", 0.004))
+        self._serial.reset_input_buffer()
+        control = getattr(self._serial, "bacpro_direction", None)
+        if control is not None:
+            control.before_tx(self._serial)
+        self._serial.write(adu)
+        on_wire = time.perf_counter() + 0.001 + len(adu) * self._char_time()
+        if control is not None and control.manual:
+            control.after_tx(self._serial, on_wire, time.perf_counter)
+        if not expect_reply:
+            # Broadcast (unit 0): slaves act but never answer.  Leave the
+            # turnaround delay the standard asks for before the next frame.
+            time.sleep(max(0.0, on_wire - time.perf_counter()) + settle)
+            return b""
+        # No flush(): on Windows pyserial's flush() polls in 50 ms steps.
+        # The read deadline below allows for the time on the wire instead.
+        reply = self._receive(bytes(adu), timeout)
+        if len(reply) < 3:
+            raise mc.ModbusError("timed out waiting for the slave")
+        return reply
+
+    def _silence_gap(self) -> float:
+        """Silence that ends a frame of unknown length: 3.5 characters plus the
+        converter's receive buffering, which delivers octets in bursts."""
+        latency = 0.0
+        adapter = getattr(self, "adapter", None) or {}
+        try:
+            from bacnet import rs485
+            latency = rs485.effective_latency(adapter) if adapter else 0.0
+        except Exception:  # noqa: BLE001
+            pass
+        return max(0.02, 3.5 * self._char_time()) + 2 * latency + 0.01
+
+    def _receive(self, adu: bytes, timeout: float | None = None) -> bytes:
+        timeout = max(0.05, float(self.timeout if timeout is None else timeout))
+        deadline = time.monotonic() + len(adu) * self._char_time() + timeout
+        ambiguous = len(adu) > 1 and adu[1] in (mc.FC_WRITE_SINGLE_COIL,
+                                                mc.FC_WRITE_SINGLE_REGISTER)
+        echo = getattr(self, "echo", None)
+        checking = echo is not False      # the first octets may be our own request
+        buf = bytearray()
+        last_rx = None
+        gap = self._silence_gap()
+        while True:
+            if checking:
+                n = len(buf)
+                if n and bytes(buf) != adu[:n]:
+                    checking = False      # the slave's reply, not an echo
+                    if echo is None and not ambiguous:
+                        self.echo = echo = False
+                elif n >= len(adu):
+                    if ambiguous and not echo:
+                        # FC 05/06 replies repeat the request byte for byte;
+                        # without proof of an echo this copy is the reply.
+                        return bytes(buf[:len(adu)])
+                    self.echo = echo = True
+                    del buf[:len(adu)]
+                    checking = False
+                    # the reply follows the echo: allow it a full timeout
+                    deadline = time.monotonic() + timeout
+                    continue
+            expected = None if checking else self._expected_length(bytes(buf))
+            if expected is not None and len(buf) >= expected:
+                return bytes(buf[:expected])
+            now = time.monotonic()
+            if (expected is None and not checking and len(buf) >= 5
+                    and last_rx is not None and now - last_rx >= gap):
+                return bytes(buf)         # frame of unknown length ended
+            if now >= deadline:
+                return bytes(buf)
+            want = (len(adu) - len(buf)) if checking else \
+                ((expected - len(buf)) if expected is not None else 1)
+            chunk = self._serial.read(max(1, want))
             if chunk:
-                chunks.extend(chunk)
-        return bytes(chunks)
+                buf.extend(chunk)
+                last_rx = time.monotonic()
+                # A long reply takes its own time on the wire: never cut it
+                # off while it is still arriving.
+                remaining = (expected - len(buf)) if expected is not None else 8
+                deadline = max(deadline, last_rx + gap + max(0, remaining)
+                               * self._char_time())
 
     def close(self):
         try:
-            self._serial.close()
+            if self._serial is not None:
+                self._serial.close()
+        except Exception:
+            pass
+        self._serial = None
+        try:
+            from bacnet import rs485
+            rs485.release(self.port, self.OWNER)
         except Exception:
             pass
 
     def describe(self) -> dict:
-        return {"kind": "rtu", "port": self.port, "baudrate": self.baudrate}
+        info = {"kind": "rtu", "port": self.port, "baudrate": self.baudrate,
+                "parity": getattr(self, "parity", "N"),
+                "bytesize": getattr(self, "bytesize", 8),
+                "stopbits": getattr(self, "stopbits", 1),
+                "echo": getattr(self, "echo", None),
+                "link": getattr(self, "link_state", "up"),
+                "link_error": getattr(self, "link_error", None),
+                "reconnects": getattr(self, "reconnects", 0)}
+        adapter = getattr(self, "adapter", None)
+        if adapter:
+            info.update({"adapter": adapter.get("adapter"),
+                         "latency_ms": adapter.get("latency_ms"),
+                         "warnings": adapter.get("warnings") or []})
+        return info
 
 
 class ModbusMaster:
@@ -221,6 +449,10 @@ class ModbusMaster:
         self._transaction = 0
         self._lock = threading.Lock()
         self._exchange_lock = threading.Lock()   # one transaction at a time
+        # Guards self.traffic.  A unit sweep folds frames in from 32 probe
+        # threads at once; without this the read/clear/refill in
+        # _merge_traffic lets the last thread overwrite the others' frames.
+        self._traffic_lock = threading.Lock()
 
     # ------------------------------------------------------------------
     # Low level
@@ -230,26 +462,47 @@ class ModbusMaster:
             self._transaction = (self._transaction + 1) & 0xFFFF
             return self._transaction
 
-    def _exchange_pdu(self, pdu: bytes, unit: int | None = None) -> bytes:
+    def _exchange_pdu(self, pdu: bytes, unit: int | None = None,
+                      timeout: float | None = None,
+                      retries: int | None = None) -> bytes:
+        """One transaction.  *timeout* / *retries* override the connection's
+        for this call only (a unit sweep must not wait a full read timeout,
+        twice, for every absent unit)."""
         unit = self.unit if unit is None else (int(unit) & 0xFF)
-        if self.transport.kind == "tcp":
+        rtu = self.transport.kind != "tcp"
+        if not rtu:
             adu = mc.build_mbap(self._next_transaction(), unit, pdu)
         else:
             adu = mc.build_rtu(unit, pdu)
+        if rtu and unit == 0:
+            # RTU broadcast: every slave acts on it, none may answer.
+            started = time.perf_counter()
+            with self._exchange_lock:
+                self.transport.exchange(adu, expect_reply=False)
+            self._record(adu, b"", unit, pdu, started, None)
+            return pdu
 
+        attempts = (self.retries if retries is None else max(0, int(retries))) + 1
         last_error: Exception | None = None
-        for _attempt in range(self.retries + 1):
+        for _attempt in range(attempts):
             started = time.perf_counter()
             try:
                 with self._exchange_lock:
-                    raw = self.transport.exchange(adu)
+                    if timeout is not None and rtu:
+                        raw = self.transport.exchange(adu, timeout=timeout)
+                    elif timeout is not None:
+                        raw = self._tcp_exchange(adu, timeout)
+                    else:
+                        raw = self.transport.exchange(adu)
                 if self.transport.kind == "tcp":
                     _txn, _unit, response = mc.parse_mbap(raw)
                 else:
                     _unit, response = mc.parse_rtu(raw)
                 self._record(adu, raw, unit, pdu, started, None)
                 return response
-            except mc.ModbusException as exc:
+            except (mc.ModbusException, mc.LinkLostError) as exc:
+                # A Modbus exception is the slave's answer, and a lost
+                # converter will not come back for a retry: report at once.
                 self._record(adu, b"", unit, pdu, started, str(exc))
                 raise
             except Exception as exc:  # noqa: BLE001
@@ -259,13 +512,29 @@ class ModbusMaster:
         self._record(adu, b"", unit, pdu, started, message)
         raise mc.ModbusError(message)
 
+    def _tcp_exchange(self, adu: bytes, timeout: float) -> bytes:
+        transport = self.transport
+        old = transport.timeout
+        transport.timeout = timeout
+        try:
+            if transport._sock is not None:
+                transport._sock.settimeout(timeout)
+            return transport.exchange(adu)
+        except Exception:
+            transport.close()          # a late reply must not answer the next request
+            raise
+        finally:
+            transport.timeout = old
+            if transport._sock is not None:
+                transport._sock.settimeout(old)
+
     # ------------------------------------------------------------------
     # Traffic log
     # ------------------------------------------------------------------
     def _record(self, request: bytes, response: bytes, unit: int,
                 pdu: bytes, started: float, error) -> None:
         try:
-            self.traffic.append({
+            entry = {
                 # Wall-clock stamp plus a fractional sort key.  A unit sweep
                 # answers out of order because the probes run in parallel, so
                 # the panel needs a key it can re-sort on when the frames from
@@ -278,16 +547,20 @@ class ModbusMaster:
                 "response": response.hex(" ").upper() if response else "",
                 "ms": round((time.perf_counter() - started) * 1000, 1),
                 "error": error,
-            })
+            }
+            with self._traffic_lock:
+                self.traffic.append(entry)
         except Exception:  # noqa: BLE001 - logging must never break a read
             pass
 
     def recent_traffic(self, limit: int = 60) -> list:
-        items = list(self.traffic)
+        with self._traffic_lock:
+            items = list(self.traffic)
         return items[-max(1, int(limit)):]
 
     def clear_traffic(self) -> None:
-        self.traffic.clear()
+        with self._traffic_lock:
+            self.traffic.clear()
 
     def _merge_traffic(self, entries) -> None:
         """Fold frames from a throwaway probe connection into this log.
@@ -299,19 +572,20 @@ class ModbusMaster:
         """
         if not entries:
             return
-        merged = list(self.traffic) + list(entries)
-        merged.sort(key=lambda item: item.get("t", 0.0))
-        self.traffic.clear()
-        for item in merged[-self.TRAFFIC_MAX:]:
-            self.traffic.append(item)
+        with self._traffic_lock:
+            merged = list(self.traffic) + list(entries)
+            merged.sort(key=lambda item: item.get("t", 0.0))
+            self.traffic.clear()
+            self.traffic.extend(merged[-self.TRAFFIC_MAX:])
 
     # ------------------------------------------------------------------
     # Reads
     # ------------------------------------------------------------------
     def read(self, function: int, address: int, count: int,
-             unit: int | None = None):
+             unit: int | None = None, timeout: float | None = None,
+             retries: int | None = None):
         pdu = mc.build_read_request(function, address, count)
-        response = self._exchange_pdu(pdu, unit)
+        response = self._exchange_pdu(pdu, unit, timeout, retries)
         values = mc.parse_response(response)
         return values[:count]
 
@@ -354,7 +628,7 @@ class ModbusMaster:
                                    timeout: float | None = None) -> dict:
         """Read Device Identification (FC 43 / MEI 14) for one unit."""
         pdu = mc.build_device_id_request(read_code, object_id)
-        raw = self._exchange_pdu(pdu, unit)
+        raw = self._exchange_pdu(pdu, unit, timeout, 0 if timeout is not None else None)
         return mc.parse_device_id_response(raw)
 
     # The four probes are sent as one burst on TCP.  Whichever answers first
@@ -465,9 +739,12 @@ class ModbusMaster:
             result["ms"] = round((time.perf_counter() - started) * 1000)
             return result
 
-        # Serial: one request at a time, because the bus is shared.
+        # Serial: one request at a time, because the bus is shared.  Each
+        # probe gets the sweep's short timeout and no retry: an absent unit
+        # costs one timeout, not two full read timeouts.
         try:
-            values = self.read(mc.FC_READ_HOLDING_REGISTERS, 0, 2, unit=unit)
+            values = self.read(mc.FC_READ_HOLDING_REGISTERS, 0, 2, unit=unit,
+                               timeout=timeout, retries=0)
             result.update(online=True, response="data", status="online", values=values)
         except mc.ModbusException as exc:
             online, status = self._exception_status(exc.code)
@@ -487,11 +764,10 @@ class ModbusMaster:
     def probe(self, unit: int, function: int = mc.FC_READ_HOLDING_REGISTERS,
               address: int = 0, count: int = 1, timeout: float = 0.4) -> dict:
         """Ask one unit id whether it exists (single explicit read)."""
-        old_timeout = self.timeout
-        self.timeout = timeout
         started = time.time()
         try:
-            values = self.read(function, address, count, unit=unit)
+            values = self.read(function, address, count, unit=unit,
+                               timeout=timeout, retries=0)
             return {"unit": unit, "online": True, "response": "data",
                     "values": values, "ms": round((time.time() - started) * 1000)}
         except mc.ModbusException as exc:
@@ -502,8 +778,6 @@ class ModbusMaster:
         except Exception as exc:  # noqa: BLE001
             return {"unit": unit, "online": False, "response": "timeout",
                     "error": str(exc), "ms": round((time.time() - started) * 1000)}
-        finally:
-            self.timeout = old_timeout
 
     def _spawn(self):
         """A throwaway master on its own TCP connection, for parallel scans."""
@@ -540,6 +814,10 @@ class ModbusMaster:
         if self.transport.kind == "rtu":
             for unit in units:
                 results.append(self.probe_unit(unit, timeout))
+                if getattr(self.transport, "link_state", "up") != "up":
+                    # Every unit would look absent: say what really happened.
+                    raise mc.LinkLostError(self.transport.link_error
+                                           or "The RS-485 converter stopped responding.")
             return results
 
         with ThreadPoolExecutor(max_workers=max(1, workers)) as pool:

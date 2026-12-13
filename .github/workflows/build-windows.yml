@@ -37,12 +37,23 @@ jobs:
       - name: Install dependencies
         run: |
           python -m pip install --upgrade pip
-          python -m pip install -r requirements.txt
+          python -m pip install -r requirements-dev.txt
 
       - name: Run tests
+        # bash, not the Windows default pwsh: pwsh does not stop when a native
+        # command fails, so the step only reported the LAST file's exit code
+        # and a failure in any other test file passed CI.  GitHub runs bash
+        # with -e, so the first failing file fails the build.
+        shell: bash
+        env:
+          # An interop check that skips for want of bacpypes3, pymodbus or
+          # Node fails the build instead (see testenv.skip).
+          BACPRO_REQUIRE_ORACLES: "1"
         run: |
           python test_protocol.py
           python test_mstp.py
+          python test_adapters.py
+          python test_rs485_pty.py
           python test_bbmd.py
           python test_modbus.py
           python test_modbus_api.py
@@ -51,6 +62,10 @@ jobs:
           python test_routing.py
           python test_points.py
           python test_ui.py
+          python test_api.py
+          python test_scale.py
+          python test_run.py
+          python test_browser.py
 
       - name: Generate icon
         run: python tools/make_icon.py
@@ -74,6 +89,16 @@ jobs:
           Stop-Process -Id $p.Id -Force -ErrorAction SilentlyContinue
           if (-not $ok) { throw "bacpro.exe did not serve /api/status" }
           Write-Host "Smoke test passed."
+
+      - name: Smoke test demo scan, read and write, and the version resource
+        shell: pwsh
+        run: |
+          python tools/smoke_exe.py dist\bacpro.exe
+          if ($LASTEXITCODE -ne 0) { throw "bacpro.exe smoke test failed" }
+          $want = (Select-String -Path server.py -Pattern '^APP_VERSION = "([0-9.]+)"').Matches[0].Groups[1].Value
+          $got = (Get-Item dist\bacpro.exe).VersionInfo.ProductVersion
+          Write-Host "exe ProductVersion $got, APP_VERSION $want"
+          if ($got -ne $want) { throw "exe version $got does not match APP_VERSION $want" }
 
       - name: Build installer (optional)
         continue-on-error: true

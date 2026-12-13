@@ -671,7 +671,12 @@ class BacnetSimulator:
             return
         value, kind = self._lookup(obj_type, obj_instance, prop_id, index, owner)
         if value is None and kind is None:
-            self._send_error(invoke, obj_type, obj_instance, prop_id, addr)
+            if self._lookup(obj_type, obj_instance, 75, None, owner) == (None, None):
+                # No such object: class object (1), unknown-object (31)
+                self._send_error(invoke, obj_type, obj_instance, prop_id, addr,
+                                 error_class=1, code=31)
+            else:
+                self._send_error(invoke, obj_type, obj_instance, prop_id, addr)
             return
 
         body = self._encode_value(value, kind)
@@ -707,15 +712,43 @@ class BacnetSimulator:
                     return device
         return None
 
+    def _point_index(self, points: list) -> dict:
+        """(type, instance) -> point, rebuilt when the list changes.
+
+        A linear scan per property made a 20,000-point load quadratic: two
+        minutes spent in the simulator, none of it in bacpro.
+        """
+        cache = self.__dict__.setdefault("_indexes", {})
+        key = id(points)
+        entry = cache.get(key)
+        if entry is None or entry[0] != len(points) or entry[1] is not points:
+            index = {}
+            for point in points:
+                index.setdefault((point["type"], point["instance"]), point)
+            entry = cache[key] = (len(points), points, index)
+        return entry[2]
+
+    def _object_list(self, device: dict, inst: int) -> list:
+        """The Object_List, built once per point list (an indexed read of a
+        20,000-entry list must not rebuild it 20,000 times)."""
+        points = device["points"]
+        cache = self.__dict__.setdefault("_object_lists", {})
+        entry = cache.get((id(points), inst))
+        if entry is None or entry[0] != len(points) or entry[1] is not points:
+            items = [(8, inst)] + [(p["type"], p["instance"]) for p in points]
+            entry = cache[(id(points), inst)] = (len(points), points, items)
+        return entry[2]
+
     def _lookup(self, obj_type: int, obj_instance: int, prop_id: int, index,
                 device=None):
         """Resolve one property to ``(value, kind)``; ``(None, None)`` if unknown."""
         if obj_type != 8:
             candidates = ([device] if device is not None else list(self.devices.values()))
             for candidate_device in candidates:
-                for candidate in candidate_device["points"]:
-                    if candidate["type"] == obj_type and candidate["instance"] == obj_instance:
-                        return self._point_property(candidate, prop_id, index)
+                candidate = self._point_index(candidate_device["points"]).get(
+                    (obj_type, obj_instance))
+                if candidate is not None:
+                    return self._point_property(candidate, prop_id, index)
             return None, None
         if device is not None:
             found = device if device["instance"] == obj_instance else None
@@ -844,13 +877,13 @@ class BacnetSimulator:
         if prop == P_LOCATION:
             return device["location"], "string"
         if prop == P_MAX_APDU:
-            return 1024, "unsigned"
+            return getattr(self, "max_apdu", None) or 1024, "unsigned"
         if prop == P_SEGMENTATION:
             return 3, "enum"
         if prop == P_DATABASE_REVISION:
             return 1, "unsigned"
         if prop == P_OBJECT_LIST:
-            items = [(8, inst)] + [(p["type"], p["instance"]) for p in device["points"]]
+            items = self._object_list(device, inst)
             if index is None:
                 if self.refuse_whole_array:
                     return None, None
@@ -1070,14 +1103,15 @@ class BacnetSimulator:
                     break
 
         if point is None or device is None:
+            # class object (1), unknown-object (31)
             self._send_error(invoke, obj_type, obj_instance, prop_id, addr,
-                             service=0x0F)
+                             error_class=1, code=31, service=0x0F)
             return
 
         if prop_id != P_PRESENT_VALUE or obj_type not in COMMANDABLE:
             # write-access-denied
             self._send_error(invoke, obj_type, obj_instance, prop_id, addr,
-                             error_class=2, code=9, service=0x0F)
+                             error_class=2, code=40, service=0x0F)
             self._log_write(device, point, value, priority, "denied")
             return
 

@@ -190,8 +190,116 @@ def test_directed_scan_via_bbmd():
         sim.stop()
 
 
+def test_foreign_lifecycle():
+    """Renewal, a failing renewal, unregister and close (clause J.5.2)."""
+    print("== foreign-device renewal and unregister ==")
+    import threading
+    sim = BacnetSimulator(port=47833)
+    sim.start()
+    client = BacnetClient(port=47823, demo_target=False)
+    time.sleep(0.3)
+    bbmd = ("127.0.0.1", 47833)
+    try:
+        result = client.start_foreign_registration(bbmd, ttl=20)
+        check("registered", result["ok"], result)
+        status = client.foreign_status()
+        check("status reports a healthy registration",
+              status["ok"] and status["last_error"] is None and status["renewals"] == 0, status)
+        check("expiry is TTL + 30 s after the last success",
+              45 <= status["expires_in"] <= 50, status)
+        # Renewed every half TTL (10 s for TTL 20): the BBMD's countdown restarts.
+        time.sleep(11.0)
+        status = client.foreign_status()
+        entry = [e for e in sim.fdt_entries() if e["port"] == 47823]
+        check("renewed after half the TTL", status["renewals"] >= 1, status)
+        check("renewal restarted the BBMD's countdown",
+              entry and entry[0]["remaining"] >= 18, entry)
+        check("renewed_age restarts while age keeps counting",
+              status["renewed_age"] < 2 and status["age"] >= 10, status)
+
+        # The BBMD goes away: the next renewal fails, and the status says so
+        # instead of reading "registered" until long after the BBMD forgot us.
+        sim.stop()
+        time.sleep(10.0 + 3.5)
+        status = client.foreign_status()
+        check("a failed renewal is reported", status["ok"] is False and status["last_error"],
+              status)
+        check("time left before the BBMD drops this PC is shown",
+              0 < status["expires_in"] < 40, status)
+        sim.start()
+        time.sleep(0.3)
+        client.register_foreign_device(bbmd, 20)   # back in the simulator's table
+
+        # Unregister deletes our own FDT entry (BVLC 0x08), as the README says.
+        check("FDT lists this client before unregister",
+              any(e["port"] == 47823 for e in sim.fdt_entries()), sim.fdt_entries())
+        client.start_foreign_registration(bbmd, ttl=60)
+        renew_thread = client._foreign_thread
+        deleted = client.stop_foreign_registration()
+        check("unregister sent Delete-Foreign-Device-Table-Entry and it was accepted",
+              deleted and deleted["ok"], deleted)
+        check("the BBMD no longer lists this client",
+              not any(e["port"] == 47823 for e in sim.fdt_entries()), sim.fdt_entries())
+        check("the renewal thread stopped", not renew_thread.is_alive())
+        check("status is clear after unregister", client.foreign_status() is None)
+        check("unregister when not registered is a no-op",
+              client.stop_foreign_registration() is None)
+
+        # close() must stop the renewal thread too.
+        client.start_foreign_registration(bbmd, ttl=60)
+        renew_thread = client._foreign_thread
+    finally:
+        client.close()
+        sim.stop()
+    check("close() stops the renewal thread", not renew_thread.is_alive())
+    check("no renewal thread left running",
+          not [t for t in threading.enumerate() if t.name == "bacpro-fd-renew"],
+          [t.name for t in threading.enumerate()])
+
+    # The same through the console's API, with the server's own client.
+    import server
+    sim = BacnetSimulator(port=47834)
+    sim.start()
+    time.sleep(0.3)
+    api = server.app.test_client()
+    try:
+        res = api.post("/api/bbmd/register", json={"bbmd": "127.0.0.1:47834", "ttl": 120})
+        check("API register ok", res.status_code == 200 and res.get_json()["ok"],
+              res.get_json())
+        status = api.get("/api/bbmd/status").get_json()["foreign"]
+        check("API status shows the registration",
+              status and status["bbmd"] == "127.0.0.1:47834" and status["ok"], status)
+        fdt = api.get("/api/bbmd/fdt?bbmd=127.0.0.1:47834").get_json()
+        check("API read FDT lists the console with TTL 120",
+              any(e["ttl"] == 120 for e in fdt.get("entries", [])), fdt)
+        bdt = api.get("/api/bbmd/bdt?bbmd=127.0.0.1:47834").get_json()
+        check("API read BDT", any(e["port"] == 47834 for e in bdt.get("entries", [])), bdt)
+        res = api.post("/api/bbmd/unregister", json={}).get_json()
+        check("API unregister removes the FDT entry",
+              res["deleted"] and res["deleted"]["ok"] and not sim.fdt_entries(), res)
+        check("API status cleared", api.get("/api/bbmd/status").get_json()["foreign"] is None)
+        audit = [e.get("action") for e in server.AUDIT] if hasattr(server, "AUDIT") else None
+        if audit is not None:
+            check("register and unregister are in the command log",
+                  "bbmd-register" in audit and "bbmd-unregister" in audit, audit[-5:])
+        check("register without an address is a 400",
+              api.post("/api/bbmd/register", json={}).status_code == 400)
+        check("FDT read of a silent BBMD is a 502",
+              api.get("/api/bbmd/fdt?bbmd=127.0.0.1:47899").status_code == 502)
+        api.post("/api/bbmd/register", json={"bbmd": "127.0.0.1:47834", "ttl": 2})
+        api.post("/api/bbmd/unregister", json={})
+        server.ip_client.register_foreign_device(("127.0.0.1", 47834), 2)
+        time.sleep(2.5)
+        check("an entry that is not renewed expires from the BBMD", not sim.fdt_entries(),
+              sim.fdt_entries())
+    finally:
+        server.ip_client.stop_foreign_registration(unregister=False)
+        sim.stop()
+
+
 if __name__ == "__main__":
     test_bbmd()
+    test_foreign_lifecycle()
     test_large_device()
     test_load_pipeline()
     test_directed_scan_via_bbmd()
