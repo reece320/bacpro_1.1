@@ -265,7 +265,9 @@ WINDOWS_CODES = {
 
 
 def _vid_pid_from_id(pnp_id: str):
-    match = re.search(r"VID_([0-9A-F]{4})&PID_([0-9A-F]{4})", pnp_id or "", re.I)
+    # USB\VID_0403&PID_6001\A50285BI, and the FTDI driver's own COM port
+    # node FTDIBUS\VID_0403+PID_6001+A50285BIA\0000.
+    match = re.search(r"VID_([0-9A-F]{4})[&+]PID_([0-9A-F]{4})", pnp_id or "", re.I)
     if not match:
         return None, None
     return int(match.group(1), 16), int(match.group(2), 16)
@@ -276,9 +278,17 @@ def _family_driver_hint(family: Optional[str]) -> str:
     return info.get("windows_driver") or "the converter manufacturer's driver"
 
 
+# Drivers that take a converter over for direct USB access: the chip then has
+# no COM port at all (Zadig is the usual way this happens).
+_RAW_USB_SERVICES = {"winusb": "WinUSB", "libusbk": "libusbK", "libusb0": "libusb-win32",
+                     "ftd2xx": "FTDI D2XX"}
+
+
 def parse_windows_pnp(entries: list) -> list[dict]:
     """Problems among ``Win32_PnPEntity`` records (as PowerShell's JSON gives them)."""
     problems = []
+    reported = set()
+    groups: dict = {}
     for entry in entries or []:
         pnp_id = str(entry.get("PNPDeviceID") or entry.get("DeviceID") or "")
         if not pnp_id.upper().startswith(("USB\\", "FTDIBUS\\")):
@@ -286,9 +296,11 @@ def parse_windows_pnp(entries: list) -> list[dict]:
         vid, pid = _vid_pid_from_id(pnp_id)
         if vid not in CONVERTER_VIDS:
             continue
+        groups.setdefault((vid, pid), []).append(entry)
         code = int(entry.get("ConfigManagerErrorCode") or 0)
         if code == 0:
             continue
+        reported.add((vid, pid))
         ident = identify(vid, pid, description=entry.get("Name"))
         name = entry.get("Name") or ident["adapter"]
         meaning = WINDOWS_CODES.get(code, f"reports error code {code}")
@@ -311,13 +323,47 @@ def parse_windows_pnp(entries: list) -> list[dict]:
                        f"(Device Manager code {code}), so it has no COM port.",
             "fix": fix,
         })
+
+    # Working as far as Device Manager is concerned, yet no COM port: the
+    # FTDI driver with "Load VCP" unticked, or a chip handed to WinUSB /
+    # libusb by Zadig or another vendor's tool.  Only judged when the query
+    # returned device classes.
+    for (vid, pid), members in groups.items():
+        if (vid, pid) in reported or not any("PNPClass" in m for m in members):
+            continue
+        if any(str(m.get("PNPClass") or "").lower() == "ports"
+               or "(COM" in str(m.get("Name") or "").upper() for m in members):
+            continue
+        ident = identify(vid, pid, description=members[0].get("Name"))
+        name = members[0].get("Name") or ident["adapter"]
+        services = {str(m.get("Service") or "").lower() for m in members}
+        raw = next((_RAW_USB_SERVICES[x] for x in services if x in _RAW_USB_SERVICES), None)
+        if raw and raw != "FTDI D2XX":
+            message = (f"{name} is plugged in but bound to the {raw} driver, so it has no "
+                       "COM port (this is what Zadig and some firmware tools do).")
+            fix = (f"Device Manager → {name} → Update driver → Browse → Let me pick → "
+                   f"choose the {ident['adapter']} serial (COM port) driver, or uninstall "
+                   f"the device with \"delete the driver\" ticked and replug it so "
+                   f"{_family_driver_hint(ident['family'])} is used.")
+        elif ident["family"] == "ftdi":
+            message = (f"{name} is plugged in and working, but the FTDI driver is set not "
+                       "to create a COM port for it (\"Load VCP\" is off).")
+            fix = ("Device Manager → Universal Serial Bus controllers → USB Serial "
+                   "Converter → Properties → Advanced → tick \"Load VCP\", OK, then unplug "
+                   "and replug the converter.")
+        else:
+            message = f"{name} is plugged in but Windows has created no COM port for it."
+            fix = f"Reinstall {_family_driver_hint(ident['family'])}, then replug it."
+        problems.append({"adapter": ident["adapter"], "family": ident["family"],
+                         "vid": vid, "pid": pid, "name": name, "code": 0,
+                         "message": message, "fix": fix})
     return problems
 
 
 def _windows_pnp_entries() -> list:
     script = ("Get-CimInstance Win32_PnPEntity | Where-Object { $_.PNPDeviceID -match "
               "'^(USB|FTDIBUS)\\\\VID_' } | Select-Object Name,PNPDeviceID,"
-              "ConfigManagerErrorCode,Service | ConvertTo-Json -Compress")
+              "ConfigManagerErrorCode,Service,PNPClass | ConvertTo-Json -Compress")
     flags = getattr(subprocess, "CREATE_NO_WINDOW", 0)
     done = subprocess.run(["powershell", "-NoProfile", "-NonInteractive", "-Command", script],
                           capture_output=True, text=True, timeout=8, creationflags=flags)

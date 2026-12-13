@@ -7,9 +7,10 @@ or Modbus stack.  The hub joins them into one half-duplex, multi-drop line:
 * octets one station writes reach every other station once they have been on
   the wire (``len / baud * 10`` seconds), never the sender itself, unless
   that port is set to echo like a converter with its receiver always on;
-* each station's baud rate is read back from its own port settings, and
-  octets sent at one speed and received at another arrive garbled, as on a
-  real line, so baud-rate detection and wrong-baud handling are exercised;
+* each station's baud rate (and parity) is read back from its own port
+  settings, and octets sent with one setting and received with another are
+  re-sampled bit by bit as a UART would (framing errors read as 0x00), so
+  baud-rate detection and wrong-setting behaviour meet realistic garbage;
 * an optional receive latency per port models a USB converter that holds
   octets before handing them to the PC (an FTDI chip's latency timer);
 * two stations driving the line at once are counted as a collision, and the
@@ -71,20 +72,117 @@ def port_baud(fd: int) -> int | None:
         return None
 
 
-def _garble(data: bytes, sender: int, receiver: int) -> bytes:
-    """What a UART at *receiver* baud makes of octets sent at *sender* baud."""
-    if not data:
-        return data
-    ratio = receiver / sender
-    # Each received octet samples about `ratio` sent octets' worth of bits;
-    # the result is deterministic noise that never forms a valid preamble
-    # pattern by design of MS/TP CRCs (and fails Modbus CRCs).
-    count = max(1, int(round(len(data) * ratio)))
+# Linux ptys refuse PARENB (EINVAL) or clear it, so the parity a station set
+# cannot be read back from termios.  pyserial reports it here instead, as it
+# applies its settings (see _track_pyserial_parity); the octets between two
+# stations of different parity are then garbled the way a UART would.
+_PARITY: dict = {}
+
+
+def _track_pyserial_parity():
+    try:
+        import serial.serialposix as sp
+    except ImportError:
+        return
+    if getattr(sp.Serial, "_hub_tracks_parity", False):
+        return
+    original = sp.Serial._reconfigure_port
+
+    def reconfigure(self, *args, **kwargs):
+        wanted = str(self._parity or "N")[:1]
+        try:
+            result = original(self, *args, **kwargs)
+        except termios.error:
+            # A pty refuses PARENB outright (EINVAL), where a USB serial
+            # driver accepts it: apply the rest, keep the parity on record.
+            if wanted == "N":
+                raise
+            self._parity = "N"
+            try:
+                result = original(self, *args, **kwargs)
+            finally:
+                self._parity = wanted
+        try:
+            _PARITY[os.path.realpath(self.port)] = wanted
+        except Exception:  # noqa: BLE001
+            pass
+        return result
+
+    sp.Serial._reconfigure_port = reconfigure
+    sp.Serial._hub_tracks_parity = True
+
+
+_track_pyserial_parity()
+
+
+def port_parity(fd: int, path: str = "") -> str:
+    """"N", "E" or "O": the parity the station set on its end of the pty."""
+    recorded = _PARITY.get(os.path.realpath(path)) if path else None
+    if recorded in ("N", "E", "O"):
+        return recorded
+    try:
+        cflag = termios.tcgetattr(fd)[2]
+    except termios.error:
+        return "N"
+    if not cflag & termios.PARENB:
+        return "N"
+    return "O" if cflag & termios.PARODD else "E"
+
+
+def _parity_bit(octet: int, parity: str) -> int:
+    ones = bin(octet).count("1") & 1
+    return ones if parity == "E" else ones ^ 1
+
+
+def _uart(data: bytes, tx_baud: int, tx_parity: str, rx_baud: int, rx_parity: str) -> bytes:
+    """What a UART at *rx_baud* / *rx_parity* reads from octets sent at *tx_baud*.
+
+    Simulated bit by bit, as on the wire: the sender's start bit, 8 data bits
+    LSB first, parity bit and stop bit, back to back, then idle; the receiver
+    waits for a falling edge, samples each bit in its middle at its own rate,
+    and checks parity and the stop bit.  A framing or parity error is read as
+    0x00 (what Linux hands a program without PARMRK), and the receiver then
+    hunts for the next start bit -- which is how real wrong-speed garbage
+    looks: mostly 0x00 and a few characteristic patterns, not random bytes.
+    """
+    bits = []
+    for octet in data:
+        bits.append(0)
+        bits.extend((octet >> i) & 1 for i in range(8))
+        if tx_parity != "N":
+            bits.append(_parity_bit(octet, tx_parity))
+        bits.append(1)
+    bits.extend([1] * 24)
+    n = len(bits)
+
+    def level(x: float) -> int:
+        i = int(x)
+        return bits[i] if 0 <= i < n else 1
+
+    step = tx_baud / float(rx_baud)        # one receiver bit, in sender bits
+    hunt = min(step, 1.0) / 8.0
     out = bytearray()
-    for i in range(count):
-        a = data[int(i / ratio) % len(data)]
-        b = data[(int(i / ratio) + 1) % len(data)]
-        out.append(((a << 3) ^ (b >> 2) ^ 0x5A ^ (i * 37)) & 0xFF)
+    t = 0.0
+    while t < n - 1:
+        if level(t) == 1:
+            t += hunt
+            continue
+        middle = t + step / 2.0
+        if level(middle) != 0:                 # a glitch, not a start bit
+            t += hunt
+            continue
+        value = 0
+        for k in range(8):
+            value |= level(middle + step * (k + 1)) << k
+        position = middle + step * 9
+        ok = True
+        if rx_parity != "N":
+            ok = level(position) == _parity_bit(value, rx_parity)
+            position += step
+        if level(position) != 1:
+            ok = False                         # framing error
+        out.append(value if ok else 0)
+        t = position + step / 2.0
     return bytes(out)
 
 
@@ -96,12 +194,17 @@ class _Station:
         self.master, self.slave = os.openpty()
         tty.setraw(self.slave)
         self.path = os.ttyname(self.slave)
+        _PARITY.pop(os.path.realpath(self.path), None)
         os.set_blocking(self.master, False)
         self.octets_sent = 0
         self.octets_received = 0
+        self.unplugged = False
 
     def baud(self, default: int) -> int:
         return port_baud(self.slave) or default
+
+    def parity(self) -> str:
+        return port_parity(self.slave, self.path)
 
 
 class Rs485Hub:
@@ -128,6 +231,27 @@ class Rs485Hub:
     def path(self, name: str) -> str:
         return self.stations[name].path
 
+    def unplug(self, name: str):
+        """Yank the station's USB cable: its open port now fails with EIO."""
+        with self._lock:
+            station = self.stations[name]
+            self._by_fd.pop(station.master, None)
+            for fd in (station.master, station.slave):
+                try:
+                    os.close(fd)
+                except OSError:
+                    pass
+            station.unplugged = True
+
+    def replug(self, name: str) -> str:
+        """Plug it back in: a new port, which may come back under a new name."""
+        with self._lock:
+            old = self.stations[name]
+            station = _Station(name, old.latency, old.echo)
+            self.stations[name] = station
+            self._by_fd[station.master] = station
+            return station.path
+
     def start(self):
         self._running = True
         self._thread = threading.Thread(target=self._run, name="rs485-hub", daemon=True)
@@ -139,6 +263,8 @@ class Rs485Hub:
         if self._thread:
             self._thread.join(timeout=2)
         for station in self.stations.values():
+            if station.unplugged:
+                continue
             for fd in (station.master, station.slave):
                 try:
                     os.close(fd)
@@ -151,7 +277,9 @@ class Rs485Hub:
 
     def _on_octets(self, sender: _Station, data: bytes, now: float):
         baud = sender.baud(self.default_baud)
-        wire = len(data) * 10.0 / baud
+        parity = sender.parity()
+        bits = 10.0 if parity == "N" else 11.0     # start, 8 data, [parity], stop
+        wire = len(data) * bits / baud
         start = now
         if now < self._busy_until and self._busy_by is not sender:
             self.collisions += 1
@@ -174,13 +302,15 @@ class Rs485Hub:
         # (in half-millisecond slices), not as one block once the whole frame
         # has gone: a station timing the silence after it passed the token
         # must see the next station's first octet within a few bit times.
-        octet_time = 10.0 / baud
+        octet_time = bits / baud
         slice_len = max(1, int(0.0005 / octet_time))
         for station in self.stations.values():
-            if station is sender and not station.echo:
+            if (station is sender and not station.echo) or station.unplugged:
                 continue
             rx_baud = station.baud(self.default_baud)
-            payload = data if rx_baud == baud else _garble(data, baud, rx_baud)
+            rx_parity = station.parity()
+            payload = data if (rx_baud, rx_parity) == (baud, parity) else \
+                _uart(data, baud, parity, rx_baud, rx_parity)
             scale = len(data) / max(1, len(payload))
             for offset in range(0, len(payload), slice_len):
                 piece = payload[offset:offset + slice_len]
@@ -197,8 +327,8 @@ class Rs485Hub:
                 pass        # nobody has the port open: octets fall on the floor
 
     def _run(self):
-        fds = list(self._by_fd)
         while self._running:
+            fds = list(self._by_fd)
             now = time.perf_counter()
             timeout = 0.0005
             if self._queue:
@@ -206,16 +336,17 @@ class Rs485Hub:
             try:
                 ready, _, _ = select.select(fds, [], [], timeout)
             except (OSError, ValueError):
-                break
+                continue            # a station was unplugged mid-select
             now = time.perf_counter()
             for fd in ready:
                 try:
                     data = os.read(fd, 4096)
                 except OSError:
                     continue
-                if data:
+                station = self._by_fd.get(fd)
+                if data and station is not None:
                     with self._lock:
-                        self._on_octets(self._by_fd[fd], data, now)
+                        self._on_octets(station, data, now)
             with self._lock:
                 self._deliver_due(time.perf_counter())
 

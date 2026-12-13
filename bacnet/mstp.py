@@ -122,7 +122,11 @@ class MstpTimeout(MstpError):
 
 
 class _LinkLost(Exception):
-    pass
+    """The serial port failed; ``cause`` is the original exception."""
+
+    def __init__(self, detail: str, cause: Optional[BaseException] = None):
+        super().__init__(detail)
+        self.cause = cause
 
 
 # ---------------------------------------------------------------------------
@@ -571,6 +575,7 @@ class MstpTransport:
         self.max_info_frames = max(1, min(int(max_info_frames), 100))
         self.baud = int(baud or getattr(serial_port, "baudrate", 0) or 38400)
         self.adapter = adapter or {}
+        self._latency_from_adapter = latency is None and adapter is not None
         if latency is None:
             if adapter is not None:
                 from . import rs485
@@ -725,7 +730,7 @@ class MstpTransport:
                     data += ser.read(waiting)
             return data or b""
         except Exception as exc:  # noqa: BLE001 - SerialException, OSError, ...
-            raise _LinkLost(str(exc) or exc.__class__.__name__) from exc
+            raise _LinkLost(str(exc) or exc.__class__.__name__, exc) from exc
 
     def _input_pending(self) -> bool:
         if self._more_input or self._rx.busy:
@@ -748,7 +753,7 @@ class MstpTransport:
                 control.before_tx(self.serial)
             self.serial.write(raw)
         except Exception as exc:  # noqa: BLE001
-            raise _LinkLost(f"write failed: {exc}") from exc
+            raise _LinkLost(f"write failed: {exc}", exc) from exc
         # No flush(): pyserial's Windows flush() sleeps in 50 ms steps, which
         # alone would blow every MS/TP timing window.  The end of transmission
         # is computed from the line speed instead.
@@ -761,7 +766,7 @@ class MstpTransport:
             try:
                 control.after_tx(self.serial, self._tx_end, self._clock)
             except Exception as exc:  # noqa: BLE001
-                raise _LinkLost(f"RTS control failed: {exc}") from exc
+                raise _LinkLost(f"RTS control failed: {exc}", exc) from exc
         self._last_tx = now
         self._recent_tx.append((raw, self._tx_end + ECHO_WINDOW + self.latency))
         self.stats["frames_sent"] += 1
@@ -797,7 +802,7 @@ class MstpTransport:
                     else:
                         self._on_tick(now)
                 except _LinkLost as exc:
-                    self._link_lost(str(exc))
+                    self._link_lost(str(exc), exc.cause)
                 except Exception as exc:  # noqa: BLE001 - never let the bus thread die
                     self.stats["internal_errors"] += 1
                     self.last_internal_error = f"{exc.__class__.__name__}: {exc}"
@@ -1501,14 +1506,14 @@ class MstpTransport:
             awaiting.fail(error)
 
     # -- link loss and recovery ------------------------------------------------
-    def _link_lost(self, detail: str):
+    def _link_lost(self, detail: str, cause: Optional[BaseException] = None):
         port = self.adapter.get("device") or getattr(self.serial, "port", None) or "the port"
-        self.link_error = (f"The RS-485 adapter on {port} stopped responding "
-                           f"({detail}). Check the USB cable"
-                           + (" -- bacpro reconnects automatically when it is back."
-                              if self._reopen else "."))
+        from .rs485 import explain_io_error
+        self.link_error = explain_io_error(port, cause or OSError(detail),
+                                           reconnects=self._reopen is not None)
         self._close_serial()
         self.link_state = "reconnecting" if self._reopen else "disconnected"
+        self._last_token_at = None      # out of the ring until it is back
         self._fail_all(MstpError(self.link_error))
         self._rx.reset()
         if self._reopen is None:
@@ -1531,6 +1536,12 @@ class MstpTransport:
             serial_port, info = serial_port
             if info:
                 self.adapter = info
+                if self._latency_from_adapter:
+                    # A replugged converter may come back with another
+                    # latency timer (e.g. set to 1 ms while it was out).
+                    from . import rs485
+                    self.latency = float(rs485.effective_latency(info))
+                    self._configure_timing()
         self.serial = serial_port
         self._reconnects += 1
         self.stats["reconnects"] += 1
@@ -1552,7 +1563,7 @@ class MstpTransport:
 
     def in_ring(self, now: Optional[float] = None) -> bool:
         now = self._clock() if now is None else now
-        if self._last_token_at is None:
+        if self._last_token_at is None or self.link_state != "up":
             return False
         limit = max(RING_TIMEOUT, 8 * (self._rotation or 0))
         return now - self._last_token_at < limit

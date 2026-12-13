@@ -1429,6 +1429,12 @@ Who-Is. **CRC errors climbing** almost always means wiring, termination or bias.
 | *claimed by brltty* (Linux) | `sudo apt remove brltty`, then replug |
 | USB Link: *nothing has been heard* on Local Access | Baud 115200; the controller may disable Local Access while its MS/TP port is connected |
 | *bytes arrive but none decode* on an ALC trunk | It is ARC156 (ARCNET), not MS/TP: use BACnet/IP through the router |
+| *…stopped responding: it was unplugged or lost power* | USB cable or hub; bacpro reopens the converter by itself (MS/TP and Modbus RTU), under a new port name if need be |
+| *…the driver reports the device is not working* (Windows) | Counterfeit PL2303/FTDI chip or a broken driver: another USB socket, reinstall the driver, or another converter |
+| *…stopped answering its driver ("semaphore timeout")* (Windows) | Unplug for five seconds; avoid unpowered hubs and long USB extensions |
+| *The driver for COMn refused 76800 baud* | The chip cannot make that speed (older PL2303 / CH340): another baud rate or an FTDI / CP210x converter |
+| *…the FTDI driver is set not to create a COM port ("Load VCP" is off)* | Device Manager → USB Serial Converter → Properties → Advanced → tick Load VCP, replug |
+| *…bound to the WinUSB driver, so it has no COM port* | Zadig or a firmware tool replaced the driver: Update driver → pick the vendor's COM-port driver |
 
 ---
 
@@ -1445,7 +1451,36 @@ it open; every subsequent read and write reuses it, exactly like a bench master.
 the same USB→RS-485 converter as the MS/TP section (the NOVUS USB-i485 works as is) —
 D1/+ to +, D0/− to −, GND to reference, 120 Ω at both ends — and the same port handling:
 the FTDI latency timer is lowered on Linux, a converter that echoes its own request is
-detected, and a port already open for MS/TP is refused with a clear message.
+detected, and a port already open for MS/TP is refused with a clear message. Framing is
+8N1, 8E1, 8O1 or **8N2** (the Modbus specification's choice when there is no parity;
+some meters and drives insist on it).
+
+If the converter is unplugged, or its driver resets, the next request says so in plain
+words and every following request tries to reopen it -- under its new name if the
+operating system gave it one (matched by the converter's USB serial number) -- so a
+replugged converter just carries on. A unit sweep stops with that message instead of
+reporting every unit absent.
+
+### Find line settings
+
+The slowest part of Modbus RTU on site is guessing the baud rate and parity. **Find line
+settings** (RTU, under Connect) finds them and fills the form:
+
+1. **It listens first.** If another master -- a BMS controller, a PLC -- is polling the
+   trunk, bacpro must not talk: two masters corrupt each other's frames. It listens at
+   each common speed and parity for CRC-valid Modbus frames and reports the settings and
+   the unit IDs that master polls, without sending a byte. An MS/TP trunk, swapped wires
+   or noise are reported as such, also without sending.
+2. **On a silent line it probes** the unit ID in the form (or up to ten, e.g. `1-5`) with a
+   one-register read at 16 common settings, most common first: 9600 and 19200 8N1/8E1,
+   38400, 115200, 8N2, 4800, 57600, odd parity, 2400. Any CRC-valid answer -- data or a
+   Modbus exception -- proves the settings. A typical find takes 1--2 s; a unit that never
+   answers is reported after about 5 s with what to check (unit ID, A/B swapped,
+   termination, power).
+
+Stop bits cannot be heard (a receiver set to one stop bit reads two as well), so listening
+reports 1. Even and odd parity read the same on most drivers; listening then reports even,
+the Modbus default, and says so.
 
 ### What is online
 
@@ -1641,13 +1676,15 @@ static/
 tools/make_icon.py      Generates assets/icon.png + icon.ico
 installer/bacpro.iss    Inno Setup script (optional Windows installer)
 test_protocol.py        35 assertions: IP discover/read/write/relinquish, error codes
-test_mstp.py            144 assertions: Annex G vectors, receiver edge cases, master node
+test_mstp.py            145 assertions: Annex G vectors, receiver edge cases, master node
                         on a simulated trunk (join, echo, latency, Reply Postponed, MAC
                         clash, empty trunk, wrong baud, unplug), adapter layer, server
-test_adapters.py        67 assertions: converter identification (NOVUS, USB Link, FTDI,
+test_adapters.py        85 assertions: converter identification (NOVUS, USB Link, FTDI,
                         CP210x, CH34x, PL2303, Exar, Moxa, CDC, counterfeit), driver
-                        problems (Device Manager codes, fake sysfs), RTS direction, Test
-                        adapter verdicts, /api/mstp/check and USB Link on a 115200 link
+                        problems (Device Manager codes, FTDI "Load VCP" off, WinUSB /
+                        Zadig, fake sysfs), Windows and Linux driver errors in words, RTS
+                        direction at open, Test adapter verdicts, /api/mstp/check and
+                        USB Link on a 115200 link
 test_bbmd.py            13 assertions: foreign-device registration, BDT/FDT, large device
 test_modbus.py          60 assertions: codec, CRC, TCP/RTU master-slave, RTU adapter + echo,
                         live pymodbus server
@@ -1656,7 +1693,9 @@ test_discovery.py       73 assertions: device-instance ranges, socket layout, li
                         host-machine port busy, demo isolation, localised ipconfig
 test_rs485_pty.py       MS/TP and Modbus RTU through real OS serial ports (pseudo-terminals
                         joined by tools/rs485_hub.py): auto-baud, join, scan, load, write,
-                        16 ms converter latency, wrong baud; Linux / macOS only
+                        16 ms converter latency, wrong baud, Find line settings (8E1,
+                        listening to a BMS master, echo), unplug and replug of the
+                        converter for MS/TP and RTU; Linux / macOS only
 test_ui.py              Console Device IP validator vs. server parser, run under Node
 tools/rs485_hub.py      A virtual RS-485 trunk of pseudo-terminals, for interop testing
 tools/interop_mstp.py   bacpro against the open-source bacnet-stack MS/TP server
@@ -1675,14 +1714,20 @@ independent implementations, over the operating system's real serial path (pyser
 termios, tty buffering), on Linux or macOS:
 
 * `tools/rs485_hub.py` joins pseudo-terminals into one RS-485 trunk: octets reach the
-  other stations as they leave the wire, stations at different baud rates garble each
-  other as on a real line, a port can echo or buffer like a USB converter, and talking
-  over another station is counted as a collision.
+  other stations as they leave the wire. A bit-level UART model garbles octets between
+  stations at different baud rates or parity as a real line does (mostly framing errors).
+  A port can echo or buffer like a USB converter, or be unplugged and plugged back in, and
+  talking over another station is counted as a collision.
 * `tools/interop_modbus_rtu.py` runs pymodbus RTU slaves (`pip install pymodbus`) and
   drives bacpro through the console's API: connect, unit sweep with Device
   Identification, FC 1/2/3/4 reads (125 registers, 2000 bits), FC 5/6/15/16 writes and read
   back, an illegal address (exception 2) and an absent unit. Passes at 9600 -- 115200 baud,
-  with a 16 ms converter latency and with an echoing converter.
+  with a 16 ms converter latency and with an echoing converter. Find line settings runs
+  last and finds pymodbus at 9600 only: pymodbus frames requests by length and never by
+  the RTU silence timer, so after the first probe at a wrong speed it stays out of step
+  until restarted. A slave that follows the Modbus RTU silence rule, as bacpro's own
+  slave does, recovers after one silent gap. The
+  harness reports this as a note, not a failure.
 * `tools/interop_mstp.py --bacserv <path>` runs the open-source bacnet-stack server
   (`make BACDL=mstp server`) as third-party MS/TP controllers and drives connect with
   auto-baud, join, scan, point loads, write / priority array / relinquish at every MS/TP
@@ -1695,9 +1740,9 @@ termios, tty buffering), on Linux or macOS:
 
 ```bash
 python test_protocol.py     # 36 passed, 0 failed
-python test_mstp.py         # 144 passed, 0 failed (about 2 minutes: real bus timing)
-python test_adapters.py     # 67 passed, 0 failed
-python test_rs485_pty.py    # 42 passed, 0 failed (Linux / macOS; skipped on Windows)
+python test_mstp.py         # 145 passed, 0 failed (about 2 minutes: real bus timing)
+python test_adapters.py     # 85 passed, 0 failed
+python test_rs485_pty.py    # 64 passed, 0 failed (Linux / macOS; skipped on Windows)
 python test_bbmd.py         # 23 passed, 0 failed
 python test_modbus.py       # 81 passed, 0 failed (72 without pymodbus installed)
 python test_modbus_api.py   # 52 passed, 0 failed
@@ -1708,7 +1753,7 @@ python test_points.py       # 168 passed, 0 failed
 python test_ui.py           # 61 passed, 0 failed (needs Node; skipped without it)
 ```
 
-986 checks in total, and CI runs every file. Every test file imports `testenv` first,
+1027 checks in total, and CI runs every file. Every test file imports `testenv` first,
 which points the run at its own temporary data folder (`BACPRO_DATA_DIR`) and deletes it
 at exit, so the suite never reads or writes your real inventory, settings or device cache. `test_ui.py` runs the console's Device IP
 validator under Node and checks it accepts, refuses and counts exactly what the server

@@ -407,8 +407,10 @@ def test_unplug():
 
     first = bus.port(name="bacpro")
     ports.append(first)
+    # An FTDI converter still at its 16 ms latency timer when first plugged in.
     transport = MstpTransport(first, mac=1, baud=bus.baud, reopen=reopen,
-                              adapter={"device": "/dev/ttyUSB0"})
+                              adapter={"device": "/dev/ttyUSB0", "ftdi": True})
+    usage_before = transport.t_usage_timeout
     transport.start()
     client = MstpClient(transport)
     try:
@@ -420,18 +422,24 @@ def test_unplug():
         check("link loss noticed", wait_until(lambda: transport.link_state != "up", 3.0),
               transport.link_state)
         st = transport.status()
-        check("status explains the unplug", "stopped responding" in (st["error"] or ""),
-              st["error"])
+        check("status explains the unplug, in words",
+              "stopped responding" in (st["error"] or "") and "unplugged" in st["error"]
+              and "reconnects automatically" in st["error"], st["error"])
         try:
             client.read_property(3, 8, 1001, NAME, timeout=1.0)
             check("requests fail fast while unplugged", False)
         except BacnetError as exc:
             check("requests fail fast while unplugged", "Send failed" in str(exc), exc)
-        reopen_port.append(bus.port(name="bacpro"))
+        # ...and replugged after its latency timer was set to 1 ms.
+        reopen_port.append((bus.port(name="bacpro"),
+                            {"device": "/dev/ttyUSB0", "ftdi": True, "latency_ms": 1}))
         check("link restored on replug", wait_until(lambda: transport.link_state == "up", 4.0))
         check("rejoins the ring", transport.wait_for_ring(15.0))
         check("read after replug", client.read_property(3, 8, 1001, NAME) == "AHU-1")
         check("reconnect counted", transport.stats["reconnects"] == 1, transport.stats)
+        check("timing follows the replugged converter's 1 ms latency timer",
+              transport.t_usage_timeout < usage_before - 0.02,
+              (usage_before, transport.t_usage_timeout))
     finally:
         stop_all(transport, devices)
 

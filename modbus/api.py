@@ -155,6 +155,49 @@ def register(app, audit=None):
                 "time": time.time()})
         return jsonify(_status_payload())
 
+    @app.route("/api/modbus/detect", methods=["POST"])
+    def api_modbus_detect():
+        """Find the baud rate / parity / stop bits of an RTU line."""
+        from modbus.linefind import find_line_settings
+
+        body = request.get_json(silent=True) or {}
+        port = str(body.get("serial_port", "")).strip()
+        if not port:
+            return jsonify({"error": "serial port is required"}), 400
+        transport = STATE.get("transport")
+        if STATE.get("connected") and getattr(transport, "kind", None) == "rtu" \
+                and getattr(transport, "port", None) == port:
+            return jsonify({"error": "Disconnect first: finding the line settings needs "
+                                     "the port to itself."}), 409
+        raw = str(body.get("units", body.get("unit", 1)) or 1)
+        units = []
+        try:
+            for part in raw.replace(" ", "").split(","):
+                if "-" in part:
+                    lo, hi = (int(x) for x in part.split("-", 1))
+                    units.extend(range(lo, hi + 1))
+                elif part:
+                    units.append(int(part))
+        except ValueError:
+            return jsonify({"error": f"'{raw}' is not a unit ID or range (1-247)"}), 400
+        units = [u for u in dict.fromkeys(units) if 1 <= u <= 247]
+        if not units or len(units) > 10:
+            return jsonify({"error": "give 1 to 10 unit IDs (1-247) to look for"}), 400
+        try:
+            timeout = min(2.0, max(0.05, float(body.get("timeout", 0.25) or 0.25)))
+        except (TypeError, ValueError):
+            return jsonify({"error": "timeout must be a number of seconds"}), 400
+        try:
+            result = find_line_settings(
+                port, units=units, timeout=timeout,
+                direction=str(body.get("direction", "auto") or "auto"),
+                allow_probe=bool(body.get("probe", True)))
+        except Exception as exc:  # noqa: BLE001 - PortOpenError and friends
+            return jsonify({"error": str(exc)}), 502
+        _audit({"type": "modbus-detect", "target": port, "result": result.get("message"),
+                "time": time.time()})
+        return jsonify(result)
+
     @app.route("/api/modbus/disconnect", methods=["POST"])
     def api_modbus_disconnect():
         _disconnect()
@@ -181,9 +224,12 @@ def register(app, audit=None):
             return jsonify({"error": "range too large"}), 400
 
         started = time.time()
-        results = master.scan(units=range(start, end + 1), function=function,
-                              address=address, count=count, timeout=timeout,
-                              workers=32)
+        try:
+            results = master.scan(units=range(start, end + 1), function=function,
+                                  address=address, count=count, timeout=timeout,
+                                  workers=32)
+        except mc.LinkLostError as exc:
+            return jsonify({"error": str(exc)}), 502
         online = [r for r in results if r.get("online")]
         return jsonify({
             "start": start,

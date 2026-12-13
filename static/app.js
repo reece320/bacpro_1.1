@@ -2990,6 +2990,7 @@ async function loadDevice(refresh) {
       serial_port: "",
       baudrate: 9600,
       parity: "N",
+      stopbits: 1,
       direction: "auto",
       unit: 1,
       timeout: 2,
@@ -3043,7 +3044,9 @@ async function loadDevice(refresh) {
     m.port = Number(val("#modPort", m.port)) || m.port;
     m.serial_port = val("#modSerial", m.serial_port);
     m.baudrate = Number(val("#modBaud", m.baudrate)) || m.baudrate;
-    m.parity = val("#modParity", m.parity);
+    const framing = val("#modParity", modFraming(m)) || "N";
+    m.parity = framing[0];
+    m.stopbits = framing.endsWith("2") ? 2 : 1;
     m.direction = val("#modDirection", m.direction) || "auto";
     m.unit = Number(val("#modUnit", m.unit)) || m.unit;
     m.timeout = Number(val("#modTimeout", m.timeout)) || m.timeout;
@@ -3102,8 +3105,8 @@ async function loadDevice(refresh) {
       (!tcp
         ? '<div class="field-row" style="margin-top:8px">' +
           '<label class="field" style="flex:0 0 92px"><span>Parity</span><select id="modParity">' +
-          [["N", "8N1"], ["E", "8E1"], ["O", "8O1"]]
-            .map(([p, label]) => `<option value="${p}"${p === m.parity ? " selected" : ""}>${label}</option>`)
+          [["N", "8N1"], ["E", "8E1"], ["O", "8O1"], ["N2", "8N2"]]
+            .map(([p, label]) => `<option value="${p}"${p === modFraming(m) ? " selected" : ""}>${label}</option>`)
             .join("") +
           "</select></label>" +
           '<label class="field" style="flex:0 0 120px" title="How the converter switches between sending and receiving"><span>Direction</span><select id="modDirection">' +
@@ -3131,6 +3134,15 @@ async function loadDevice(refresh) {
       '<div class="sb-field" data-field="timeout">' +
       `<button class="btn ${m.connected ? "" : "primary"} block" id="modConnectBtn">` +
       `${m.connected ? icon("close") + " Disconnect" : icon("cable") + " Connect"}</button>` +
+      (!tcp && !m.connected
+        ? `<button class="btn block" id="modFindBtn" style="margin-top:6px" ${m.finding ? "disabled" : ""}` +
+          ' title="Listen to the line, then try common baud rates and parities until the unit answers">' +
+          `${icon("search")} ${m.finding ? "Finding line settings\u2026" : "Find line settings"}</button>`
+        : "") +
+      (m.findResult ? `<div class="mstp-status"><span class="${m.findResult.found ? "ok" : "bad"}">` +
+        `${esc(m.findResult.message)}</span>` +
+        (m.findResult.note ? `<br><span class="muted">${esc(m.findResult.note)}</span>` : "") +
+        "</div>" : "") +
       "</div>" +
       (m.error ? `<div class="mstp-status"><span class="bad">${esc(m.error)}</span></div>` : "") +
       '<div class="sb-field" data-field="log">' +
@@ -3155,6 +3167,8 @@ async function loadDevice(refresh) {
         else modConnect();
       });
     }
+    const findBtn = $("#modFindBtn", host);
+    if (findBtn) findBtn.addEventListener("click", () => modFindSettings());
     // Respect the field customiser here too.
     const ui = uiState();
     $$(".sb-field", host).forEach((node) => {
@@ -3511,6 +3525,7 @@ async function loadDevice(refresh) {
             serial_port: m.serial_port,
             baudrate: m.baudrate,
             parity: m.parity,
+            stopbits: m.stopbits || 1,
             direction: m.direction || "auto",
             unit: m.unit,
             timeout: m.timeout,
@@ -3527,6 +3542,47 @@ async function loadDevice(refresh) {
     } catch (err) {
       m.error = err.message;
       toast(err.message, "error");
+      renderModbusView();
+    }
+  }
+
+  function modFraming(m) {
+    return (m.parity || "N") + (Number(m.stopbits) === 2 ? "2" : "");
+  }
+
+  async function modFindSettings() {
+    modCapture();
+    const m = mod();
+    if (!m.serial_port) {
+      toast("Choose the serial port of the RS-485 converter first", "error");
+      return;
+    }
+    m.finding = true;
+    m.findResult = null;
+    renderModbusView();
+    toast("Listening to the line, then trying common settings (up to about 15 s)\u2026", "info");
+    try {
+      const data = await postJson("/api/modbus/detect", {
+        serial_port: m.serial_port,
+        units: String(m.unit || 1),
+        direction: m.direction || "auto",
+      });
+      m.findResult = data;
+      if (data.found) {
+        m.baudrate = data.baudrate;
+        m.parity = data.parity;
+        m.stopbits = data.stopbits || 1;
+        if (data.unit) m.unit = data.unit;
+        else if (data.units && data.units.length) m.unit = data.units[0];
+        toast(data.message, "info");
+      } else {
+        toast(data.message, "error");
+      }
+    } catch (err) {
+      m.findResult = { found: false, message: err.message };
+      toast(err.message, "error");
+    } finally {
+      m.finding = false;
       renderModbusView();
     }
   }

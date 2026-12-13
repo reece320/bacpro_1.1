@@ -1,3 +1,31 @@
+# ROUND P — RS-485 review and optimisation: USB converters and drivers
+
+## 1. Converters and drivers
+- [x] Windows driver errors in plain words (WinError 31, 121 semaphore timeout, 1167, 22, 995,
+      87 / refused baud, 5 access denied), whatever the host the message is read on
+- [x] FTDI with "Load VCP" off and WinUSB / Zadig-bound converters found and explained
+      (no COM port); FTDIBUS PNP ids (VID_0403+PID_6001) parsed
+- [x] RTS set before open for RTS-switched converters (no transmit glitch at open)
+- [x] ASYNC_LOW_LATENCY for every USB converter, sysfs latency timer for FTDI
+- [x] Unplug: one message, "stopped responding ... unplugged or lost power", for MS/TP and RTU
+
+## 2. BACnet MS/TP
+- [x] in_ring was still True while the converter was unplugged
+- [x] Latency recomputed from the converter found on replug
+
+## 3. Modbus RTU
+- [x] RTU master reopens the converter after an unplug (same serial number, new path)
+- [x] Unit sweep stops on a lost link instead of reporting every unit absent
+- [x] 8N2 framing in the console; parity and stop bits sent on connect
+- [x] Find line settings: listen first (no transmit), then probe 16 common settings
+- [x] RTU slave frames by 3.5-character silence; recovers from garbage on the line
+
+## 4. Testing
+- [x] rs485_hub: bit-level UART model (baud + parity mismatch), unplug / replug
+- [x] test_rs485_pty: line settings + unplug over ptys (64 checks); full suite 1027
+- [x] pymodbus interop PASS 9600-115200, 16 ms latency, echo. Find line settings finds
+      pymodbus at 9600 only (pymodbus frames by length, not silence): reported as a note
+
 # ROUND O — RS-485 review: BACnet MS/TP and Modbus RTU against other implementations
 
 ## 1. Interop harness

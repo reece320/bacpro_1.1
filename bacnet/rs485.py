@@ -29,6 +29,7 @@ from __future__ import annotations
 
 import errno
 import os
+import re
 import sys
 import threading
 from typing import Optional
@@ -273,18 +274,21 @@ def _windows_ftdi_latency(device: str) -> Optional[int]:
                 continue
 
 
-def _try_low_latency(ser, device: str) -> list[str]:
+def _try_low_latency(ser, device: str, ftdi: bool = True) -> list[str]:
     """Ask for a 1 ms FTDI latency timer; return what was done, for the log."""
     done = []
     if not sys.platform.startswith("linux"):
         return done
     # ASYNC_LOW_LATENCY is a user-settable serial flag; ftdi_sio maps it to a
-    # 1 ms latency timer.  No root needed.
+    # 1 ms latency timer, and on other USB serial drivers it asks the tty
+    # layer to hand bytes over at once.  No root needed.
     try:
         ser.set_low_latency_mode(True)
         done.append("ASYNC_LOW_LATENCY")
     except Exception:  # noqa: BLE001 - not every driver supports it
         pass
+    if not ftdi:
+        return done
     path = _linux_sysfs_latency_path(device)
     if path:
         try:
@@ -354,7 +358,39 @@ def holder(device: str) -> Optional[str]:
         return _CLAIMS.get(_canonical(device))
 
 
-def explain_open_error(device: str, exc: Exception) -> PortOpenError:
+def _winerror(exc: Exception) -> Optional[int]:
+    """The Windows error number inside a pyserial exception, if any.
+
+    pyserial wraps ``ctypes.WinError()`` in its message, e.g.
+    ``could not open port 'COM5': OSError(22, 'The semaphore timeout period
+    has expired.', None, 121)``.
+    """
+    code = getattr(exc, "winerror", None)
+    if isinstance(code, int):
+        return code
+    match = re.search(r"Error\(\d+, '[^']*', None, (\d+)\)", str(exc))
+    return int(match.group(1)) if match else None
+
+
+# Windows errors a USB serial driver reports, and what each means on site.
+_WINDOWS_DRIVER_ERRORS = {
+    31: ("the converter's driver reports the device is not working (Device Manager "
+         "shows a yellow mark). This is common with counterfeit Prolific and FTDI chips "
+         "and old drivers: unplug it, plug it into another USB socket, and if it "
+         "persists reinstall the driver or use another converter."),
+    121: ("the converter stopped answering its driver (\"semaphore timeout\"). Unplug "
+          "it for five seconds and plug it back in; avoid unpowered hubs and long USB "
+          "extension leads."),
+    1167: ("the converter is no longer connected. Plug it back in; bacpro reconnects "
+           "automatically."),
+    22: ("the converter's driver no longer recognises it -- it was unplugged or reset. "
+         "Plug it back in; bacpro reconnects automatically."),
+    995: ("the converter was unplugged or its driver restarted. Plug it back in; "
+          "bacpro reconnects automatically."),
+}
+
+
+def explain_open_error(device: str, exc: Exception, baud: Optional[int] = None) -> PortOpenError:
     """Turn an OS / pyserial open failure into an actionable sentence."""
     text = str(exc)
     low = text.lower()
@@ -362,6 +398,18 @@ def explain_open_error(device: str, exc: Exception) -> PortOpenError:
     inner = exc.args[0] if getattr(exc, "args", None) else None
     if isinstance(inner, int) and code is None:
         code = inner
+    win = _winerror(exc)
+
+    if win == 87 or "cannot configure port" in low or "invalid baud" in low \
+            or ("invalid argument" in low and "baud" in low):
+        speed = f"{baud} baud" if baud else "these line settings"
+        return PortOpenError(
+            f"The driver for {device} refused {speed}. Some converters (older PL2303 and "
+            "CH340 chips, some built-in ports) cannot generate every MS/TP or Modbus "
+            "speed: choose another baud rate, or use an FTDI or Silicon Labs based "
+            "converter.", kind="baud")
+    if win in _WINDOWS_DRIVER_ERRORS and win not in (22, 995, 1167):
+        return PortOpenError(f"{device}: {_WINDOWS_DRIVER_ERRORS[win]}", kind="driver")
 
     if (isinstance(exc, FileNotFoundError) or code == errno.ENOENT
             or "no such file" in low or "cannot find the file" in low
@@ -377,7 +425,7 @@ def explain_open_error(device: str, exc: Exception) -> PortOpenError:
             "another bacpro window). Close it and connect again.", kind="busy")
     if isinstance(exc, PermissionError) or code == errno.EACCES or "access is denied" in low \
             or "permission denied" in low:
-        if os.name == "nt":
+        if os.name == "nt" or win is not None:
             return PortOpenError(
                 f"{device} is in use by another program, or was not released after "
                 "the adapter was unplugged. Close any other serial tool; if none is "
@@ -388,6 +436,40 @@ def explain_open_error(device: str, exc: Exception) -> PortOpenError:
             "and log in again: sudo usermod -aG dialout $USER (Arch: uucp).",
             kind="permission")
     return PortOpenError(f"Could not open {device}: {text}")
+
+
+def explain_io_error(device: str, exc: Exception, reconnects: bool = True) -> str:
+    """A read / write failure on an open port, in words an engineer can act on.
+
+    Unplugging a converter shows up very differently per platform: on Linux
+    as ``[Errno 5] Input/output error`` or pyserial's "device reports
+    readiness to read but returned no data", on Windows as
+    ``ClearCommError failed (PermissionError(13, 'The device does not
+    recognize the command.', None, 22))`` and friends.  *reconnects* says
+    whether the caller reopens the port by itself once it is back.
+    """
+    text = str(exc) or exc.__class__.__name__
+    low = text.lower()
+    win = _winerror(exc)
+    code = getattr(exc, "errno", None)
+    if win in _WINDOWS_DRIVER_ERRORS:
+        reason = _WINDOWS_DRIVER_ERRORS[win]
+    elif "write timeout" in low or exc.__class__.__name__ == "SerialTimeoutException":
+        reason = ("it would not accept data (write timeout), so its driver has stalled. "
+                  "Unplug it for five seconds and plug it back in.")
+    elif code in (errno.EIO, errno.ENXIO, errno.ENODEV, errno.EBADF) or \
+            "returned no data" in low or "input/output error" in low or \
+            "no such device" in low or "bad file descriptor" in low or \
+            win in (5, 6) or "access is denied" in low:
+        reason = ("it was unplugged or lost power (or another program took the port). "
+                  "Plug it back in; bacpro reconnects automatically.")
+    else:
+        reason = f"{text}. Check the USB cable."
+    if not reconnects:
+        reason = reason.replace("; bacpro reconnects automatically.", ", then connect again.")
+        reason = reason.replace("Plug it back in; bacpro reconnects automatically.",
+                                "Plug it back in, then connect again.")
+    return f"The RS-485 converter on {device} stopped responding: {reason}"
 
 
 DIRECTIONS = ("auto", "rts", "rts-inverted")
@@ -493,6 +575,14 @@ def open_port(device: str, baudrate: int, *, parity: str = "N", stopbits: int = 
         ser.xonxoff = False
         ser.rtscts = False
         ser.dsrdtr = False
+        if control.mode != "auto":
+            # pyserial asserts RTS when it opens a port.  On an RTS-switched
+            # converter that turns the transmitter on and jams the trunk
+            # until the first frame; set the receive level before open().
+            try:
+                ser.rts = not control.tx_level
+            except Exception:  # noqa: BLE001
+                pass
         try:
             # flock() on POSIX; COM ports on Windows are always exclusive.
             ser.exclusive = True
@@ -502,9 +592,11 @@ def open_port(device: str, baudrate: int, *, parity: str = "N", stopbits: int = 
     except PortOpenError:
         raise
     except ValueError as exc:
+        if "baud" in str(exc).lower():
+            raise explain_open_error(device, exc, baudrate) from exc
         raise PortOpenError(f"{device}: {exc}") from exc
     except Exception as exc:  # noqa: BLE001 - SerialException, OSError, ...
-        raise explain_open_error(device, exc) from exc
+        raise explain_open_error(device, exc, baudrate) from exc
 
     try:
         control.setup(ser)
@@ -522,7 +614,8 @@ def open_port(device: str, baudrate: int, *, parity: str = "N", stopbits: int = 
         entry = None
     ftdi = bool(entry and entry.get("ftdi"))
 
-    actions = _try_low_latency(ser, device) if (low_latency and ftdi) else []
+    usb = bool(entry and entry.get("usb"))
+    actions = _try_low_latency(ser, device, ftdi) if (low_latency and (ftdi or usb)) else []
     latency, source = read_latency_ms(device) if ftdi else (None, None)
     if ftdi and latency is None and actions:
         latency, source = 1, "low-latency flag"

@@ -219,6 +219,223 @@ def test_modbus_over_ptys():
         hub.stop()
 
 
+def _hub(names, baud=9600, latency=None, echo=None):
+    sys.path.insert(0, os.path.join(os.path.dirname(os.path.abspath(__file__)), "tools"))
+    from rs485_hub import Rs485Hub
+    return Rs485Hub(names, baud=baud, latency=latency, echo=echo).start()
+
+
+def test_modbus_line_settings():
+    print("== Modbus RTU: find the line settings ==")
+    import threading
+
+    import server
+    from bacnet import rs485
+    from bacnet.mstp import FRAME_TOKEN, build_frame
+    from modbus import codec as mc
+    from modbus.master import RtuTransport
+    from modbus.slave import ModbusRtuSlave
+
+    client = server.app.test_client()
+    # 1. An idle line with a meter left at 19200 8E1: probing finds it.
+    hub = _hub(["bacpro", "meter", "bms"])
+    ser, _ = rs485.open_port(hub.path("meter"), 19200, parity="E", timeout=0.5)
+    slave = ModbusRtuSlave(ser, units=[9])
+    slave.start()
+    try:
+        started = time.perf_counter()
+        res = client.post("/api/modbus/detect", json={"serial_port": hub.path("bacpro"),
+                                                       "units": "9"})
+        data = res.get_json() or {}
+        elapsed = time.perf_counter() - started
+        check(f"idle line: unit 9 found at 19200 8E1 by probing ({elapsed:.1f} s)",
+              data.get("found") and data.get("method") == "probed"
+              and (data.get("baudrate"), data.get("parity"), data.get("stopbits"))
+              == (19200, "E", 1) and data.get("unit") == 9, data)
+        check("found within the first few settings tried", elapsed < 4.0, elapsed)
+        res = client.post("/api/modbus/connect", json={
+            "mode": "rtu", "serial_port": hub.path("bacpro"), "baudrate": data.get("baudrate"),
+            "parity": data.get("parity"), "stopbits": data.get("stopbits"), "unit": 9,
+            "timeout": 1.0})
+        read = client.post("/api/modbus/read", json={"function": 3, "address": 0,
+                                                     "count": 2, "unit": 9}).get_json()
+        check("connect with the settings found, and read", res.status_code == 200
+              and read.get("values") == [100, 107], read)
+        res = client.post("/api/modbus/detect", json={"serial_port": hub.path("bacpro"),
+                                                       "units": "9"})
+        check("refused while connected on the same port (it needs the port to itself)",
+              res.status_code == 409, res.get_json())
+        client.post("/api/modbus/disconnect")
+
+        started = time.perf_counter()
+        data = client.post("/api/modbus/detect", json={"serial_port": hub.path("bacpro"),
+                                                        "units": "3"}).get_json() or {}
+        elapsed = time.perf_counter() - started
+        check(f"absent unit: every common setting tried, then a clear answer "
+              f"({elapsed:.1f} s)", data.get("found") is False and "unit 3" in
+              data.get("message", "") and "A/B" in data.get("message", "")
+              and elapsed < 9.0, data)
+
+        # 2. A BMS master already polls the meter: bacpro listens, never talks.
+        bms = RtuTransport(hub.path("bms"), baudrate=19200, parity="E", timeout=0.3)
+        polling = threading.Event()
+
+        def poll():
+            while not polling.is_set():
+                try:
+                    bms.exchange(mc.build_rtu(9, bytes([3, 0, 0, 0, 2])))
+                except Exception:  # noqa: BLE001
+                    pass
+                time.sleep(0.03)
+
+        thread = threading.Thread(target=poll, daemon=True)
+        thread.start()
+        time.sleep(0.3)
+        sent_before = hub.stations["bacpro"].octets_sent
+        data = client.post("/api/modbus/detect", json={"serial_port": hub.path("bacpro"),
+                                                        "units": "1"}).get_json() or {}
+        check("live line: settings read from the other master's traffic",
+              data.get("found") and data.get("method") == "listened"
+              and (data.get("baudrate"), data.get("parity")) == (19200, "E")
+              and data.get("units") == [9], data)
+        check("live line: bacpro transmitted nothing",
+              hub.stations["bacpro"].octets_sent == sent_before,
+              hub.stations["bacpro"].octets_sent - sent_before)
+        check("live line: the operator is told why", "did not transmit" in
+              data.get("message", ""), data.get("message"))
+        polling.set()
+        thread.join(timeout=2)
+        bms.close()
+    finally:
+        client.post("/api/modbus/disconnect")
+        slave.stop()
+        time.sleep(0.3)
+        hub.stop()
+
+    # An FTDI-style converter at its 16 ms latency timer that also echoes
+    # everything it sends (2-wire, receiver always on).
+    hub = _hub(["bacpro", "vfd"], latency={"bacpro": 0.016}, echo={"bacpro": True})
+    ser, _ = rs485.open_port(hub.path("vfd"), 38400, timeout=0.5)
+    slave = ModbusRtuSlave(ser, units=[4])
+    slave.start()
+    try:
+        data = client.post("/api/modbus/detect", json={"serial_port": hub.path("bacpro"),
+                                                        "units": "4"}).get_json() or {}
+        check("echoing converter with 16 ms latency: unit 4 found at 38400 8N1",
+              data.get("found") and (data.get("baudrate"), data.get("parity")) == (38400, "N")
+              and data.get("unit") == 4, data)
+    finally:
+        slave.stop()
+        time.sleep(0.3)
+        hub.stop()
+
+    # 3. An MS/TP trunk by mistake: no Modbus decodes, nothing is sent.
+    hub = _hub(["bacpro", "mstp"], baud=38400)
+    noisy = rs485.open_port(hub.path("mstp"), 38400)[0]
+    stop = threading.Event()
+
+    def tokens():
+        while not stop.is_set():
+            noisy.write(build_frame(FRAME_TOKEN, 5, 3))
+            time.sleep(0.01)
+
+    thread = threading.Thread(target=tokens, daemon=True)
+    thread.start()
+    try:
+        data = client.post("/api/modbus/detect", json={"serial_port": hub.path("bacpro"),
+                                                        "units": "1"}).get_json() or {}
+        check("MS/TP trunk: not mistaken for Modbus, and bacpro stays silent",
+              data.get("found") is False and "MS/TP" in data.get("message", "")
+              and hub.stations["bacpro"].octets_sent == 0, data)
+    finally:
+        stop.set()
+        thread.join(timeout=2)
+        noisy.close()
+        hub.stop()
+
+
+def test_unplug_over_ptys():
+    print("== converter unplugged and plugged back in (real ports) ==")
+    import server
+    from bacnet import rs485
+    from modbus.slave import ModbusRtuSlave
+
+    # Modbus RTU
+    hub = _hub(["bacpro", "slave"])
+    ser, _ = rs485.open_port(hub.path("slave"), 9600, timeout=0.5)
+    slave = ModbusRtuSlave(ser, units=[1])
+    slave.start()
+    client = server.app.test_client()
+    real_find = rs485.find_port
+    try:
+        client.post("/api/modbus/connect", json={
+            "mode": "rtu", "serial_port": hub.path("bacpro"), "baudrate": 9600, "unit": 1,
+            "timeout": 0.5})
+        read = client.post("/api/modbus/read", json={"function": 3, "address": 0,
+                                                     "count": 1}).get_json()
+        check("RTU: read before unplug", read.get("values") == [100], read)
+        hub.unplug("bacpro")
+        res = client.post("/api/modbus/read", json={"function": 3, "address": 0, "count": 1})
+        error = (res.get_json() or {}).get("error", "")
+        check("RTU: unplug reported in words", res.status_code == 502 and "unplugged" in error
+              and "reconnects automatically" in error, error)
+        status = client.get("/api/modbus/status").get_json()
+        check("RTU: status shows the link lost", status["transport"]["link"] == "lost",
+              status["transport"])
+        res = client.post("/api/modbus/scan", json={"start": 1, "end": 20, "timeout": 0.2})
+        check("RTU: a sweep while unplugged says so instead of \"no units found\"",
+              res.status_code == 502 and "unplugged" in (res.get_json() or {}).get("error", ""),
+              res.get_json())
+        new_path = hub.replug("bacpro")
+        rs485.find_port = lambda *a, **k: new_path       # the OS's new name for it
+        read = client.post("/api/modbus/read", json={"function": 3, "address": 0,
+                                                     "count": 1}).get_json()
+        check("RTU: reopened under its new name on the next request, and read",
+              read.get("values") == [100], read)
+        status = client.get("/api/modbus/status").get_json()["transport"]
+        check("RTU: reconnect counted, port name updated",
+              status["reconnects"] == 1 and status["port"] == new_path, status)
+    finally:
+        rs485.find_port = real_find
+        client.post("/api/modbus/disconnect")
+        slave.stop()
+        time.sleep(0.3)
+        hub.stop()
+
+    # MS/TP, through the server's own reopen path
+    hub, devices = _trunk(38400, (3,))
+    try:
+        wait_until(lambda: all(d.in_ring() for d in devices), 10)
+        res = client.post("/api/mstp/connect", json={
+            "port": hub.path("bacpro"), "baud": 38400, "mac": 1, "join_wait": 20})
+        check("MS/TP: joined before unplug", (res.get_json() or {}).get("in_ring"),
+              res.get_json())
+        hub.unplug("bacpro")
+        check("MS/TP: link loss noticed", wait_until(lambda: (client.get(
+            "/api/mstp/status").get_json().get("status") or {}).get("link")
+            == "reconnecting", 5))
+        check("MS/TP: no longer reported in the ring while unplugged",
+              not (client.get("/api/mstp/status").get_json().get("status") or {})
+              .get("in_ring"))
+        status = client.get("/api/mstp/status").get_json().get("status") or {}
+        check("MS/TP: explained in words", "unplugged" in (status.get("error") or ""),
+              status.get("error"))
+        new_path = hub.replug("bacpro")
+        rs485.find_port = lambda *a, **k: new_path
+        check("MS/TP: reopened and back in the ring", wait_until(lambda: (
+            lambda st: st.get("link") == "up" and st.get("in_ring"))(
+                client.get("/api/mstp/status").get_json().get("status") or {}), 15))
+        found = client.get("/api/discover?transport=mstp&timeout=1.5").get_json() or {}
+        check("MS/TP: controller found again after replug",
+              [d.get("mac") for d in found.get("devices") or []] == [3], found)
+    finally:
+        rs485.find_port = real_find
+        client.post("/api/mstp/disconnect")
+        for device in devices:
+            device.stop()
+        hub.stop()
+
+
 def main():
     if os.name == "nt":
         print("SKIP  pseudo-terminals need Linux or macOS")
@@ -227,6 +444,8 @@ def main():
     started = time.perf_counter()
     test_mstp_over_ptys()
     test_modbus_over_ptys()
+    test_modbus_line_settings()
+    test_unplug_over_ptys()
     print(f"\n{PASS} passed, {FAIL} failed  ({time.perf_counter() - started:.1f}s)")
     return 1 if FAIL else 0
 

@@ -121,6 +121,33 @@ def test_windows_driver_problems():
     problems = adapters.parse_windows_pnp(entries)
     check("three broken converters reported, working ones and mice ignored",
           len(problems) == 3, problems)
+    ftdi_port = [{"Name": "USB Serial Port", "PNPDeviceID":
+                  "FTDIBUS\\VID_0403+PID_6001+A50285BIA\\0000",
+                  "ConfigManagerErrorCode": 28, "PNPClass": "Ports", "Service": None}]
+    got = adapters.parse_windows_pnp(ftdi_port)
+    check("FTDI's own COM-port node (FTDIBUS\\VID+PID) is understood",
+          len(got) == 1 and got[0]["vid"] == 0x0403 and "FTDI VCP" in got[0]["fix"], got)
+    healthy = [
+        {"Name": "USB Serial Converter", "PNPDeviceID": "USB\\VID_0403&PID_6001\\A50285BI",
+         "ConfigManagerErrorCode": 0, "PNPClass": "USB", "Service": "FTDIBUS"},
+        {"Name": "USB Serial Port (COM5)",
+         "PNPDeviceID": "FTDIBUS\\VID_0403+PID_6001+A50285BIA\\0000",
+         "ConfigManagerErrorCode": 0, "PNPClass": "Ports", "Service": "FTSER2K"},
+        {"Name": "Silicon Labs CP210x USB to UART Bridge (COM4)",
+         "PNPDeviceID": "USB\\VID_10C4&PID_EA60\\0001", "ConfigManagerErrorCode": 0,
+         "PNPClass": "Ports", "Service": "silabser"},
+    ]
+    check("working FTDI and CP210x converters: no problem",
+          adapters.parse_windows_pnp(healthy) == [], adapters.parse_windows_pnp(healthy))
+    no_vcp = healthy[:1] + healthy[2:]
+    got = adapters.parse_windows_pnp(no_vcp)
+    check("FTDI converter with \"Load VCP\" off: found, with the tick-box to set",
+          len(got) == 1 and "Load VCP" in got[0]["fix"] and got[0]["vid"] == 0x0403, got)
+    zadig = [{"Name": "USB-SERIAL CH340", "PNPDeviceID": "USB\\VID_1A86&PID_7523\\5&1",
+              "ConfigManagerErrorCode": 0, "PNPClass": "USBDevice", "Service": "WinUSB"}]
+    got = adapters.parse_windows_pnp(zadig)
+    check("converter taken over by WinUSB (Zadig): explained",
+          len(got) == 1 and "WinUSB" in got[0]["message"] and "CH341SER" in got[0]["fix"], got)
     by_code = {p["code"]: p for p in problems}
     check("code 28: no driver, install the WCH driver",
           "no driver" in by_code[28]["message"] and "CH341SER" in by_code[28]["fix"], by_code[28])
@@ -242,6 +269,72 @@ def test_direction_control():
                                 direction="rts")
     check("open_port sets up direction control", info["direction"]["mode"] == "rts"
           and getattr(ser, "bacpro_direction", None) is not None, info["direction"])
+    check("RTS-switched converter: transmitter held off from the moment of open",
+          opened.get("rts") is False, opened.get("rts"))
+    opened.clear()
+    rs485.open_port("/dev/ttyTEST9", 38400, serial_factory=Factory, direction="auto")
+    check("automatic-direction converter: pyserial's own RTS/DTR left alone "
+          "(some converters draw power from them)", "rts" not in opened, opened)
+
+
+def test_driver_errors():
+    print("== driver and unplug errors, in words ==")
+
+    class SerialException(Exception):
+        pass
+
+    def win(text):
+        return SerialException(text)
+
+    cases = [
+        (win("Cannot configure port, something went wrong. Original message: "
+             "OSError(22, 'The parameter is incorrect.', None, 87)"), "baud",
+         "refused 76800 baud"),
+        (win("could not open port 'COM5': OSError(31, 'A device attached to the system "
+             "is not functioning.', None, 31)"), "driver", "counterfeit"),
+        (win("could not open port 'COM5': OSError(22, 'The semaphore timeout period has "
+             "expired.', None, 121)"), "driver", "semaphore timeout"),
+        (win("could not open port 'COM5': PermissionError(13, 'Access is denied.', None, 5)"),
+         "busy", "in use by another program"),
+        (win("could not open port 'COM5': FileNotFoundError(2, 'The system cannot find the "
+             "file specified.', None, 2)"), "not-found", "was not found"),
+    ]
+    for exc, kind, words in cases:
+        err = rs485.explain_open_error("COM5", exc, 76800)
+        check(f"open error -> {kind}: \"{words}\"", err.kind == kind and words in str(err),
+              f"{err.kind}: {err}")
+
+    runtime = [
+        win("ClearCommError failed (PermissionError(13, 'The device does not recognize the "
+            "command.', None, 22))"),
+        win("ReadFile failed (OSError(995, 'The I/O operation has been aborted because of "
+            "either a thread exit or an application request.', None, 995))"),
+        win("device reports readiness to read but returned no data (device disconnected or "
+            "multiple access on port?)"),
+        OSError(5, "Input/output error"),
+    ]
+    for exc in runtime:
+        text = rs485.explain_io_error("COM5", exc)
+        check(f"unplug explained: {str(exc)[:40]}...",
+              ("unplugged" in text or "no longer recognises" in text)
+              and "reconnects automatically" in text, text)
+    text = rs485.explain_io_error("COM5", win("WriteFile failed (OSError(22, 'The semaphore "
+                                               "timeout period has expired.', None, 121))"))
+    check("semaphore timeout at run time: unplug for five seconds", "five seconds" in text, text)
+    text = rs485.explain_io_error("COM5", type("SerialTimeoutException", (Exception,), {})(
+        "Write timeout"))
+    check("write timeout: the driver has stalled", "stalled" in text, text)
+
+    class Refusing:
+        def open(self):
+            raise ValueError("Invalid baud rate: 76800")
+
+    try:
+        rs485.open_port("/dev/ttyTEST9", 76800, serial_factory=Refusing)
+        check("a refused baud rate is explained", False)
+    except rs485.PortOpenError as err:
+        check("a refused baud rate is explained", err.kind == "baud" and "76800" in str(err),
+              err)
 
 
 # ---------------------------------------------------------------------------
@@ -434,6 +527,7 @@ def main():
     test_windows_driver_problems()
     test_linux_driver_problems()
     test_direction_control()
+    test_driver_errors()
     test_self_test()
     test_server()
     print(f"\n{PASS} passed, {FAIL} failed  ({time.perf_counter() - started:.1f}s)")

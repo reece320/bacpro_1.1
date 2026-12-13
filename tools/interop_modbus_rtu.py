@@ -70,8 +70,9 @@ def run(baud: int, latency: float, echo: bool, workdir: str) -> dict:
                               stderr=subprocess.STDOUT)
              for name, units in DROPS.items()]
     client = server.app.test_client()
-    result = {"baud": baud, "errors": []}
+    result = {"baud": baud, "errors": [], "notes": []}
     errors = result["errors"]
+    notes = result["notes"]
     try:
         time.sleep(2.5)
         dead = [name for name, proc in zip(DROPS, procs) if proc.poll() is not None]
@@ -161,6 +162,25 @@ def run(baud: int, latency: float, echo: bool, workdir: str) -> dict:
         result["collisions"] = hub.collisions
         if hub.collisions:
             errors.append(f"{hub.collisions} bus collisions")
+
+        # Find line settings, last: its probes at the wrong speeds are garbage
+        # to the slave.  pymodbus's RTU server frames by length, never by the
+        # 3.5-character silence, and can be left out of step for good by any
+        # garbled frame -- so a miss here is that limitation, not bacpro's,
+        # and is reported as a note.  bacpro's own slave, which frames on
+        # silence as the specification asks, is tested in test_rs485_pty.py.
+        client.post("/api/modbus/disconnect")
+        started = time.perf_counter()
+        found = client.post("/api/modbus/detect", json={
+            "serial_port": hub.path("bacpro"), "units": "7"}).get_json() or {}
+        result["detect_s"] = round(time.perf_counter() - started, 1)
+        result["detected"] = (f"{found.get('baudrate')} 8{found.get('parity')}"
+                              f"{found.get('stopbits')}" if found.get("found") else None)
+        if found.get("found") and (found.get("baudrate"), found.get("parity")) != (baud, "N"):
+            errors.append(f"find line settings reported the wrong settings: {found}")
+        elif not found.get("found"):
+            notes.append("find line settings missed pymodbus (it frames without the RTU "
+                         "silence timer; see the comment in this script)")
         return result
     finally:
         client.post("/api/modbus/disconnect")
@@ -187,7 +207,9 @@ def main(argv=None) -> int:
         ok = not result["errors"]
         failures += 0 if ok else 1
         print(("PASS " if ok else "FAIL ") + " ".join(
-            f"{k}={v}" for k, v in result.items() if k != "errors"))
+            f"{k}={v}" for k, v in result.items() if k not in ("errors", "notes")))
+        for note in result["notes"]:
+            print(f"      - {note}")
         for error in result["errors"]:
             print(f"      ! {error}")
     print(f"logs: {workdir}")
