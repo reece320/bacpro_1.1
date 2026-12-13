@@ -763,18 +763,38 @@ def _timed_load(addr, instance, limit, **kw):
     return box
 
 
-def test_an_offline_device_costs_one_timeout():
+class _UnsendableSocket:
+    """A ladder rung bound to an adapter that cannot reach the device:
+    Windows refuses the send (WinError 10049 for 127.0.0.1, 10051 for a
+    subnet the adapter has no route to)."""
+
+    def sendto(self, data, dest):
+        raise OSError(10049, "The requested address is not valid in its context")
+
+
+def test_an_offline_device_costs_one_timeout(unsendable_rung=False):
     """A controller powered off after it was loaded made the next poll take
     142 s (300 points) and send ~4,000 requests: every batch was retried,
     halved, then read one property at a time.  The outage also shrank the
-    learned batch size, so polls stayed seven times slower once it was back."""
-    print("== a loaded device goes offline ==")
+    learned batch size, so polls stayed seven times slower once it was back.
+
+    ``unsendable_rung`` adds a route the PC cannot send on, as a Windows PC
+    with several adapters has.  Its send failure used to hide the timeout, so
+    the device was never judged silent: 20 s and ~1,200 requests a poll."""
+    print("== a loaded device goes offline ==" if not unsendable_rung else
+          "== a loaded device goes offline, beside a route that cannot send ==")
     _forget_devices()
     sim = _Switchable(port=47868, large_points=300)
     sim.start()
     time.sleep(0.3)
     server.ip_client.demo_target = False
     addr = ("127.0.0.1", 47868)
+    real_plan = server.ip_client._send_plan
+    if unsendable_rung:
+        def plan_with_unsendable(address, device=None):
+            rungs, pinned = real_plan(address, device)
+            return list(rungs) + [(_UnsendableSocket(), tuple(address), {})], pinned
+        server.ip_client._send_plan = plan_with_unsendable
     try:
         server.load_device(addr, 4004, refresh=True)
         sim.requests = 0
@@ -818,6 +838,8 @@ def test_an_offline_device_costs_one_timeout():
         check("polls cost the same number of requests as before",
               sim.requests <= poll_requests, (poll_requests, sim.requests))
     finally:
+        if unsendable_rung:
+            del server.ip_client._send_plan   # back to the class method
         sim.stop()
         _forget_devices()
 
@@ -912,6 +934,7 @@ def main():
     test_disk_cache_round_trip()
     test_batch_sizing_follows_the_apdu()
     test_an_offline_device_costs_one_timeout()
+    test_an_offline_device_costs_one_timeout(unsendable_rung=True)
     test_width_limited_device_keeps_rpm()
     test_batch_size_follows_the_devices_max_apdu()
     print(f"\n{PASS} passed, {FAIL} failed")

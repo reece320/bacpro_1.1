@@ -1230,7 +1230,15 @@ class BacnetClient:
                 except OSError as exc:
                     with self._pending_lock:
                         self._pending.pop(invoke, None)
-                    last_error = BacnetError(f"Send failed: {exc}")
+                    # A rung that could not even send (Windows refuses a
+                    # socket bound to one adapter sending to another subnet
+                    # or to 127.0.0.1: WinError 10049 / 10051) says nothing
+                    # about the device.  It must not replace a timeout from a
+                    # rung that did send: the server counts only timeouts as
+                    # silence, so an offline device then never went quiet and
+                    # every poll walked hundreds of single reads.
+                    if not isinstance(last_error, BacnetTimeout):
+                        last_error = BacnetError(f"Send failed: {exc}")
                     self._record_attempt(address, strategy, False,
                                          (time.time() - started) * 1000)
                     continue

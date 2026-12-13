@@ -89,14 +89,22 @@ class TcpTransport(ModbusTransport):
                 try:
                     self._sock.settimeout(min(remaining, 0.25))
                     header = self._recv_exact(7)
-                except (socket.timeout, OSError):
+                except (socket.timeout, OSError, mc.ModbusError):
+                    # _recv_exact reports a quiet slice as ModbusError.  It used
+                    # to escape here, so the first quiet 250 ms ended the whole
+                    # probe: a unit answering in 300 ms was called absent even
+                    # with a 1 s scan timeout, and the probe logged nothing.
                     if time.monotonic() >= deadline:
                         break
                     continue
                 if len(header) < 7:
                     break
                 txn, _proto, length, _unit = struct.unpack(">HHHB", header)
-                body = self._recv_exact(max(0, length - 1))
+                try:
+                    self._sock.settimeout(max(0.05, deadline - time.monotonic()))
+                    body = self._recv_exact(max(0, length - 1))
+                except (socket.timeout, OSError, mc.ModbusError):
+                    break
                 if len(body) < max(0, length - 1):
                     break
                 if txn in wanted:

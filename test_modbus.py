@@ -470,6 +470,40 @@ def test_gateway_exceptions():
         slave.stop()
 
 
+def test_slow_unit_is_found():
+    """A unit that answers in 350 ms must be found by a sweep with a longer
+    timeout.  The pipelined probe waits in 250 ms slices, and the first
+    quiet slice used to end the probe: the unit was reported absent and the
+    probe left nothing in the Traffic panel."""
+    print("\n== A slow unit (350 ms) is found by a sweep ==")
+
+    class SlowSlave(ModbusTcpSlave):
+        def handle_pdu(self, unit, pdu):
+            time.sleep(0.35)
+            return super().handle_pdu(unit, pdu)
+
+    slave = SlowSlave("127.0.0.1", 5074, units=[1, 2, 3])
+    slave.start()
+    time.sleep(0.2)
+    master = ModbusMaster(TcpTransport("127.0.0.1", 5074, timeout=2.0))
+    try:
+        result = master.probe_unit(1, timeout=1.0)
+        check("probe_unit finds a unit that answers in 350 ms", result["online"],
+              result)
+        master.clear_traffic()
+        results = master.scan(units=range(1, 6), timeout=1.0)
+        online = [r["unit"] for r in results if r["online"]]
+        check("the sweep finds units 1-3 behind a slow gateway", online == [1, 2, 3],
+              [(r["unit"], r["response"], r.get("error")) for r in results])
+        traffic = master.recent_traffic(500)
+        logged = sorted({entry["unit"] for entry in traffic})
+        check("every probed unit is in the traffic log", logged == [1, 2, 3, 4, 5],
+              logged)
+    finally:
+        master.close()
+        slave.stop()
+
+
 def test_traffic_merge_is_thread_safe():
     """A unit sweep folds frames in from 32 probe threads at once.
 
@@ -533,6 +567,7 @@ def main():
     test_pymodbus_server()
     test_gateway_exceptions()
     test_traffic_merge_is_thread_safe()
+    test_slow_unit_is_found()
     elapsed = time.time() - started
     print(f"\n{PASS} passed, {FAIL} failed  ({elapsed:.1f}s)")
     if FAILURES:

@@ -1694,12 +1694,14 @@ test_adapters.py        Converter identification (NOVUS, USB Link, FTDI,
 test_bbmd.py            Foreign-device registration, renewal, renewal failure, unregister
                         (Delete-FDT-Entry), expiry, BDT/FDT, the BBMD API, large device
 test_modbus.py          Codec, CRC, TCP/RTU master-slave, RTU adapter + echo, gateway
-                        exceptions 0x0A/0x0B, thread-safe traffic log, live pymodbus server
+                        exceptions 0x0A/0x0B, a slow (350 ms) unit, thread-safe traffic
+                        log, live pymodbus server
 test_modbus_api.py      Modbus HTTP API end to end, RTU connect
 test_discovery.py       Device-instance ranges, socket layout, live scan, host-machine
                         port busy, demo isolation, localised ipconfig, bacpypes3 interop
 test_inventory.py       Identity registry, two-phase scan job, save retry
-test_routing.py         Routed devices (DNET/DADR), ghost routers, routed segmentation
+test_routing.py         Routed devices (DNET/DADR), ghost routers, routed segmentation,
+                        a route the PC cannot send on
 test_points.py          All nine point types, speed guarantees, awkward controllers
 test_api.py             Every HTTP route: scan job, read, writes at priorities 1-16,
                         relinquish, audit, settings, cache, diagnose, request guard
@@ -1768,12 +1770,12 @@ python test_mstp.py         # 145 passed, 0 failed (about 2 minutes: real bus ti
 python test_adapters.py     # 85 passed, 0 failed
 python test_rs485_pty.py    # 64 passed, 0 failed (Linux / macOS; skipped on Windows)
 python test_bbmd.py         # 49 passed, 0 failed
-python test_modbus.py       # 90 passed, 0 failed
-python test_modbus_api.py   # 52 passed, 0 failed
+python test_modbus.py       # 93 passed, 0 failed
+python test_modbus_api.py   # 53 passed, 0 failed
 python test_discovery.py    # 177 passed, 0 failed
 python test_inventory.py    # 74 passed, 0 failed
-python test_routing.py      # 78 passed, 0 failed
-python test_points.py       # 168 passed, 0 failed
+python test_routing.py      # 81 passed, 0 failed
+python test_points.py       # 176 passed, 0 failed
 python test_ui.py           # 68 passed, 0 failed (the Node checks need Node)
 python test_api.py          # 74 passed, 0 failed
 python test_scale.py        # 20 passed, 0 failed
@@ -1781,7 +1783,7 @@ python test_run.py          # 23 passed, 0 failed (Linux / macOS; skipped on Win
 python test_browser.py      # 46 passed, 0 failed (needs Node + Playwright; about 2 minutes)
 ```
 
-1249 checks in total with the oracles installed, and CI runs every file with
+1264 checks in total with the oracles installed, and CI runs every file with
 `BACPRO_REQUIRE_ORACLES=1`, so a missing bacpypes3 or pymodbus fails the build instead of
 skipping checks. Without them installed, those checks print SKIP and the counts above are
 lower. Every test file imports `testenv` first,
