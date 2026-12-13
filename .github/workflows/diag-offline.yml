@@ -1,0 +1,15 @@
+name: Temporary offline-poll diagnostic
+on:
+  push:
+    branches: [claude/friendly-bohr-lfjsoj]
+    paths: ["tools/diag/**", ".github/workflows/diag-offline.yml"]
+jobs:
+  diag:
+    runs-on: windows-latest
+    steps:
+      - uses: actions/checkout@v4
+      - uses: actions/setup-python@v5
+        with: {python-version: "3.12"}
+      - run: pip install -r requirements.txt
+      - run: python tools/diag/offline_diag.py
+      - run: python test_points.py
