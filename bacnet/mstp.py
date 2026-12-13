@@ -725,7 +725,10 @@ class MstpTransport:
         wait = self.t_turnaround - (now - self._last_rx)
         if wait > 0:
             time.sleep(wait)
+        control = getattr(self.serial, "bacpro_direction", None)
         try:
+            if control is not None:
+                control.before_tx(self.serial)
             self.serial.write(raw)
         except Exception as exc:  # noqa: BLE001
             raise _LinkLost(f"write failed: {exc}") from exc
@@ -735,6 +738,13 @@ class MstpTransport:
         now = self._clock()
         start = max(now, self._tx_end)
         self._tx_end = start + len(raw) * self.octet_time + USB_OUT_LATENCY
+        if control is not None and control.manual:
+            # RTS-switched converter: hold the driver on for exactly the
+            # frame, then release the line for the reply.
+            try:
+                control.after_tx(self.serial, self._tx_end, self._clock)
+            except Exception as exc:  # noqa: BLE001
+                raise _LinkLost(f"RTS control failed: {exc}") from exc
         self._last_tx = now
         self._recent_tx.append((raw, self._tx_end + ECHO_WINDOW + self.latency))
         self.stats["frames_sent"] += 1
@@ -1761,6 +1771,10 @@ class MstpTransport:
             "latency_source": self.adapter.get("latency_source"),
             "adapter": self.adapter.get("adapter"),
             "novus": bool(self.adapter.get("novus")),
+            "carrier_usb_l": bool(self.adapter.get("carrier_usb_l")),
+            "family": self.adapter.get("family"),
+            "chip": self.adapter.get("chip"),
+            "direction": self.adapter.get("direction"),
             "serial_number": self.adapter.get("serial_number"),
             "usage_timeout_ms": round(self.t_usage_timeout * 1000, 1),
             "masters": self.masters(),
@@ -1768,6 +1782,7 @@ class MstpTransport:
             "queue": len(self._queue),
             "pending": len(self._pending),
             "stats": dict(self.stats),
+            "octets_heard": self._rx.foreign_octets,
             "warnings": self.warnings(),
             "join_hint": None if self.in_ring(now) else self.no_token_message(),
             "uptime_s": round(now - self._started_at, 1),

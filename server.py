@@ -17,7 +17,7 @@ from urllib.parse import urlsplit
 from flask import Flask, jsonify, request, send_from_directory
 
 from bacnet import BacnetClient, BacnetSimulator, MstpClient, MstpTransport
-from bacnet import firewall, netinfo, rs485
+from bacnet import adapter_check, adapters, firewall, netinfo, rs485
 from bacnet.mstp import probe_baud
 from bacnet.client import DEMO_PORT, BacnetError, BacnetTimeout
 from bacnet.constants import (
@@ -3465,8 +3465,18 @@ def api_mstp_ports():
             "latency_advice": rs485.latency_advice(entry)
             if entry.get("ftdi") and not sys.platform.startswith("linux") else None,
             "in_use_by": rs485.holder(entry["device"]),
+            "family": entry.get("family"),
+            "product": entry.get("product"),
+            "carrier_usb_l": bool(entry.get("carrier_usb_l")),
+            "default_baud": entry.get("default_baud"),
+            "notes": entry.get("notes") or [],
+            "problems": entry.get("problems") or [],
         })
-    return jsonify({"ports": ports, "baud_rates": list(rs485.MSTP_BAUD_RATES)})
+    # Converters on the USB bus that have no usable port (driver missing or
+    # failed, grabbed by another service): exactly when the list looks empty.
+    problems = adapters.driver_problems(max_age=0 if request.args.get("refresh") else 10)
+    return jsonify({"ports": ports, "baud_rates": list(rs485.MSTP_BAUD_RATES),
+                    "directions": list(rs485.DIRECTIONS), "problems": problems})
 
 
 def _int_field(body: dict, name: str, default: int, low: int, high: int, label: str) -> int:
@@ -3482,7 +3492,7 @@ def _int_field(body: dict, name: str, default: int, low: int, high: int, label: 
     return value
 
 
-def _mstp_reopen(port: str, info: dict, get_baud):
+def _mstp_reopen(port: str, info: dict, get_baud, direction: str = "auto"):
     """Reopen the adapter after a USB unplug (it may come back under a new name)."""
     state = {"device": port}
 
@@ -3494,7 +3504,7 @@ def _mstp_reopen(port: str, info: dict, get_baud):
         if device != state["device"]:
             rs485.claim(device, MSTP_OWNER)
             rs485.release(state["device"], MSTP_OWNER)
-        ser, new_info = rs485.open_port(device, get_baud())
+        ser, new_info = rs485.open_port(device, get_baud(), direction=direction)
         state["device"] = device
         MSTP["port"] = device
         MSTP["adapter"] = new_info
@@ -3515,6 +3525,10 @@ def api_mstp_connect():
         join_wait = float(body.get("join_wait", 6.0))
     except ValueError as exc:
         return jsonify({"error": str(exc)}), 400
+    direction = str(body.get("direction") or "auto").lower()
+    if direction not in rs485.DIRECTIONS:
+        return jsonify({"error": "direction must be one of "
+                                 + ", ".join(rs485.DIRECTIONS)}), 400
     if not port:
         return jsonify({"error": "Select the serial port of the RS-485 adapter"}), 400
     if max_master < mac:
@@ -3540,7 +3554,7 @@ def api_mstp_connect():
             MSTP["error"] = str(exc)
             return jsonify({"error": str(exc), "kind": exc.kind}), 409
         try:
-            serial_port, info = rs485.open_port(port, baud)
+            serial_port, info = rs485.open_port(port, baud, direction=direction)
         except rs485.PortOpenError as exc:
             rs485.release(port, MSTP_OWNER)
             MSTP["error"] = str(exc)
@@ -3549,7 +3563,8 @@ def api_mstp_connect():
         probe = None
         if auto:
             try:
-                probe = probe_baud(serial_port, candidates=rs485.MSTP_BAUD_RATES_PROBE)
+                probe = probe_baud(serial_port, candidates=info.get("probe_order")
+                                   or rs485.MSTP_BAUD_RATES_PROBE)
             except Exception as exc:  # noqa: BLE001
                 probe = {"baud": None, "results": [], "error": str(exc)}
             if probe.get("baud") is None:
@@ -3558,10 +3573,20 @@ def api_mstp_connect():
                 except Exception:  # noqa: BLE001
                     pass
                 rs485.release(port, MSTP_OWNER)
-                MSTP["error"] = (
-                    f"No MS/TP traffic was recognised on {port} at any baud rate "
-                    "(9600-115200). Check the wiring and that at least one controller "
-                    "is powered, or choose the baud rate by hand.")
+                heard = sum(r.get("octets", 0) for r in probe.get("results") or [])
+                if heard:
+                    MSTP["error"] = (
+                        f"Bytes arrive on {port} but none decode as MS/TP at any baud rate "
+                        "(9600-115200): swap the two data wires, check the line bias. "
+                        + adapter_check.ARC156_HINT)
+                else:
+                    MSTP["error"] = (
+                        f"Nothing was heard on {port} at any baud rate. Check the wiring "
+                        "and that a controller is powered, or choose the baud rate by hand "
+                        "(bacpro then polls the line itself as sole master)."
+                        + (" On an ALC controller's Local Access port use 115200."
+                           if info.get("carrier_usb_l") or info.get("family") == "cp210x"
+                           else ""))
                 return jsonify({"error": MSTP["error"], "kind": "no-traffic",
                                 "probe": probe}), 502
             baud = probe["baud"]
@@ -3575,7 +3600,7 @@ def api_mstp_connect():
         transport = MstpTransport(
             serial_port, mac=mac, max_master=max_master,
             max_info_frames=max_info_frames, baud=baud, adapter=info,
-            reopen=_mstp_reopen(port, info, lambda: line_baud))
+            reopen=_mstp_reopen(port, info, lambda: line_baud, direction))
         transport.start()
         MSTP.update({
             "transport": transport,
@@ -3599,6 +3624,49 @@ def api_mstp_connect():
     return jsonify({"connected": True, "in_ring": in_ring, "baud": baud,
                     "auto_baud": probe, "adapter": info,
                     "status": transport.status()})
+
+
+@app.route("/api/mstp/check", methods=["POST"])
+def api_mstp_check():
+    """Identify the converter on a port and test it; explain any failure."""
+    body = request.get_json(silent=True) or {}
+    port = str(body.get("port", "")).strip()
+    if not port:
+        return jsonify({"error": "Select the serial port of the RS-485 adapter"}), 400
+    baud = str(body.get("baud", "auto")).strip().lower() or "auto"
+    if baud != "auto":
+        try:
+            if int(baud) not in rs485.MSTP_BAUD_RATES:
+                raise ValueError
+        except ValueError:
+            return jsonify({"error": "baud must be an MS/TP rate or 'auto'"}), 400
+    direction = str(body.get("direction") or "auto").lower()
+    if direction not in rs485.DIRECTIONS:
+        return jsonify({"error": "direction must be one of "
+                                 + ", ".join(rs485.DIRECTIONS)}), 400
+    transport = MSTP.get("transport")
+    live = transport if (transport and MSTP.get("port") and
+                         rs485._canonical(MSTP["port"]) == rs485._canonical(port)) else None
+    holder = None if live else rs485.holder(port)
+    owner = "Adapter test"
+    claimed = False
+    if not live and not holder:
+        try:
+            rs485.claim(port, owner)
+            claimed = True
+        except rs485.PortOpenError:
+            holder = rs485.holder(port) or owner
+    try:
+        report = adapter_check.diagnose(
+            port, baud, transport=live, holder=holder, direction=direction,
+            transmit=bool(body.get("transmit", True)),
+            problems=adapters.driver_problems(max_age=0))
+    finally:
+        if claimed:
+            rs485.release(port, owner)
+    audit({"time": time.time(), "action": "adapter-check", "port": port,
+           "adapter": report.get("adapter"), "verdict": report.get("verdict")})
+    return jsonify(report)
 
 
 @app.route("/api/mstp/disconnect", methods=["POST"])

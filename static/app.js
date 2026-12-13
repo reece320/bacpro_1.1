@@ -18,6 +18,11 @@
       .replace(/</g, "&lt;")
       .replace(/>/g, "&gt;")
       .replace(/"/g, "&quot;");
+  const DIRECTION_OPTIONS = [
+    ["auto", "Automatic"],
+    ["rts", "RTS = send"],
+    ["rts-inverted", "RTS low = send"],
+  ];
   const icon = (name, cls) =>
     `<svg class="ico ${cls || ""}"><use href="#i-${name}"></use></svg>`;
 
@@ -178,12 +183,13 @@
     if (which === "mstp") loadPorts();
   }
 
-  async function loadPorts() {
+  async function loadPorts(refresh) {
     const select = $("#serialPort");
     try {
-      const data = await api("/api/mstp/ports");
+      const data = await api("/api/mstp/ports" + (refresh ? "?refresh=1" : ""));
       const ports = data.ports || [];
       state.serialPorts = ports;
+      state.serialProblems = data.problems || [];
       if (!ports.length) {
         select.innerHTML = '<option value="">No serial ports found — plug in the USB-i485</option>';
         showPortHint();
@@ -210,11 +216,77 @@
     if (!hint) return;
     const device = $("#serialPort").value;
     const port = (state.serialPorts || []).find((p) => p.device === device);
-    const text = port && (port.latency_advice || (port.in_use_by && port.in_use_by !== "MS/TP"
-      ? `${port.device} is open in bacpro's ${port.in_use_by} connection; disconnect it first.`
-      : ""));
-    hint.hidden = !text;
-    hint.textContent = text || "";
+    const lines = [];
+    (state.serialProblems || []).forEach((p) => lines.push(`${p.message} ${p.fix || ""}`));
+    if (port) {
+      (port.problems || []).forEach((p) => lines.push(p));
+      if (port.in_use_by && port.in_use_by !== "MS/TP") {
+        lines.push(`${port.device} is open in bacpro's ${port.in_use_by} connection; disconnect it first.`);
+      }
+      if (port.latency_advice) lines.push(port.latency_advice);
+      (port.notes || []).forEach((n) => lines.push(n));
+      // The Carrier / ALC USB Link is made for 115.2 kbps Local Access ports.
+      const baud = $("#baudSelect");
+      if (port.default_baud && baud && !baud.dataset.touched) baud.value = String(port.default_baud);
+    }
+    hint.hidden = !lines.length;
+    hint.innerHTML = lines.map((l) => `<div>${esc(l)}</div>`).join("");
+  }
+
+  const CHECK_MARK = { pass: "✓", warn: "!", fail: "✕", info: "i", skip: "–" };
+
+  async function testAdapter() {
+    const port = $("#serialPort").value;
+    if (!port) {
+      toast("Select a serial port first", "error");
+      return;
+    }
+    const btn = $("#adapterTest");
+    const box = $("#adapterReport");
+    btn.disabled = true;
+    btn.innerHTML = '<span class="spinner"></span> Testing…';
+    box.hidden = false;
+    box.innerHTML = '<span class="muted">Identifying the converter and listening to the line…</span>';
+    try {
+      const baud = $("#baudSelect").value;
+      const report = await postJson("/api/mstp/check", {
+        port,
+        baud: baud === "auto" ? "auto" : Number(baud),
+        direction: $("#directionSelect").value,
+      });
+      renderAdapterReport(report);
+      const line = (report.checks || []).find((c) => c.id === "line" && c.baud);
+      if (line && $("#baudSelect").value === "auto") {
+        $("#baudSelect").value = String(line.baud);
+        $("#baudSelect").dataset.touched = "1";
+      }
+      toast(report.summary, report.verdict === "fail" ? "error" : "info");
+    } catch (err) {
+      box.innerHTML = `<span class="bad">${esc(err.message)}</span>`;
+    } finally {
+      btn.disabled = false;
+      btn.innerHTML = icon("check") + " Test adapter";
+    }
+  }
+
+  function renderAdapterReport(report) {
+    const box = $("#adapterReport");
+    const head = report.verdict === "pass" ? "ok" : report.verdict === "warn" ? "warn" : "bad";
+    const rows = (report.checks || [])
+      .map((c) => {
+        const notes = "";   // product notes are already shown under the port list
+        return (
+          `<li class="chk ${esc(c.status)}"><span class="chk-mark">${CHECK_MARK[c.status] || "·"}</span>` +
+          `<div><b>${esc(c.title)}</b> ${esc(c.detail)}` +
+          (c.fix && c.status !== "pass" ? `<div class="chk-fix">Fix: ${esc(c.fix)}</div>` : "") +
+          notes + "</div></li>"
+        );
+      })
+      .join("");
+    box.hidden = false;
+    box.innerHTML =
+      `<div class="${head}">${esc(report.summary)}</div>` +
+      `<ul class="chk-list">${rows}</ul>`;
   }
 
   async function connectMstp() {
@@ -246,6 +318,7 @@
         baud: baud === "auto" ? "auto" : Number(baud),
         mac,
         max_master: maxMaster,
+        direction: $("#directionSelect").value,
       });
       const st = data.status || {};
       renderMstpStatus({ connected: true, status: st, adapter: data.adapter });
@@ -283,7 +356,8 @@
     const btn = $("#mstpBtn");
     if (!btn || btn.disabled) return;
     btn.innerHTML = connected ? icon("close") + " Disconnect" : icon("cable") + " Connect to bus";
-    ["#serialPort", "#baudSelect", "#macInput", "#maxMasterInput", "#portRefresh"].forEach((sel) => {
+    ["#serialPort", "#baudSelect", "#macInput", "#maxMasterInput", "#portRefresh",
+      "#directionSelect"].forEach((sel) => {
       const node = $(sel);
       if (node) node.disabled = !!connected;
     });
@@ -312,6 +386,7 @@
     if (adapter) hw.push(esc(adapter));
     if (st.latency_ms !== undefined && st.latency_ms !== null) hw.push(`latency ${esc(st.latency_ms)} ms`);
     if (st.echo === true) hw.push("echo on");
+    if (st.direction && st.direction.mode && st.direction.mode !== "auto") hw.push(`RTS direction (${esc(st.direction.method)})`);
     if (hw.length) rows.push(hw.join(" · "));
     if (st.in_ring) {
       const masters = (st.masters || []).length;
@@ -2902,6 +2977,7 @@ async function loadDevice(refresh) {
       serial_port: "",
       baudrate: 9600,
       parity: "N",
+      direction: "auto",
       unit: 1,
       timeout: 2,
       connected: false,
@@ -2955,6 +3031,7 @@ async function loadDevice(refresh) {
     m.serial_port = val("#modSerial", m.serial_port);
     m.baudrate = Number(val("#modBaud", m.baudrate)) || m.baudrate;
     m.parity = val("#modParity", m.parity);
+    m.direction = val("#modDirection", m.direction) || "auto";
     m.unit = Number(val("#modUnit", m.unit)) || m.unit;
     m.timeout = Number(val("#modTimeout", m.timeout)) || m.timeout;
     m.function = Number(val("#modFunction", m.function));
@@ -3014,6 +3091,11 @@ async function loadDevice(refresh) {
           '<label class="field" style="flex:0 0 92px"><span>Parity</span><select id="modParity">' +
           [["N", "8N1"], ["E", "8E1"], ["O", "8O1"]]
             .map(([p, label]) => `<option value="${p}"${p === m.parity ? " selected" : ""}>${label}</option>`)
+            .join("") +
+          "</select></label>" +
+          '<label class="field" style="flex:0 0 120px" title="How the converter switches between sending and receiving"><span>Direction</span><select id="modDirection">' +
+          DIRECTION_OPTIONS
+            .map(([d, label]) => `<option value="${d}"${d === (m.direction || "auto") ? " selected" : ""}>${label}</option>`)
             .join("") +
           "</select></label>" +
           '<label class="field grow"><span>Unit ID</span>' +
@@ -3416,6 +3498,7 @@ async function loadDevice(refresh) {
             serial_port: m.serial_port,
             baudrate: m.baudrate,
             parity: m.parity,
+            direction: m.direction || "auto",
             unit: m.unit,
             timeout: m.timeout,
           }
@@ -4048,7 +4131,8 @@ async function loadDevice(refresh) {
     ["demo", "Demo network"],
     ["serial", "Serial port"],
     ["baud", "Baud / our MAC"],
-    ["maxmaster", "Max master"],
+    ["maxmaster", "Max master / direction"],
+    ["adaptertest", "Test adapter"],
     ["mstpbtn", "Connect to bus"],
     ["scanstrip", "Scan progress"],
     ["log", "Activity log"],
@@ -4507,8 +4591,13 @@ async function loadDevice(refresh) {
       if (connected) disconnectMstp();
       else connectMstp();
     });
-    $("#portRefresh").addEventListener("click", () => loadPorts());
-    $("#serialPort").addEventListener("change", showPortHint);
+    $("#portRefresh").addEventListener("click", () => loadPorts(true));
+    $("#serialPort").addEventListener("change", () => {
+      $("#adapterReport").hidden = true;
+      showPortHint();
+    });
+    $("#baudSelect").addEventListener("change", (e) => { e.target.dataset.touched = "1"; });
+    $("#adapterTest").addEventListener("click", testAdapter);
     $$(".rail-btn").forEach((btn) =>
       btn.addEventListener("click", () => setView(btn.dataset.view))
     );

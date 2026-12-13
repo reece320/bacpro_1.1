@@ -89,23 +89,16 @@ def chip_name(vid, pid) -> Optional[str]:
 
 def describe(info) -> dict:
     """Summarise one ``serial.tools.list_ports`` entry for the UI."""
+    from .adapters import identify  # noqa: PLC0415
+
     vid = getattr(info, "vid", None)
     pid = getattr(info, "pid", None)
     manufacturer = getattr(info, "manufacturer", None) or ""
     product = getattr(info, "product", None) or ""
     description = getattr(info, "description", None) or ""
     device = getattr(info, "device", "") or ""
-    chip = chip_name(vid, pid)
-    novus = is_novus(manufacturer, product, description)
-    ftdi = vid == FTDI_VID
-    if novus:
-        adapter = "NOVUS USB-i485"
-    elif chip:
-        adapter = chip
-    elif vid is not None:
-        adapter = "USB serial"
-    else:
-        adapter = "Built-in serial port"
+    ident = identify(vid, pid, manufacturer, product, description, device,
+                     getattr(info, "serial_number", None))
     entry = {
         "device": device,
         "description": description if description and description != "n/a" else "",
@@ -115,15 +108,9 @@ def describe(info) -> dict:
         "serial_number": getattr(info, "serial_number", None),
         "manufacturer": manufacturer,
         "product": product,
-        "chip": chip,
-        "adapter": adapter,
-        "usb": vid is not None,
-        "novus": novus,
-        "ftdi": ftdi,
-        # Only FTDI parts have a host-adjustable latency timer.
-        "latency_adjustable": ftdi,
+        **ident,
     }
-    if ftdi:
+    if entry["ftdi"]:
         latency, source = read_latency_ms(device)
         entry["latency_ms"] = latency
         entry["latency_source"] = source
@@ -136,10 +123,8 @@ def describe(info) -> dict:
 
 def _label(entry: dict) -> str:
     device = entry["device"]
-    if entry["novus"]:
-        return f"{device} — NOVUS USB-i485"
-    if entry["chip"]:
-        return f"{device} — {entry['chip']}"
+    if entry.get("product") or entry.get("chip"):
+        return f"{device} — {entry['adapter']}"
     if entry["description"]:
         return f"{device} — {entry['description']}"
     return device
@@ -147,7 +132,7 @@ def _label(entry: dict) -> str:
 
 def _rank(entry: dict) -> tuple:
     """Likely RS-485 converters first: NOVUS, FTDI, other USB, built-in."""
-    if entry["novus"]:
+    if entry.get("product"):
         tier = 0
     elif entry["ftdi"]:
         tier = 1
@@ -396,7 +381,7 @@ def explain_open_error(device: str, exc: Exception) -> PortOpenError:
             return PortOpenError(
                 f"{device} is in use by another program, or was not released after "
                 "the adapter was unplugged. Close any other serial tool; if none is "
-                "open, unplug the USB-i485, wait five seconds and plug it back in.",
+                "open, unplug the converter, wait five seconds and plug it back in.",
                 kind="busy")
         return PortOpenError(
             f"Permission denied opening {device}. Add your user to the serial group "
@@ -405,14 +390,88 @@ def explain_open_error(device: str, exc: Exception) -> PortOpenError:
     return PortOpenError(f"Could not open {device}: {text}")
 
 
+DIRECTIONS = ("auto", "rts", "rts-inverted")
+
+
+class DirectionControl:
+    """Drive the RS-485 transmitter for converters without automatic direction.
+
+    Nearly every converter switches its driver on by itself while the PC
+    sends (the NOVUS USB-i485, the Carrier USB Link and most others do).  A
+    few -- bare transceiver boards, some industrial units with a DIP switch
+    set to "RTS control" -- transmit only while RTS is asserted.  For those,
+    bacpro asserts RTS for exactly the time the frame is on the wire.  Linux
+    drivers that support it do this in the kernel; elsewhere bacpro toggles
+    RTS itself, timed from the baud rate.
+    """
+
+    def __init__(self, mode: str = "auto"):
+        mode = (mode or "auto").lower()
+        if mode not in DIRECTIONS:
+            raise PortOpenError(f"Direction control must be one of {', '.join(DIRECTIONS)}")
+        self.mode = mode
+        self.method = "converter" if mode == "auto" else "manual"
+        self.tx_level = mode == "rts"
+
+    @property
+    def manual(self) -> bool:
+        return self.method == "manual"
+
+    def setup(self, ser) -> None:
+        if self.mode == "auto":
+            return
+        if sys.platform.startswith("linux"):
+            try:
+                import serial.rs485  # noqa: PLC0415
+                ser.rs485_mode = serial.rs485.RS485Settings(
+                    rts_level_for_tx=self.tx_level, rts_level_for_rx=not self.tx_level)
+                self.method = "kernel"
+                return
+            except Exception:  # noqa: BLE001 - USB serial drivers rarely support it
+                try:
+                    ser.rs485_mode = None
+                except Exception:  # noqa: BLE001
+                    pass
+        self.method = "manual"
+        try:
+            ser.rts = not self.tx_level       # receive
+        except Exception:  # noqa: BLE001
+            pass
+
+    def before_tx(self, ser) -> None:
+        if self.manual:
+            ser.rts = self.tx_level
+
+    def after_tx(self, ser, on_wire_until: float, clock=None) -> None:
+        if not self.manual:
+            return
+        import time as _time  # noqa: PLC0415
+        clock = clock or _time.perf_counter
+        if os.name != "nt":
+            try:
+                ser.flush()             # tcdrain: the driver's buffer is empty
+            except Exception:  # noqa: BLE001
+                pass
+        wait = on_wire_until - clock()
+        if wait > 0:
+            _time.sleep(wait)
+        ser.rts = not self.tx_level
+
+    def describe(self) -> dict:
+        return {"mode": self.mode, "method": self.method}
+
+
 def open_port(device: str, baudrate: int, *, parity: str = "N", stopbits: int = 1,
               bytesize: int = 8, timeout: float = 0.004, write_timeout: float = 2.0,
-              low_latency: bool = True, serial_factory=None):
+              low_latency: bool = True, serial_factory=None, direction: str = "auto"):
     """Open *device* for RS-485 use.  Returns ``(serial, info)``.
 
     ``info`` carries the adapter identification, the effective latency timer
-    and any warning the operator should see.  Raises :class:`PortOpenError`.
+    and any warning the operator should see.  The returned serial object
+    carries ``bacpro_direction``, the :class:`DirectionControl` the
+    transports call around every write.  Raises :class:`PortOpenError`.
     """
+    control = DirectionControl(direction)
     if not device:
         raise PortOpenError("Select a serial port first.", kind="not-found")
     if serial_factory is None:
@@ -447,6 +506,15 @@ def open_port(device: str, baudrate: int, *, parity: str = "N", stopbits: int = 
     except Exception as exc:  # noqa: BLE001 - SerialException, OSError, ...
         raise explain_open_error(device, exc) from exc
 
+    try:
+        control.setup(ser)
+    except Exception:  # noqa: BLE001
+        pass
+    try:
+        ser.bacpro_direction = control
+    except Exception:  # noqa: BLE001
+        pass
+
     entry = None
     try:
         entry = port_info(device)
@@ -464,23 +532,36 @@ def open_port(device: str, baudrate: int, *, parity: str = "N", stopbits: int = 
     except Exception:  # noqa: BLE001
         pass
 
+    entry = entry or {}
     info = {
         "device": device,
-        "adapter": (entry or {}).get("adapter") or "Serial port",
-        "novus": bool(entry and entry.get("novus")),
+        "adapter": entry.get("adapter") or "Serial port",
+        "family": entry.get("family"),
+        "product": entry.get("product"),
+        "novus": bool(entry.get("novus")),
+        "carrier_usb_l": bool(entry.get("carrier_usb_l")),
         "ftdi": ftdi,
-        "chip": (entry or {}).get("chip"),
-        "serial_number": (entry or {}).get("serial_number"),
-        "vid": (entry or {}).get("vid"),
-        "pid": (entry or {}).get("pid"),
+        "chip": entry.get("chip"),
+        "serial_number": entry.get("serial_number"),
+        "vid": entry.get("vid"),
+        "pid": entry.get("pid"),
+        "typical_latency_ms": entry.get("typical_latency_ms"),
+        "default_baud": entry.get("default_baud"),
+        "probe_order": entry.get("probe_order"),
+        "notes": list(entry.get("notes") or []),
         "latency_ms": latency,
         "latency_source": source,
         "latency_actions": actions,
-        "warnings": [],
+        "direction": control.describe(),
+        "warnings": list(entry.get("problems") or []),
     }
     advice = latency_advice(latency) if ftdi else None
     if advice:
         info["warnings"].append(advice)
+    if control.mode != "auto" and control.method == "manual":
+        info["notes"].append(
+            "RTS direction control is timed by bacpro from the baud rate. If replies are "
+            "garbled at high speed, set the converter to automatic direction control.")
     return ser, info
 
 
@@ -490,10 +571,13 @@ def effective_latency(info: Optional[dict]) -> float:
         return FTDI_DEFAULT_LATENCY_MS / 1000.0
     latency = info.get("latency_ms")
     if latency is None:
-        # Unknown: an FTDI part is assumed to be at its 16 ms default, and
-        # other USB bridges (CP210x, CH340) buffer for a few milliseconds.
+        # Unknown: an FTDI part is assumed to be at its 16 ms default; other
+        # chips buffer for their family's typical few milliseconds.
         if info.get("ftdi"):
             return FTDI_DEFAULT_LATENCY_MS / 1000.0
+        typical = info.get("typical_latency_ms")
+        if typical is not None:
+            return float(typical) / 1000.0
         return 0.004 if info.get("vid") is not None else 0.001
     return max(0.0, float(latency)) / 1000.0
 

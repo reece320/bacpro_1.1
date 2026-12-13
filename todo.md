@@ -1,3 +1,26 @@
+# ROUND N — every USB to RS-485 converter, Carrier / ALC USB Link, Test adapter
+
+## 1. Converter identification (bacnet/adapters.py)
+- [x] Chip families: FTDI (+ B&B / Sealevel / Elsner OEM IDs), CP210x, CH34x, PL2303,
+      Exar, Moxa, CDC; per-chip driver, latency budget, notes
+- [x] Products: NOVUS USB-i485, Carrier / ALC USB Link (USB-L: CP210x, 115200 first,
+      polarity / isolator warning, Local Access notes); counterfeit FTDI (PID 0000)
+- [x] Driver problems for converters that never show up as a port: Windows Device Manager
+      codes (28/22/10/43...), Linux sysfs (no driver bound, brltty, counterfeit)
+
+## 2. Direction control
+- [x] Direction: Automatic / RTS = send / RTS low = send; Linux kernel RS-485 mode, else
+      RTS raised per frame and released when the last bit has left (MS/TP and Modbus RTU)
+
+## 3. Test adapter (bacnet/adapter_check.py, POST /api/mstp/check, UI button)
+- [x] identify -> driver -> open -> baud rates -> latency -> line (listen) -> transmit
+      (silent line only) -> verdict with reason and fix; live-link check while connected
+- [x] No-traffic connect errors: bytes-heard (wires / ARC156) vs silence (USB Link 115200)
+
+## 4. Verification
+- [x] test_adapters.py (67 checks), added to CI; full suite green
+- [ ] Bench run with a real USB Link on an ALC Local Access port (needs hardware)
+
 # ROUND M — NOVUS USB-i485 / MS/TP data link
 
 ## 1. MS/TP data link to ASHRAE 135 clause 9

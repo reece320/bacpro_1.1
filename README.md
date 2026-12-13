@@ -1154,10 +1154,44 @@ passing, Poll For Master, Reply Postponed, and every master-node state — so a 
 converter on your laptop becomes a well-behaved MS/TP station that joins a live trunk
 without disturbing it.
 
+### Supported USB to RS-485 converters
+
+Every USB to RS-485 converter is a USB UART chip behind an RS-485 transceiver, and the chip
+decides what matters: the driver, how long received bytes are held before the PC sees them,
+and which baud rates it can generate. bacpro identifies the chip from the converter's USB
+IDs and descriptor strings, lists it by name, budgets its timing for that chip, and tells
+you what to do when it is not working.
+
+| Converter / chip | Driver | Receive latency | Notes |
+|---|---|---|---|
+| **NOVUS USB-i485** (FTDI) | FTDI VCP (Windows Update); Linux `ftdi_sio`; macOS built in | 16 ms default, set to 1 ms | Automatic direction. See below |
+| **Carrier / ALC USB Link (USB-L)** (Silicon Labs CP210x) | CP210x VCP (installed with i-Vu / WebCTRL, Windows Update or silabs.com); Linux `cp210x` | about 2 ms | Local Access port at 115200. See below |
+| Any **FTDI** converter (FT232R, FT-X, FT2232/4232, FT232H), B&B / Advantech, Sealevel, Elsner | as NOVUS | 16 ms default, set to 1 ms | Counterfeit chips (product ID 0000) are flagged |
+| **Silicon Labs CP210x** (CP2102/4/5/8, CP2102N) | as USB-L | about 2 ms | |
+| **WCH CH340 / CH341 / CH343 / CH9102** | WCH CH341SER (Windows Update); Linux `ch341` / `cdc_acm` | about 4 ms | On Ubuntu `brltty` grabs CH340s: bacpro says so |
+| **Prolific PL2303** | Prolific driver | about 2 ms | Old / counterfeit chips are refused by the current Windows driver (code 10); some round 76800 |
+| **MaxLinear / Exar XR21V14xx** | MaxLinear driver; Linux `xr_serial` | about 1 ms | |
+| **Moxa UPort** | Moxa driver | about 2 ms | Set the port to RS-485 2-wire in the Moxa utility |
+| USB CDC serial (MCP2200, ttyACM) | built in | about 1 ms | |
+| Built-in COM / ttyS ports | built in | — | Need an external RS-485 transceiver |
+
+* **A converter with no driver** never appears as a serial port at all. bacpro looks past
+  the port list at the USB bus — Windows Device Manager's problem codes, Linux sysfs — and
+  shows, above the port list, *which* converter is plugged in and what is wrong: *no driver
+  installed (code 28)*, *disabled (code 22)*, *driver refused to start (code 10 — on a
+  PL2303 the phased-out-chip message)*, *Linux has no `cp210x` driver bound (`sudo modprobe
+  cp210x`)*, *claimed by `brltty`* (`sudo apt remove brltty`), and so on.
+* **Direction control.** Almost every converter (all those above) switches its transmitter
+  on and off by itself. For the rare one that needs the PC to drive RTS, set **Direction**
+  next to Max Master to *RTS = send* or *RTS low = send*: bacpro then uses the Linux
+  kernel's RS-485 mode where the driver offers it, and otherwise raises RTS for each frame
+  and drops it the moment the last bit has left. Leave it on **Automatic** otherwise.
+* **Test adapter** (next to Connect) checks a converter end to end and gives a verdict with
+  the reason and the fix — see [Test adapter](#test-adapter).
+
 ### The NOVUS USB-i485
 
-bacpro is tested against the behaviour of the **NOVUS USB-i485**, and works the same way
-with any FTDI, CP210x or CH340 based converter.
+bacpro is tested against the behaviour of the **NOVUS USB-i485**.
 
 * **What it is.** A USB-to-RS-485 converter built on an FTDI USB UART, with *automatic
   direction control* in 2-wire (half-duplex) mode: it switches its driver on while the PC
@@ -1220,14 +1254,76 @@ bacpro also stretches its own waits by the adapter latency it detects, and repor
 Master frames it answered too late, so a slow adapter is diagnosed rather than silently
 failing.
 
+### The Carrier / ALC USB Link (USB-L)
+
+The **USB Link** (Carrier part *USB-L*, from Automated Logic) is the service cable for
+Carrier and ALC controllers: a USB to RS-485 converter on a **Silicon Labs CP210x** chip
+with a cable for the controller's **Local Access** port. bacpro recognises it by its USB
+descriptor (*Carrier / ALC USB Link (USB-L)*); a USB Link whose descriptor carries only the
+Silicon Labs defaults is listed as *Silicon Labs CP2102 / CP2104*, with a note that it may
+be a USB Link.
+
+* **Driver.** The Silicon Labs CP210x VCP driver, installed with i-Vu / WebCTRL v5 and
+  later, by Windows Update, or from silabs.com. It appears as *Silicon Labs CP210x USB to
+  UART Bridge (COMn)*. Linux: the kernel's `cp210x` driver; macOS 10.15 and later: built in.
+  CP210x chips have no latency timer to set and answer within about 2 ms.
+* **Baud.** The Local Access port runs at **115200**. Choosing the USB Link sets the baud
+  to 115200, and Auto-detect tries 115200 first on it (and on any CP210x).
+* **Connect the cable to the controller's Local Access port**, then Connect to bus (or
+  Test adapter first). The controller and anything it routes to appear in a Scan.
+* **Polarity and grounding — read this before plugging in.** Carrier warns that if the
+  laptop is earthed through its AC adapter and the controller's power is wired with the
+  opposite polarity, the USB Link *and the controller can be damaged*. Run the laptop on
+  battery, or put a USB isolator between the laptop and the USB Link.
+* **Some controllers turn the Local Access port off while their MS/TP port is
+  connected** (for example the ALC M0320 family). If the Local Access line is silent,
+  unplug the controller's MS/TP connector and cycle its power.
+* **What it cannot do.** Newer ALC / Carrier controllers (OptiFlex, TruVu, XT-LB) have an
+  Ethernet or USB service port instead of an RS-485 Local Access port: connect to those over
+  BACnet/IP. An **ARC156** trunk is ARCNET, not MS/TP, and no UART converter can read it:
+  read those devices through their router over BACnet/IP (see routed discovery). On an
+  ARC156 trunk bacpro reports *bytes arrive but none decode* and says this.
+* **On an MS/TP trunk** the USB Link works like any converter: wire it to the trunk and
+  use the trunk's baud rate.
+
+The USB Link's Local Access protocol is not published. bacpro speaks BACnet MS/TP, and the
+**Test adapter** check tells you plainly whether MS/TP frames are present on the line it
+is connected to.
+
+### Test adapter
+
+**Test adapter** checks the selected converter and reports, in order:
+
+1. **Identified** — which converter and chip it is, its driver, and known problems
+   (a counterfeit FTDI chip — product ID 0000 — fails the test).
+2. **Driver** — whether the operating system has a working driver for it; a missing port
+   is explained by the converter's Device Manager / sysfs problem.
+3. **Port opens** — or why not: in use by another program, held by Modbus RTU in bacpro,
+   permission denied (with the `dialout` fix), unplugged.
+4. **Baud rates** — that the chip accepts every MS/TP rate.
+5. **Latency** — the receive latency; an FTDI latency timer above 2 ms is flagged with the
+   Device Manager steps.
+6. **Line** — it *listens* (at every MS/TP rate, the USB Link's 115200 first, when baud is
+   Auto): valid MS/TP frames and the stations heard (pass), a share of corrupted frames
+   (warning: termination / bias), bytes that never decode (fail: swap the wires, wrong
+   baud, or an ARC156 trunk), or silence (warning, with the wiring checklist).
+7. **Transmit** — only when the line is silent, so a working trunk is never disturbed: four
+   idle bytes are sent and, if the converter echoes, the echo is compared (pass when they
+   match). Most converters do not echo; that is reported as normal.
+
+The verdict is **Working**, **Working, with warnings** or **Not working**, with the reason
+and the fix. While bacpro is connected to the bus, the test checks the live link instead:
+being admitted to the token ring proves the converter transmits and receives.
+
 ### Settings in bacpro
 
 | Setting | Recommended | Notes |
 |---|---|---|
-| **Serial port** | the USB-i485 | NOVUS / FTDI converters are listed first |
+| **Serial port** | your converter | Named converters (NOVUS, USB Link) are listed first, then every other USB converter by chip |
 | **Baud** | **Auto-detect** or the trunk's rate | Auto-detect only *listens*, at each MS/TP rate in turn, and picks the one that carries valid frames. 38400 and 76800 are the most common |
 | **Our MAC** | a free address 1 – 127 | Must be unique. An address just above an existing master is polled soonest; bacpro suggests one when it cannot join |
 | **Max Master** | **127** | The highest address bacpro polls. Must be at least bacpro's own MAC |
+| **Direction** | **Automatic** | Only for a converter that needs the PC to drive RTS |
 
 Press **Connect to bus**. bacpro then:
 
@@ -1288,6 +1384,12 @@ Who-Is. **CRC errors climbing** almost always means wiring, termination or bias.
 | *Permission denied opening /dev/ttyUSB0* | Linux: `sudo usermod -aG dialout $USER`, then log in again |
 | **Adapter lost — reconnecting** | USB cable unplugged or the converter reset; bacpro reconnects by itself |
 | Works on the bench, fails on site | Missing bias/termination, or the cable too long for the baud rate |
+| *… is plugged in but … has no driver installed* | Install the driver named in the message, unplug and replug the converter, press ⟳ |
+| *… has a driver problem (code 10)* on a PL2303 | Old or counterfeit chip refused by the current driver: use an FTDI or CP210x converter |
+| *counterfeit FTDI chip* | Product ID 0000: replace the converter |
+| *claimed by brltty* (Linux) | `sudo apt remove brltty`, then replug |
+| USB Link: *nothing has been heard* on Local Access | Baud 115200; the controller may disable Local Access while its MS/TP port is connected |
+| *bytes arrive but none decode* on an ALC trunk | It is ARC156 (ARCNET), not MS/TP: use BACnet/IP through the router |
 
 ---
 
@@ -1499,6 +1601,10 @@ test_protocol.py        31 assertions: IP discover/read/write/relinquish
 test_mstp.py            117 assertions: Annex G vectors, receiver edge cases, master node
                         on a simulated trunk (join, echo, latency, Reply Postponed, MAC
                         clash, empty trunk, wrong baud, unplug), adapter layer, server
+test_adapters.py        67 assertions: converter identification (NOVUS, USB Link, FTDI,
+                        CP210x, CH34x, PL2303, Exar, Moxa, CDC, counterfeit), driver
+                        problems (Device Manager codes, fake sysfs), RTS direction, Test
+                        adapter verdicts, /api/mstp/check and USB Link on a 115200 link
 test_bbmd.py            13 assertions: foreign-device registration, BDT/FDT, large device
 test_modbus.py          60 assertions: codec, CRC, TCP/RTU master-slave, RTU adapter + echo,
                         live pymodbus server
@@ -1518,17 +1624,18 @@ touching the UI.
 ```bash
 python test_protocol.py     # 32 passed, 0 failed
 python test_mstp.py         # 117 passed, 0 failed (about 2 minutes: real bus timing)
+python test_adapters.py     # 67 passed, 0 failed
 python test_bbmd.py         # 23 passed, 0 failed
 python test_modbus.py       # 60 passed, 0 failed
 python test_modbus_api.py   # 52 passed, 0 failed
-python test_discovery.py    # 177 passed, 0 failed
+python test_discovery.py    # 167 passed, 0 failed
 python test_inventory.py    # 70 passed, 0 failed
 python test_routing.py      # 75 passed, 0 failed
 python test_points.py       # 168 passed, 0 failed
 python test_ui.py           # 61 passed, 0 failed (needs Node; skipped without it)
 ```
 
-835 checks in total, and CI runs every file. Every test file imports `testenv` first,
+892 checks in total, and CI runs every file. Every test file imports `testenv` first,
 which points the run at its own temporary data folder (`BACPRO_DATA_DIR`) and deletes it
 at exit, so the suite never reads or writes your real inventory, settings or device cache. `test_ui.py` runs the console's Device IP
 validator under Node and checks it accepts, refuses and counts exactly what the server
@@ -1582,8 +1689,9 @@ unaffected; a web page open in the same browser cannot drive a scan or a write.
 | GET | `/api/priority` | Read a point's 16-slot priority array |
 | POST | `/api/write` | WriteProperty with priority / relinquish |
 | GET | `/api/audit` | Command log |
-| GET | `/api/mstp/ports` | Serial ports, converters first, with adapter type, latency timer and advice |
-| POST | `/api/mstp/connect` | Open the RS-485 link: `port`, `baud` (rate or `"auto"`), `mac`, `max_master`, `max_info_frames`, `join_wait` s. 400 bad settings, 409 port held by Modbus RTU, 502 open failure or no MS/TP traffic found |
+| GET | `/api/mstp/ports` | Serial ports, converters first, with converter, chip family, product, default baud, latency timer, notes and problems; `problems` lists converters with no working driver (`?refresh=1` rescans); `directions` the direction modes |
+| POST | `/api/mstp/check` | Test adapter: `port`, `baud` (rate or `"auto"`), `direction`, `transmit`. Returns `verdict` (`pass`/`warn`/`fail`), `summary`, `fix` and the `checks` list |
+| POST | `/api/mstp/connect` | Open the RS-485 link: `port`, `baud` (rate or `"auto"`), `mac`, `max_master`, `max_info_frames`, `direction` (`auto`, `rts`, `rts-inverted`), `join_wait` s. 400 bad settings, 409 port held by Modbus RTU, 502 open failure or no MS/TP traffic found |
 | POST | `/api/mstp/disconnect` | Close the link |
 | GET | `/api/mstp/status` | Link state, ring membership, join hint, warnings, stations heard, statistics |
 | POST | `/api/simulator/start` \| `/stop` | Demo network control |

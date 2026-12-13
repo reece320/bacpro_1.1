@@ -43,6 +43,7 @@ jobs:
         run: |
           python test_protocol.py
           python test_mstp.py
+          python test_adapters.py
           python test_bbmd.py
           python test_modbus.py
           python test_modbus_api.py

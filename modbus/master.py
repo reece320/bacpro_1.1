@@ -146,7 +146,7 @@ class RtuTransport(ModbusTransport):
 
     def __init__(self, port: str, baudrate: int = 9600, parity: str = "N",
                  stopbits: int = 1, bytesize: int = 8, timeout: float = 1.0,
-                 serial_factory=None):
+                 serial_factory=None, direction: str = "auto"):
         from bacnet import rs485
 
         self.port = port
@@ -169,7 +169,7 @@ class RtuTransport(ModbusTransport):
             self._serial, self.adapter = rs485.open_port(
                 port, self.baudrate, parity=self.parity, stopbits=self.stopbits,
                 bytesize=self.bytesize, timeout=0.02, write_timeout=max(1.0, timeout),
-                serial_factory=serial_factory)
+                serial_factory=serial_factory, direction=direction)
         except Exception:
             rs485.release(port, self.OWNER)
             raise
@@ -207,7 +207,13 @@ class RtuTransport(ModbusTransport):
             # Honour the silent interval before starting a new frame.
             time.sleep(getattr(self, "_frame_gap", 0.004))
             self._serial.reset_input_buffer()
+            control = getattr(self._serial, "bacpro_direction", None)
+            if control is not None:
+                control.before_tx(self._serial)
             self._serial.write(adu)
+            if control is not None and control.manual:
+                control.after_tx(self._serial, time.perf_counter() + 0.001
+                                 + len(adu) * self._char_time(), time.perf_counter)
             # No flush(): on Windows pyserial's flush() polls in 50 ms steps.
             # The read deadline below allows for the time on the wire instead.
             reply = self._receive(bytes(adu))

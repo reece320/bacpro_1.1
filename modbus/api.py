@@ -131,6 +131,7 @@ def register(app, audit=None):
                     stopbits=_int(body, "stopbits", 1),
                     bytesize=_int(body, "bytesize", 8),
                     timeout=timeout,
+                    direction=str(body.get("direction", "auto") or "auto"),
                 )
                 target = (f"{port} @ {transport.baudrate} "
                           f"{transport.bytesize}{transport.parity}{transport.stopbits}")

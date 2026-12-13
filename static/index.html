@@ -198,10 +198,27 @@
             </div>
           </div>
           <div class="sb-field" data-field="maxmaster">
-            <label class="field">
-              <span>Max Master</span>
-              <input id="maxMasterInput" type="number" min="0" max="127" value="127">
-            </label>
+            <div class="field-row">
+              <label class="field">
+                <span>Max Master</span>
+                <input id="maxMasterInput" type="number" min="0" max="127" value="127">
+              </label>
+              <label class="field" title="How the converter switches between sending and receiving. Almost every converter (NOVUS USB-i485, Carrier USB Link) is Automatic.">
+                <span>Direction</span>
+                <select id="directionSelect">
+                  <option value="auto" selected>Automatic</option>
+                  <option value="rts">RTS = send</option>
+                  <option value="rts-inverted">RTS low = send</option>
+                </select>
+              </label>
+            </div>
+          </div>
+          <div class="sb-field" data-field="adaptertest">
+            <button class="btn block" id="adapterTest" type="button"
+                    title="Identify the converter, check its driver and settings, and listen to the line">
+              <svg class="ico"><use href="#i-check"></use></svg> Test adapter
+            </button>
+            <div class="mstp-status adapter-report" id="adapterReport" hidden></div>
           </div>
           <div class="sb-field" data-field="mstpbtn">
             <button class="btn primary block" id="mstpBtn">
