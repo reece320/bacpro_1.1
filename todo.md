@@ -7,7 +7,8 @@
 - [x] tools/interop_mstp.py vs bacnet-stack bacserv (smoke run: join 4.2 s, Who-Is, reads)
 - [x] Full bacnet-stack run through the server API at 38400 (4 devices: join 3.4 s, discover 2.3 s, 40 points, read 73 ms, 0 collisions)
 - [x] BACnet error names corrected to ASHRAE 135 numbering (40 write-access-denied, 31 unknown-object, ...); harness writes to a point the device reports
-- [ ] bacnet-stack run at 9600/19200/76800/115200 (needs approval)
+- [x] bacnet-stack run at 9600/19200/38400/76800/115200: all PASS (join 0.5 s, write/read back/priority/relinquish)
+- [x] Auto MAC follows a sweep made in one token hold, and ranks by join + successor search
 - [x] test_rs485_pty.py: MS/TP + RTU through real OS serial ports (42 checks)
 
 ## 2. Modbus RTU fixes

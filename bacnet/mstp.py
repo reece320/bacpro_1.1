@@ -1975,20 +1975,33 @@ def survey_line(serial_port, max_time: float = 3.0, min_time: float = 0.4,
             "frames": frames, "octets": receiver.octets, "ended": clock()}
 
 
+T_PFM_SEARCH = T_USAGE_TIMEOUT + 0.010    # one unanswered Poll For Master, sent by us
+
+
 def choose_mac(survey: dict, max_master: int = MAX_MASTER_MAC, avoid=(),
                ready_in: float = 0.3, now: Optional[float] = None) -> dict:
-    """The free MAC the ring will poll soonest.
+    """The free MAC that gets bacpro working on the ring soonest.
 
     Clause 9.5.6.6: a master counts Npoll (50) token passes, then sweeps the
-    addresses between itself and its next station -- one Poll For Master per
-    token visit -- and starts counting again when the sweep is done.  So:
+    addresses between itself and its next station and starts counting again
+    when the sweep is done.  Most masters send one Poll For Master per token
+    visit; some (bacnet-stack among them) sweep the whole gap in one hold of
+    the token, so a short survey may hear nothing but that sweep.  So:
 
     * a sweep the survey saw in progress reaches the next addresses at the
       measured interval: bacpro takes the free address the sweep reaches
       just after bacpro can answer (*ready_in* seconds after the survey,
-      with one poll of margin);
+      with one poll of margin) -- whether or not a token was seen;
     * otherwise the next sweep starts at the address right after the
       master, within 50 rotations: bacpro takes the first free one.
+
+    Joining is only half of it.  A master that has just joined does not know
+    its next station (clause 9.5.6.5, NextStationUnknown): it polls the
+    addresses after its own, one Tusage_timeout each, until a master answers,
+    and holds the token -- the whole trunk waits -- while it does.  Joining
+    right after the highest master means polling round to the lowest, about
+    3 s on a 4-master trunk, so each candidate is ranked by the expected join
+    time plus that search.
 
     Addresses any station was heard from (slaves included) are never chosen.
     """
@@ -1999,11 +2012,31 @@ def choose_mac(survey: dict, max_master: int = MAX_MASTER_MAC, avoid=(),
     ended = survey.get("ended")
     span = MAX_MASTER_MAC + 1
     reference = now if now is not None else ended
+    known = sorted(set(survey.get("sources") or ()) | set(successor)
+                   | set(survey.get("masters") or ()) | set(polls))
+
+    def following(master):
+        """The station after *master*: the ring's, else the next one heard."""
+        if master in successor:
+            return successor[master]
+        later = [mac for mac in known if mac != master]
+        if not later:
+            return master
+        return min(later, key=lambda mac: (mac - master) % span)
+
+    def search(mac, nxt):
+        """Seconds bacpro spends finding *nxt* after joining at *mac*."""
+        silent = sum(1 for i in range(1, (nxt - mac) % span or span)
+                     if (mac + i) % span <= max_master)
+        return silent * T_PFM_SEARCH
+
     options = []
-    for master, nxt in successor.items():
-        if nxt == master:
+    for master in sorted(set(successor) | set(polls)):
+        if successor.get(master) == master:
             continue
-        gap = [(master + i) % span for i in range(1, (nxt - master) % span)]
+        nxt = following(master)
+        length = (nxt - master) % span or span
+        gap = [(master + i) % span for i in range(1, length)]
         gap = [mac for mac in gap if mac <= max_master]
         free = [mac for mac in gap if mac not in used and mac != 0]
         if not free:
@@ -2025,23 +2058,28 @@ def choose_mac(survey: dict, max_master: int = MAX_MASTER_MAC, avoid=(),
                 for position in range(index, len(gap)):
                     mac = gap[position]
                     if mac not in used and mac != 0:
-                        wait = (position - gap.index(last_dest)) * interval - elapsed
-                        options.append((max(0.0, wait), master, mac, len(gap),
+                        wait = max(0.0, (position - gap.index(last_dest)) * interval - elapsed)
+                        cost = search(mac, nxt)
+                        options.append((wait + cost, master, mac, len(gap), wait, cost,
                                         f"master {master} is polling its gap: MAC {mac} "
                                         "comes up next"))
                         break
-        expected = (N_POLL * rotation) / 2 if rotation else None
+        if master not in successor:
+            continue        # where this master's gap ends is not known
         index = gap.index(free[0])
+        expected = (N_POLL * rotation) / 2 if rotation else None
         if expected is not None and interval:
             expected += index * interval
-        options.append((expected if expected is not None else 1e9 + len(gap) + index,
-                        master, free[0], len(gap),
+        cost = search(free[0], nxt)
+        options.append(((expected + cost) if expected is not None else 1e9 + cost,
+                        master, free[0], len(gap), expected, cost,
                         f"first address master {master} polls" if index == 0 else
                         f"first free address master {master} polls"))
     if options:
-        expected, master, mac, size, reason = min(options)
+        _, master, mac, size, expected, cost, reason = min(options)
         return {"mac": mac, "after_master": master, "gap": size, "reason": reason,
-                "expected_join_s": round(expected, 1) if expected < 1e8 else None}
+                "expected_join_s": round(expected, 1) if expected is not None else None,
+                "successor_search_s": round(cost, 2)}
     # A sole master polls every address in turn; any free one will do.
     masters = sorted(set(successor) | set(survey.get("masters") or ()))
     for mac in ([(masters[0] + 1) % span] if masters else []) + list(range(1, max_master + 1)):

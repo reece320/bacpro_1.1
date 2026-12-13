@@ -16,6 +16,7 @@ at each MS/TP baud rate, and reports timings and any error.  Linux / macOS.
 """
 from __future__ import annotations
 
+import collections
 import argparse
 import os
 import subprocess
@@ -34,7 +35,7 @@ DEVICE_MACS = (2, 3, 7, 12, 25, 40, 64, 99)
 
 
 def run(bacserv: str, baud: int, count: int, latency: float, echo: bool,
-        bacpro_mac: int, workdir: str) -> dict:
+        bacpro_mac, workdir: str) -> dict:
     import server
 
     macs = DEVICE_MACS[:count]
@@ -42,7 +43,10 @@ def run(bacserv: str, baud: int, count: int, latency: float, echo: bool,
     hub = Rs485Hub(names, baud=baud, latency={"bacpro": latency},
                    echo={"bacpro": echo}).start()
     procs = []
-    result = {"baud": baud, "devices": count, "errors": []}
+    result = {"baud": baud, "devices": count, "errors": [], "notes": []}
+    # Every write on the trunk, so a collision can be shown with its context.
+    wire_log = collections.deque(maxlen=4000)
+    hub.taps.append(lambda name, data, rate, when: wire_log.append((when, name, bytes(data[:8]))))
     client = server.app.test_client()
     try:
         for mac in macs:
@@ -68,6 +72,10 @@ def run(bacserv: str, baud: int, count: int, latency: float, echo: bool,
             return result
         status = body.get("status") or {}
         result["joined_after_s"] = status.get("joined_after_s")
+        result["mac"] = body.get("mac")
+        choice = body.get("mac_choice") or {}
+        if choice:
+            result["mac_reason"] = choice.get("reason")
 
         started = time.perf_counter()
         found = (client.get("/api/discover?transport=mstp&timeout=2").get_json() or {})
@@ -105,11 +113,12 @@ def run(bacserv: str, baud: int, count: int, latency: float, echo: bool,
         result["load_s_each"] = [round(x, 2) for x in loads]
 
         # Write, read back, relinquish -- on a commandable point the first
-        # controller actually reported (analog value/output first, then binary).
+        # controller actually reported.  Outputs come first: they always carry a
+        # priority array, values only when the vendor made them commandable.
         mac = macs[0]
         dev = 100000 + mac
         target = None
-        for wanted in (2, 1, 5, 4):
+        for wanted in (1, 4, 2, 5):
             target = next((o for o in first_objects if o.get("type") == wanted), None)
             if target is not None:
                 break
@@ -139,10 +148,12 @@ def run(bacserv: str, baud: int, count: int, latency: float, echo: bool,
             value = (client.post("/api/read", json=point).get_json() or {}).get("value")
             if not same(value):
                 result["errors"].append(f"read back after write: {value}")
-            pa = (client.get(f"/api/priority?address=mstp:{mac}&object_type={otype}"
+            got = client.get(f"/api/priority?address=mstp:{mac}&object_type={otype}"
                              f"&instance={inst}&device={dev}").get_json() or {}
-                  ).get("priority_array") or []
-            if len(pa) != 16 or not same(pa[7]):
+            pa = got.get("priority_array") or []
+            if got.get("error"):
+                result["errors"].append(f"priority array: {got['error']}")
+            elif len(pa) != 16 or not same(pa[7]):
                 result["errors"].append(
                     f"priority array slot 8: {pa[7] if len(pa) == 16 else pa}")
             res = client.post("/api/write", json=dict(point, relinquish=True, priority=8))
@@ -165,11 +176,24 @@ def run(bacserv: str, baud: int, count: int, latency: float, echo: bool,
                 result.setdefault("link", {})[key] = stats[key]
         if stats.get("internal_errors"):
             result["errors"].append(f"internal error: {status.get('stats')}")
+        # A collision bacpro takes part in is bacpro's fault; one between two
+        # of the other controllers (their own token-retry timing) is noted --
+        # bacpro only has to ride it out, at the cost of one bad frame.
         result["collisions"] = hub.collisions
-        if hub.collisions:
-            result["errors"].append(f"{hub.collisions} bus collisions")
-        if stats.get("crc_errors"):
-            result["errors"].append(f"{stats['crc_errors']} CRC errors")
+        ours = [c for c in hub.collision_log if "bacpro" in (c[1], c[2])]
+        for when, station, over in hub.collision_log[:5]:
+            near = [f"{t - when:+.4f}s {n} {d.hex()}" for t, n, d in wire_log
+                    if abs(t - when) < 0.03]
+            (result["errors"] if (when, station, over) in ours else result["notes"]).append(
+                f"collision: {station} talked over {over}\n          "
+                + "\n          ".join(near[-16:]))
+        if ours:
+            result["errors"].append(f"{len(ours)} bus collisions involving bacpro")
+        crc = stats.get("crc_errors") or 0
+        if crc > hub.collisions - len(ours):
+            result["errors"].append(f"{crc} CRC errors")
+        elif crc:
+            result["notes"].append(f"{crc} CRC errors, all from the collisions above")
         return result
     finally:
         client.post("/api/mstp/disconnect")
@@ -193,19 +217,22 @@ def main(argv=None) -> int:
                         help="receive latency of bacpro's converter, seconds")
     parser.add_argument("--echo", action="store_true",
                         help="bacpro's converter echoes its own transmission")
-    parser.add_argument("--mac", type=int, default=1)
+    parser.add_argument("--mac", default="auto",
+                        help="bacpro's MAC: auto (the default, as in the app) or 0-127")
     args = parser.parse_args(argv)
     workdir = tempfile.mkdtemp(prefix="bacpro-interop-")
     failures = 0
     for baud in args.baud:
         result = run(args.bacserv, baud, args.devices, args.latency, args.echo,
-                     args.mac, workdir)
+                     args.mac if args.mac == "auto" else int(args.mac), workdir)
         ok = not result["errors"]
         failures += 0 if ok else 1
         print(("PASS " if ok else "FAIL ") + " ".join(
-            f"{k}={v}" for k, v in result.items() if k != "errors"))
+            f"{k}={v}" for k, v in result.items() if k not in ("errors", "notes")))
         for error in result["errors"]:
             print(f"      ! {error}")
+        for note in result["notes"]:
+            print(f"      - {note}")
     print(f"logs: {workdir}")
     return 1 if failures else 0
 

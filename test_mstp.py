@@ -743,6 +743,19 @@ def test_auto_mac():
     pick = choose_mac({"sources": {3, 5, 9}, "next": {3: 5, 5: 9, 9: 3}, "rotation": 0.01,
                        "ended": 1.0})
     check("small gap preferred", pick["mac"] == 4, pick)
+    four = {"sources": {2, 3, 7, 12}, "next": {2: 3, 3: 7, 7: 12, 12: 2},
+            "rotation": 0.07, "ended": 10.0, "polls": {}}
+    pick = choose_mac(four)
+    check("a gap between masters beats the one after the highest master "
+          "(no 3 s successor search holding the token)",
+          pick["mac"] == 4 and pick["successor_search_s"] < 0.2, pick)
+    # bacnet-stack sweeps its whole gap in one token hold: a survey hears
+    # nothing but master 12 polling, 150 ms a poll, and no token at all.
+    polls = {12: [(d, 7.0 + (d - 99) * 0.15) for d in range(99, 119)]}
+    pick = choose_mac({"sources": {12}, "next": {}, "masters": [12], "rotation": None,
+                       "ended": 7.0 + 19 * 0.15 + 0.05, "polls": polls}, ready_in=0.45)
+    check("sweep in one token hold, no token heard: join just ahead of the sweep",
+          120 <= pick["mac"] <= 125 and pick["expected_join_s"] < 1.0, pick)
     pick = choose_mac({"sources": set(), "next": {}})
     check("silent line: bacpro will start the ring", pick["mac"] == 1, pick)
     full = choose_mac({"sources": set(range(0, 128)), "next": {1: 2}}, max_master=127)

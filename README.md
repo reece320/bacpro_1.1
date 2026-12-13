@@ -1349,6 +1349,19 @@ heard from, slaves included, and never above Max Master. The status shows which 
 chosen and why, and the expected join time. On a simulated trunk of controllers at 1, 2,
 3 bacpro joins in 0.8 s with auto, against 3 -- 6 s with MAC 4 or 60 typed in.
 
+Some masters (bacnet-stack among them) sweep their whole gap in **one** hold of the token
+rather than one poll per visit, so a few seconds of listening may hear nothing but that
+sweep and no token at all. auto still follows the sweep and takes the address just ahead
+of it.
+
+Joining is only half the cost. A master that has just joined does not know its next
+station: it polls the addresses after its own, one by one, until a master answers (clause
+9.5.6.5), and holds the token while it does, so the whole trunk waits. Joining right after
+the highest master means polling all the way round to the lowest, about 3 s with 4
+controllers. auto ranks every candidate by expected join time **plus** this search, so on a
+trunk of 2, 3, 7, 12 it takes 4 (3 polls to find 7), not 13 (117 polls to find 2).
+Against four bacnet-stack controllers bacpro joined in 0.5 s at 9600 -- 76800 baud.
+
 Then run a **Scan** exactly as with IP. MS/TP requests carry at most 480 octets and never
 ask for segmented replies, as clause 9 requires.
 
@@ -1628,7 +1641,7 @@ static/
 tools/make_icon.py      Generates assets/icon.png + icon.ico
 installer/bacpro.iss    Inno Setup script (optional Windows installer)
 test_protocol.py        35 assertions: IP discover/read/write/relinquish, error codes
-test_mstp.py            142 assertions: Annex G vectors, receiver edge cases, master node
+test_mstp.py            144 assertions: Annex G vectors, receiver edge cases, master node
                         on a simulated trunk (join, echo, latency, Reply Postponed, MAC
                         clash, empty trunk, wrong baud, unplug), adapter layer, server
 test_adapters.py        67 assertions: converter identification (NOVUS, USB Link, FTDI,
@@ -1673,13 +1686,16 @@ termios, tty buffering), on Linux or macOS:
 * `tools/interop_mstp.py --bacserv <path>` runs the open-source bacnet-stack server
   (`make BACDL=mstp server`) as third-party MS/TP controllers and drives connect with
   auto-baud, join, scan, point loads, write / priority array / relinquish at every MS/TP
-  baud rate.
+  baud rate. Passes with 4 controllers at 9600, 19200, 38400, 76800 and 115200: bacpro
+  joins in 0.5 s (2.7 s at 115200), finds all 4, loads 40 points with every value and
+  name, and commands an analog output at priority 8. Collisions between two of the other
+  controllers are listed as notes; one that involves bacpro fails the run.
 
 ### Tests
 
 ```bash
 python test_protocol.py     # 36 passed, 0 failed
-python test_mstp.py         # 142 passed, 0 failed (about 2 minutes: real bus timing)
+python test_mstp.py         # 144 passed, 0 failed (about 2 minutes: real bus timing)
 python test_adapters.py     # 67 passed, 0 failed
 python test_rs485_pty.py    # 42 passed, 0 failed (Linux / macOS; skipped on Windows)
 python test_bbmd.py         # 23 passed, 0 failed
@@ -1692,7 +1708,7 @@ python test_points.py       # 168 passed, 0 failed
 python test_ui.py           # 61 passed, 0 failed (needs Node; skipped without it)
 ```
 
-984 checks in total, and CI runs every file. Every test file imports `testenv` first,
+986 checks in total, and CI runs every file. Every test file imports `testenv` first,
 which points the run at its own temporary data folder (`BACPRO_DATA_DIR`) and deletes it
 at exit, so the suite never reads or writes your real inventory, settings or device cache. `test_ui.py` runs the console's Device IP
 validator under Node and checks it accepts, refuses and counts exactly what the server
