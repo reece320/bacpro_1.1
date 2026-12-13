@@ -1628,7 +1628,7 @@ static/
 tools/make_icon.py      Generates assets/icon.png + icon.ico
 installer/bacpro.iss    Inno Setup script (optional Windows installer)
 test_protocol.py        31 assertions: IP discover/read/write/relinquish
-test_mstp.py            117 assertions: Annex G vectors, receiver edge cases, master node
+test_mstp.py            142 assertions: Annex G vectors, receiver edge cases, master node
                         on a simulated trunk (join, echo, latency, Reply Postponed, MAC
                         clash, empty trunk, wrong baud, unplug), adapter layer, server
 test_adapters.py        67 assertions: converter identification (NOVUS, USB Link, FTDI,
@@ -1679,10 +1679,11 @@ termios, tty buffering), on Linux or macOS:
 
 ```bash
 python test_protocol.py     # 32 passed, 0 failed
-python test_mstp.py         # 117 passed, 0 failed (about 2 minutes: real bus timing)
+python test_mstp.py         # 142 passed, 0 failed (about 2 minutes: real bus timing)
 python test_adapters.py     # 67 passed, 0 failed
+python test_rs485_pty.py    # 42 passed, 0 failed (Linux / macOS; skipped on Windows)
 python test_bbmd.py         # 23 passed, 0 failed
-python test_modbus.py       # 60 passed, 0 failed
+python test_modbus.py       # 81 passed, 0 failed (72 without pymodbus installed)
 python test_modbus_api.py   # 52 passed, 0 failed
 python test_discovery.py    # 167 passed, 0 failed
 python test_inventory.py    # 70 passed, 0 failed
@@ -1691,7 +1692,7 @@ python test_points.py       # 168 passed, 0 failed
 python test_ui.py           # 61 passed, 0 failed (needs Node; skipped without it)
 ```
 
-892 checks in total, and CI runs every file. Every test file imports `testenv` first,
+980 checks in total, and CI runs every file. Every test file imports `testenv` first,
 which points the run at its own temporary data folder (`BACPRO_DATA_DIR`) and deletes it
 at exit, so the suite never reads or writes your real inventory, settings or device cache. `test_ui.py` runs the console's Device IP
 validator under Node and checks it accepts, refuses and counts exactly what the server
