@@ -3157,7 +3157,9 @@ def api_diagnose():
         report = ip_client.diagnose(address, instance)
     except Exception as exc:  # noqa: BLE001
         return jsonify({"error": str(exc)}), 502
-    report["detail"] = _unreachable_detail(address)
+    # The explanation of an unreachable device is only true when nothing
+    # answered: a healthy controller must not read "ignored every read".
+    report["detail"] = None if report.get("working") else _unreachable_detail(address)
     return jsonify(report)
 
 

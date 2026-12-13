@@ -427,6 +427,101 @@ def test_pymodbus_server():
         master.close()
 
 
+def test_gateway_exceptions():
+    """A unit sweep reads exception codes as meaning (README, Modbus discovery):
+    0x0B absent, 0x0A gateway fault worth showing, 0x06 busy but present.
+    Unit ids no slave answers for stay silent."""
+    print("== sweep: gateway and busy exceptions ==")
+    slave = ModbusTcpSlave("127.0.0.1", 5073, units=[1, 10, 11, 12])
+    real = slave._dispatch
+    codes = {10: 0x0B, 11: 0x0A, 12: 0x06}
+
+    def gateway(unit, function, pdu):
+        if unit in codes:
+            raise mc.ModbusException(function, codes[unit])
+        return real(unit, function, pdu)
+
+    slave._dispatch = gateway
+    slave.start()
+    time.sleep(0.2)
+    master = ModbusMaster(TcpTransport("127.0.0.1", 5073, timeout=1.0))
+    try:
+        rows = {r["unit"]: r for r in master.scan(units=[1, 2, 10, 11, 12], timeout=0.3)}
+        check("a healthy unit is online", rows[1]["online"] and rows[1]["status"] == "online",
+              rows[1])
+        check("an unknown unit id stays silent (no reply, absent)",
+              not rows[2]["online"] and rows[2]["response"] == "timeout", rows[2])
+        check("0x0B gateway target failed to respond: the unit is absent",
+              not rows[10]["online"] and rows[10]["status"] == "absent", rows[10])
+        check("0x0A gateway path unavailable: shown as a gateway fault",
+              rows[11]["online"] and rows[11]["status"] == "gateway-fault"
+              and rows[11]["code"] == 0x0A, rows[11])
+        check("0x06 slave busy: present, not written off",
+              rows[12]["online"] and rows[12]["status"] == "busy" and rows[12]["code"] == 0x06,
+              rows[12])
+        try:
+            master.read(mc.FC_READ_HOLDING_REGISTERS, 0, 1, unit=11)
+            check("a read through a faulted gateway raises", False)
+        except mc.ModbusException as exc:
+            check("a read through a faulted gateway names the exception",
+                  exc.code == 0x0A and "gateway path unavailable" in str(exc), str(exc))
+    finally:
+        master.close()
+        slave.stop()
+
+
+def test_traffic_merge_is_thread_safe():
+    """A unit sweep folds frames in from 32 probe threads at once.
+
+    Regression: _merge_traffic read, cleared and refilled the log with no
+    lock, so concurrent merges overwrote each other and a 247-unit sweep
+    left only a few dozen frames in the Traffic panel.
+    """
+    print("\n== Traffic log under concurrent merges ==")
+    master = ModbusMaster(TcpTransport("127.0.0.1", 9, timeout=0.1))
+    base = time.time()
+    batches = [[{"t": base + i * 0.001 + j * 0.0001, "unit": i, "seq": j}
+                for j in range(3)] for i in range(64)]
+    # Switch threads very often so an unguarded read/clear/refill is caught.
+    old_interval = sys.getswitchinterval()
+    sys.setswitchinterval(1e-6)
+    try:
+        lost = _merge_race_round(master, batches)
+    finally:
+        sys.setswitchinterval(old_interval)
+    traffic = master.recent_traffic(500)
+    check("no frames lost when 64 threads merge 192 frames", not lost and
+          len(traffic) == 192, len(traffic))
+    stamps = [e["t"] for e in traffic]
+    check("merged log is in time order", stamps == sorted(stamps))
+    master._merge_traffic([{"t": base + 10 + k} for k in range(300)])
+    traffic = master.recent_traffic(500)
+    check("log is capped at TRAFFIC_MAX, keeping the newest",
+          len(traffic) == ModbusMaster.TRAFFIC_MAX
+          and traffic[-1]["t"] == base + 10 + 299, len(traffic))
+
+
+def _merge_race_round(master, batches):
+    import threading
+    for _ in range(20):
+        master.clear_traffic()
+        gate = threading.Barrier(len(batches))
+
+        def merge(batch):
+            gate.wait()
+            for entry in batch:
+                master._merge_traffic([entry])
+
+        threads = [threading.Thread(target=merge, args=(b,)) for b in batches]
+        for t in threads:
+            t.start()
+        for t in threads:
+            t.join()
+        if len(master.recent_traffic(500)) != 192:
+            return True
+    return False
+
+
 def main():
     started = time.time()
     test_codec()
@@ -436,6 +531,8 @@ def main():
     test_rtu_adapter()
     test_rtu_speed_and_framing()
     test_pymodbus_server()
+    test_gateway_exceptions()
+    test_traffic_merge_is_thread_safe()
     elapsed = time.time() - started
     print(f"\n{PASS} passed, {FAIL} failed  ({elapsed:.1f}s)")
     if FAILURES:

@@ -441,6 +441,10 @@ class ModbusMaster:
         self._transaction = 0
         self._lock = threading.Lock()
         self._exchange_lock = threading.Lock()   # one transaction at a time
+        # Guards self.traffic.  A unit sweep folds frames in from 32 probe
+        # threads at once; without this the read/clear/refill in
+        # _merge_traffic lets the last thread overwrite the others' frames.
+        self._traffic_lock = threading.Lock()
 
     # ------------------------------------------------------------------
     # Low level
@@ -522,7 +526,7 @@ class ModbusMaster:
     def _record(self, request: bytes, response: bytes, unit: int,
                 pdu: bytes, started: float, error) -> None:
         try:
-            self.traffic.append({
+            entry = {
                 # Wall-clock stamp plus a fractional sort key.  A unit sweep
                 # answers out of order because the probes run in parallel, so
                 # the panel needs a key it can re-sort on when the frames from
@@ -535,16 +539,20 @@ class ModbusMaster:
                 "response": response.hex(" ").upper() if response else "",
                 "ms": round((time.perf_counter() - started) * 1000, 1),
                 "error": error,
-            })
+            }
+            with self._traffic_lock:
+                self.traffic.append(entry)
         except Exception:  # noqa: BLE001 - logging must never break a read
             pass
 
     def recent_traffic(self, limit: int = 60) -> list:
-        items = list(self.traffic)
+        with self._traffic_lock:
+            items = list(self.traffic)
         return items[-max(1, int(limit)):]
 
     def clear_traffic(self) -> None:
-        self.traffic.clear()
+        with self._traffic_lock:
+            self.traffic.clear()
 
     def _merge_traffic(self, entries) -> None:
         """Fold frames from a throwaway probe connection into this log.
@@ -556,11 +564,11 @@ class ModbusMaster:
         """
         if not entries:
             return
-        merged = list(self.traffic) + list(entries)
-        merged.sort(key=lambda item: item.get("t", 0.0))
-        self.traffic.clear()
-        for item in merged[-self.TRAFFIC_MAX:]:
-            self.traffic.append(item)
+        with self._traffic_lock:
+            merged = list(self.traffic) + list(entries)
+            merged.sort(key=lambda item: item.get("t", 0.0))
+            self.traffic.clear()
+            self.traffic.extend(merged[-self.TRAFFIC_MAX:])
 
     # ------------------------------------------------------------------
     # Reads

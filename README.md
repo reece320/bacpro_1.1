@@ -1678,28 +1678,48 @@ static/
 
 tools/make_icon.py      Generates assets/icon.png + icon.ico
 installer/bacpro.iss    Inno Setup script (optional Windows installer)
-test_protocol.py        35 assertions: IP discover/read/write/relinquish, error codes
-test_mstp.py            145 assertions: Annex G vectors, receiver edge cases, master node
+testenv.py              Imported first by every test: private data folder, loopback-only
+                        network guard (drops any packet for a real network and reports
+                        it), and skip() that fails under BACPRO_REQUIRE_ORACLES=1
+test_protocol.py        IP discover/read/write/relinquish, error codes
+test_mstp.py            Annex G vectors, receiver edge cases, master node
                         on a simulated trunk (join, echo, latency, Reply Postponed, MAC
                         clash, empty trunk, wrong baud, unplug), adapter layer, server
-test_adapters.py        85 assertions: converter identification (NOVUS, USB Link, FTDI,
+test_adapters.py        Converter identification (NOVUS, USB Link, FTDI,
                         CP210x, CH34x, PL2303, Exar, Moxa, CDC, counterfeit), driver
                         problems (Device Manager codes, FTDI "Load VCP" off, WinUSB /
                         Zadig, fake sysfs), Windows and Linux driver errors in words, RTS
                         direction at open, Test adapter verdicts, /api/mstp/check and
                         USB Link on a 115200 link
-test_bbmd.py            13 assertions: foreign-device registration, BDT/FDT, large device
-test_modbus.py          60 assertions: codec, CRC, TCP/RTU master-slave, RTU adapter + echo,
-                        live pymodbus server
-test_modbus_api.py      52 assertions: Modbus HTTP API end to end, RTU connect
-test_discovery.py       73 assertions: device-instance ranges, socket layout, live scan,
-                        host-machine port busy, demo isolation, localised ipconfig
+test_bbmd.py            Foreign-device registration, renewal, renewal failure, unregister
+                        (Delete-FDT-Entry), expiry, BDT/FDT, the BBMD API, large device
+test_modbus.py          Codec, CRC, TCP/RTU master-slave, RTU adapter + echo, gateway
+                        exceptions 0x0A/0x0B, thread-safe traffic log, live pymodbus server
+test_modbus_api.py      Modbus HTTP API end to end, RTU connect
+test_discovery.py       Device-instance ranges, socket layout, live scan, host-machine
+                        port busy, demo isolation, localised ipconfig, bacpypes3 interop
+test_inventory.py       Identity registry, two-phase scan job, save retry
+test_routing.py         Routed devices (DNET/DADR), ghost routers, routed segmentation
+test_points.py          All nine point types, speed guarantees, awkward controllers
+test_api.py             Every HTTP route: scan job, read, writes at priorities 1-16,
+                        relinquish, audit, settings, cache, diagnose, request guard
+test_scale.py           250 controllers at 50 ms latency, 50 back-to-back scans with no
+                        leaked threads or sockets, a 247-unit Modbus TCP sweep
+test_run.py             The launcher: headless, single instance, a foreign program on the
+                        port, window close, idle timeout, unbindable port, log rotation
+test_ui.py              Console Device IP validator vs. server parser (Node), event
+                        handlers all defined, version strings agree
+test_browser.py         The console end to end in Chromium (drives tools/ui_e2e.js):
+                        scan, routing, history, drawer, writes, 20,000-point virtual
+                        table, offline device, ghost router, BBMD, every rail view
+tools/ui_e2e.js         The Playwright script test_browser.py runs
+tools/smoke_exe.py      Smoke test of a built bacpro.exe: demo scan, load, write, read
+                        back, relinquish, log file (run by CI after PyInstaller)
 test_rs485_pty.py       MS/TP and Modbus RTU through real OS serial ports (pseudo-terminals
                         joined by tools/rs485_hub.py): auto-baud, join, scan, load, write,
                         16 ms converter latency, wrong baud, Find line settings (8E1,
                         listening to a BMS master, echo), unplug and replug of the
                         converter for MS/TP and RTU; Linux / macOS only
-test_ui.py              Console Device IP validator vs. server parser, run under Node
 tools/rs485_hub.py      A virtual RS-485 trunk of pseudo-terminals, for interop testing
 tools/interop_mstp.py   bacpro against the open-source bacnet-stack MS/TP server
 tools/interop_modbus_rtu.py  bacpro's RTU master against pymodbus RTU slaves
@@ -1742,23 +1762,34 @@ termios, tty buffering), on Linux or macOS:
 ### Tests
 
 ```bash
+pip install -r requirements-dev.txt   # bacpypes3 + pymodbus: the independent oracles
 python test_protocol.py     # 36 passed, 0 failed
 python test_mstp.py         # 145 passed, 0 failed (about 2 minutes: real bus timing)
 python test_adapters.py     # 85 passed, 0 failed
 python test_rs485_pty.py    # 64 passed, 0 failed (Linux / macOS; skipped on Windows)
-python test_bbmd.py         # 23 passed, 0 failed
-python test_modbus.py       # 81 passed, 0 failed (72 without pymodbus installed)
+python test_bbmd.py         # 49 passed, 0 failed
+python test_modbus.py       # 90 passed, 0 failed
 python test_modbus_api.py   # 52 passed, 0 failed
-python test_discovery.py    # 167 passed, 0 failed
-python test_inventory.py    # 70 passed, 0 failed
-python test_routing.py      # 75 passed, 0 failed
+python test_discovery.py    # 177 passed, 0 failed
+python test_inventory.py    # 74 passed, 0 failed
+python test_routing.py      # 78 passed, 0 failed
 python test_points.py       # 168 passed, 0 failed
-python test_ui.py           # 61 passed, 0 failed (needs Node; skipped without it)
+python test_ui.py           # 68 passed, 0 failed (the Node checks need Node)
+python test_api.py          # 74 passed, 0 failed
+python test_scale.py        # 20 passed, 0 failed
+python test_run.py          # 23 passed, 0 failed (Linux / macOS; skipped on Windows)
+python test_browser.py      # 46 passed, 0 failed (needs Node + Playwright; about 2 minutes)
 ```
 
-1027 checks in total, and CI runs every file. Every test file imports `testenv` first,
+1249 checks in total with the oracles installed, and CI runs every file with
+`BACPRO_REQUIRE_ORACLES=1`, so a missing bacpypes3 or pymodbus fails the build instead of
+skipping checks. Without them installed, those checks print SKIP and the counts above are
+lower. Every test file imports `testenv` first,
 which points the run at its own temporary data folder (`BACPRO_DATA_DIR`) and deletes it
-at exit, so the suite never reads or writes your real inventory, settings or device cache. `test_ui.py` runs the console's Device IP
+at exit, so the suite never reads or writes your real inventory, settings or device cache. It also
+installs a network guard: any packet addressed off this machine (a Who-Is broadcast, a write,
+a BBMD registration) is dropped and listed at exit, so the suite cannot touch a real site.
+`test_ui.py` runs the console's Device IP
 validator under Node and checks it accepts, refuses and counts exactly what the server
 does, so the hint can never promise a scan the server will not run. `test_points.py` covers all nine standard point types end to end and
 asserts the speed guarantees directly: a 3,000-object device must load in under ten
@@ -1849,7 +1880,8 @@ Device Instance is non-zero.
 
 **"Address in use" on launch**
 Another program holds UDP 47808 or TCP 5001. Close other BACnet tools, or start bacpro with
-`--port 5002`.
+`--port 5002`. If another program holds TCP 5001, bacpro says "TCP port 5001 is used by
+another program" and exits instead of opening a window onto that program's page.
 
 **Values don't update**
 Live polling is on by default; check the **LIVE** pill in the points toolbar. If a device is

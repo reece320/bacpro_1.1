@@ -4483,6 +4483,13 @@ async function loadDevice(refresh) {
   }
 
   /* ------------------------------------------------------------------- csv */
+  // The rows the point table is showing: same filter chips, type filter,
+  // search and sort.  Exports use this, so "CSV" is the table on screen.
+  function tablePoints() {
+    const points = ((state.data && state.data.objects) || []).filter((o) => o.type !== 8);
+    return sortRows(filteredPoints(points));
+  }
+
   function exportCsv() {
     if (!state.data) return;
     const name = state.selected ? state.selected.device.name.replace(/[^\w-]+/g, "_") : "device";
@@ -4493,7 +4500,7 @@ async function loadDevice(refresh) {
               address: state.selected.address }
           : null,
         exported: new Date().toISOString(),
-        objects: (state.data.objects || []).map((o) => ({
+        objects: tablePoints().map((o) => ({
           type: o.type, type_name: o.type_name, instance: o.instance,
           name: o.name, description: o.description || "",
           present_value: o.present_value, display: o.present_value_display,
@@ -4511,7 +4518,7 @@ async function loadDevice(refresh) {
       return;
     }
     const rows = [["type", "instance", "name", "description", "present_value", "units", "status"]];
-    (state.data.objects || []).forEach((o) => {
+    tablePoints().forEach((o) => {
       rows.push([
         o.type_name,
         o.instance,
@@ -4687,11 +4694,8 @@ async function loadDevice(refresh) {
       })
     );
     document.addEventListener("keydown", (event) => {
-      if (event.key === "Escape") {
-        const shell = $(".shell");
-        if (shell && shell.classList.contains("sb-mobile-open")) setSidebarSheet(false);
-        else closeDrawer();
-      }
+      // Escape is handled once, in boot(): two handlers each took a step, so
+      // one press closed the drawer *and* left the controller.
       if (event.key === "Enter" && !event.isComposing &&
           (event.target.id === "targetsInput" ||
            event.target.id === "instanceInput")) discover();
@@ -4756,8 +4760,12 @@ async function loadDevice(refresh) {
       }
       if (state.selected) backToSummary(false);
     });
+    // Escape steps back exactly one level: the mobile sidebar sheet, then
+    // the point drawer, then the open controller.
     document.addEventListener("keydown", (event) => {
       if (event.key !== "Escape") return;
+      const shell = $(".shell");
+      if (shell && shell.classList.contains("sb-mobile-open")) { setSidebarSheet(false); return; }
       const drawer = $("#drawer");
       if (drawer && !drawer.hidden) { closeDrawer(); return; }
       if (state.selected && state.view === "devices") backToSummary();
