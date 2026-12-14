@@ -1056,11 +1056,23 @@ class BacnetClient:
         # trusting: trying it first means a write costs one round trip instead
         # of walking the whole ladder.  It stays first only for a few minutes,
         # so a device that moves is re-learned rather than stuck.
+        snet, sadr = route.get("snet"), route.get("sadr")
+        via = route.get("via")
+        # Behind a router the IP is the *router's*.  A request without
+        # DNET/DADR is answered by the router as itself -- and a router that is
+        # also a controller owns objects with the same identifiers (AO 1, AV 1)
+        # as the devices behind it.  Falling back to a plain unicast once the
+        # routed rung timed out wrote the router's own AO 1 and reported
+        # success.  A routed device is therefore only ever addressed with its
+        # DNET/DADR (ASHRAE 135 6.2.2), and a non-routed rung is never pinned.
+        behind_router = snet is not None and bool(sadr) and not via
+
         pinned = False
         winner = route.get("winner")
         if winner and time.time() - winner.get("at", 0) < 300:
-            add(winner.get("sock"), tuple(winner["dest"]), dict(winner["kwargs"]))
-            pinned = bool(plan)
+            if not behind_router or (winner.get("kwargs") or {}).get("dnet") is not None:
+                add(winner.get("sock"), tuple(winner["dest"]), dict(winner["kwargs"]))
+                pinned = bool(plan)
 
         # Prefer the socket that heard the device.
         preferred = None
@@ -1071,9 +1083,6 @@ class BacnetClient:
                     break
         recv = next((e for e in self.socks if e.get("role") == "recv"), None)
         base = preferred or (recv["sock"] if recv else self.sock)
-
-        snet, sadr = route.get("snet"), route.get("sadr")
-        via = route.get("via")
 
         if via:
             # Behind a BBMD: address the device, send to the BBMD.
@@ -1086,6 +1095,8 @@ class BacnetClient:
             add(base, (host, port), {"dnet": snet, "dadr": sadr, "snet": 0})
             add(base, (host, port), {"dnet": snet, "dadr": sadr, "snet": 0,
                                      "hop": 1})
+        if behind_router:
+            return plan, pinned
 
         add(base, (host, port), {})
         if port != DEFAULT_PORT:

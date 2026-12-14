@@ -377,3 +377,49 @@ def test_units_match_bacpypes3():
            if isinstance(v, int) and not k.startswith("_")}
     missing = [c for c in ref if c not in UNITS]
     assert len(missing) < 5, missing[:10]
+
+
+class SlowDownstreamRouter(BacnetSimulator):
+    """A router whose downstream segment stops answering, while the router
+    itself is also a controller that happens to own an AO 1 -- the common
+    supervisory-controller-with-a-field-bus layout."""
+
+    def __init__(self, *a, **kw):
+        super().__init__(*a, router_net=100, **kw)
+        local = self.devices[1001]
+        clone = dict(next(p for p in local["points"] if p["type"] == 1))
+        clone.update(instance=1, name="ROUTER LOCAL AO 1", prio=[None] * 16)
+        local["points"].append(clone)
+        self.drop_routed = False
+
+    def _handle_write_property(self, apdu, addr, route=None):
+        if self.drop_routed and self._routed(route):
+            return                                  # downstream silent
+        return super()._handle_write_property(apdu, addr, route)
+
+    def _handle_read_property(self, apdu, addr, route=None):
+        if self.drop_routed and self._routed(route):
+            return
+        return super()._handle_read_property(apdu, addr, route)
+
+
+def test_routed_write_never_falls_back_to_router(server, bsim_factory):
+    """BN-11b -- 135 6.2.2: a request for a device behind a router must carry
+    DNET/DADR.  If the routed rung times out, bacpro must not re-send the
+    same WriteProperty as a plain unicast to the router's IP, which the
+    router answers *as itself* -- writing its own AO 1."""
+    sim = bsim_factory(SlowDownstreamRouter)
+    client = server.ip_client
+    found = client.who_is(targets=[_addr(sim)], timeout=1.2, global_broadcast=True)
+    assert 7002 in {d["device_instance"] for d in found}
+    addr = _addr(sim)
+    server.link_write(addr, 1, 1, 85, 40.0, priority=8, device=7002)   # routed: works
+    server.link_write(addr, 1, 1, 85, None, priority=8, device=7002)
+    sim.drop_routed = True
+    sim.write_log.clear()
+    with pytest.raises(BacnetError):
+        server.link_write(addr, 1, 1, 85, 77.0, priority=8, device=7002)
+    wrong = [e for e in sim.write_log if e["device"] != 7002]
+    assert not wrong, f"write landed on the router's own object: {wrong}"
+    with pytest.raises(BacnetError):
+        server.link_read(addr, 1, 1, 77, device=7002)  # must not read the router's name

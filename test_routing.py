@@ -151,8 +151,11 @@ def test_routed_discovery_and_read():
         first = plan[0][2]
         check("the first rung is the routed unicast",
               first.get("dnet") == 77, first)
-        check("a bare unicast is still available as a fallback",
-              any(not kw for _s, _d, kw in plan), plan)
+        # Inverted by the 1.8.2 audit (D-18): a bare unicast to the router's
+        # IP is answered by the *router* as itself, so a write could land on
+        # the router's own object of the same id.  Every rung must be routed.
+        check("no bare unicast fallback to the router's own address",
+              plan and all(kw.get("dnet") is not None for _s, _d, kw in plan), plan)
 
         # This is the whole point: the read must succeed where it used to time out.
         started = time.time()
