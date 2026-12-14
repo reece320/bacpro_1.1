@@ -3548,4 +3548,6 @@ except Exception as exc:  # noqa: BLE001
 
 
 if __name__ == "__main__":
-    app.run(host="0.0.0.0", port=5001, threaded=True, use_reloader=False)
+    # Loopback only, like run.py: the API can write to live controllers and
+    # has no authentication, so it must not be reachable from the LAN.
+    app.run(host="127.0.0.1", port=5001, threaded=True, use_reloader=False)
