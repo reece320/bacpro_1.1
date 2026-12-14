@@ -2402,6 +2402,13 @@ async function loadDevice(refresh) {
         : `Write ${value} to ${o.name} at priority ${priority}?`;
       if (!window.confirm(what)) return;
     }
+    // ASHRAE 135 Table 19-1: 1-2 are life-safety slots.  Always a second,
+    // explicit question, and the server refuses without it.
+    const lifeSafety = priority <= 2;
+    if (lifeSafety && !window.confirm(
+      `Priority ${priority} is a LIFE-SAFETY level. ${relinquish ? "Releasing" : "Writing"} it ` +
+      "overrides fire / smoke control. Continue only if this is a life-safety action " +
+      "agreed with the site.")) return;
     const btn = $("#cmdWrite");
     const relBtn = $("#cmdRelinquish");
     btn.disabled = relBtn.disabled = true;
@@ -2419,7 +2426,8 @@ async function loadDevice(refresh) {
         // Relinquish clears every priority that is actually driving the point,
         // not just the one selected in the box (unless the operator turned
         // that behaviour off in Settings).
-        relinquish_all: relinquish && cfg("write_relinquish_all") !== false,
+        relinquish_all: relinquish && cfg("write_relinquish_all") === true,
+        confirm_life_safety: lifeSafety,
         point_name: o.name,
         device_name: state.selected.device.name,
         device_instance: state.selected.instance,
@@ -3613,8 +3621,8 @@ async function loadDevice(refresh) {
         + "device accepts.",
       fields: [
         { key: "write_priority", label: "Default priority", type: "select",
-          options: Array.from({ length: 16 }, (_, i) => [String(i + 1),
-            i + 1 === 8 ? "8 — operator" : String(i + 1)]) },
+          options: Array.from({ length: 14 }, (_, i) => [String(i + 3),
+            i + 3 === 8 ? "8 — operator" : String(i + 3)]) },
         { key: "write_confirm", label: "Ask before writing", type: "toggle" },
         { key: "write_relinquish_all", label: "Relinquish clears lower priorities too", type: "toggle",
           hint: "On also releases occupied slots below the selected one (down to 16). "

@@ -41,6 +41,7 @@ MAX_TIMEOUT = 30.0
 DEFAULT_TIMEOUT = 3.0
 
 MIN_PRIORITY = 1
+MIN_DEFAULT_PRIORITY = 3
 MAX_PRIORITY = 16
 DEFAULT_PRIORITY = 8
 
@@ -138,7 +139,10 @@ SPEC = {
     "disc_reverify": (lambda v: _as_bool(v, False), False),
     "disc_report_missing": (lambda v: _as_bool(v, True), True),
     # writes
-    "write_priority": (lambda v: _as_int(v, DEFAULT_PRIORITY, MIN_PRIORITY, MAX_PRIORITY),
+    # The *default* can never be a life-safety slot (1-2); a one-off write at
+    # 1 or 2 is still possible from the drawer, behind its own confirmation.
+    "write_priority": (lambda v: _as_int(v, DEFAULT_PRIORITY, MIN_DEFAULT_PRIORITY,
+                                         MAX_PRIORITY),
                        DEFAULT_PRIORITY),
     "write_confirm": (lambda v: _as_bool(v, True), True),
     # Off by default: Relinquish releases only the slot the operator chose.

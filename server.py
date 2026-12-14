@@ -608,6 +608,7 @@ def parse_address(value: str) -> tuple[str, int]:
 
 MAX_DEVICE_INSTANCE = 4194302
 DEFAULT_WRITE_PRIORITY = 8          # ASHRAE 135 Table 19-1: manual operator
+LIFE_SAFETY_PRIORITIES = (1, 2)     # Table 19-1: manual / automatic life safety
 
 
 def parse_instance_ranges(raw: str) -> list[tuple[int, int]]:
@@ -3239,6 +3240,13 @@ def api_write():
 
     if priority is not None and not 1 <= priority <= 16:
         return jsonify({"error": "priority must be 1-16"}), 400
+    if priority in LIFE_SAFETY_PRIORITIES and body.get("confirm_life_safety") is not True:
+        # ASHRAE 135 Table 19-1: 1 = manual life safety, 2 = automatic life
+        # safety.  Writing or releasing one overrides fire/smoke logic, so the
+        # caller must say so explicitly; the console asks the operator first.
+        return jsonify({"error": f"Priority {priority} is reserved for life safety. "
+                                 "Resend with confirm_life_safety: true only if a "
+                                 "life-safety command is really intended."}), 400
     if not relinquish and value in (None, ""):
         return jsonify({"error": "value is required"}), 400
 
