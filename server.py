@@ -3380,6 +3380,30 @@ def api_audit():
 # ---------------------------------------------------------------------------
 # BBMD / foreign device
 # ---------------------------------------------------------------------------
+class BadInput(ValueError):
+    """Operator input that is answered with HTTP 400, never a 500."""
+
+
+def _int_field(body, key, default, low, high, what=None):
+    raw = body.get(key, default)
+    if raw in (None, ""):
+        raw = default
+    if isinstance(raw, bool):
+        raise BadInput(f"{what or key} must be a number")
+    try:
+        value = int(str(raw).strip(), 10) if not isinstance(raw, int) else raw
+    except (TypeError, ValueError):
+        raise BadInput(f"{what or key} must be a whole number, got {raw!r}") from None
+    if not low <= value <= high:
+        raise BadInput(f"{what or key} must be {low}-{high}, got {value}")
+    return value
+
+
+@app.errorhandler(BadInput)
+def _bad_input(exc):
+    return jsonify({"error": str(exc)}), 400
+
+
 def _bbmd_target(raw: str):
     host, port = parse_address(raw)
     return (host, port)
@@ -3404,7 +3428,8 @@ def api_bbmd_register():
     raw = str(body.get("bbmd", "")).strip()
     if not raw:
         return jsonify({"error": "A BBMD address is required"}), 400
-    ttl = int(body.get("ttl") or 300)
+    # J.5.2.1: Time-to-Live is an Unsigned16 number of seconds.
+    ttl = _int_field(body, "ttl", 300, 1, 65535, "TTL (seconds)")
     try:
         target = _bbmd_target(raw)
         result = ip_client.start_foreign_registration(target, ttl)
@@ -3448,7 +3473,7 @@ def api_bbmd_delete():
     body = request.get_json(force=True, silent=True) or {}
     raw = str(body.get("bbmd", "")).strip()
     address = str(body.get("address", "")).strip()
-    port = int(body.get("port") or 47808)
+    port = _int_field(body, "port", 47808, 1, 65535, "port")
     if not raw or not address:
         return jsonify({"error": "bbmd and address are required"}), 400
     try:
@@ -3478,9 +3503,9 @@ def api_mstp_ports():
 def api_mstp_connect():
     body = request.get_json(silent=True) or {}
     port = str(body.get("port", "")).strip()
-    baud = int(body.get("baud", 38400))
-    mac = int(body.get("mac", 1))
-    max_master = int(body.get("max_master", 127))
+    baud = _int_field(body, "baud", 38400, 1200, 115200, "baud rate")
+    mac = _int_field(body, "mac", 1, 0, 255, "MAC address")
+    max_master = _int_field(body, "max_master", 127, 1, 127, "max master")
 
     if not port:
         return jsonify({"error": "serial port is required"}), 400

@@ -36,6 +36,9 @@ def test_api_bad_input_never_500(api):
         ("post", "/api/modbus/sim/start", {"units": "a,b"}),
         ("get", "/api/priority?object_type=x&instance=1", None),
         ("post", "/api/scan/start", {"timeout": "x"}),
+        ("post", "/api/modbus/scan", {"timeout": "x"}),
+        ("post", "/api/modbus/connect", {"mode": "tcp", "port": "x"}),
+        ("post", "/api/mstp/connect", {"port": "COM1", "mac": "x"}),
     ]
     bad = []
     for method, path, body in cases:

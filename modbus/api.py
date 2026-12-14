@@ -209,10 +209,23 @@ def register(app, audit=None):
     def api_modbus_connect():
         body = request.get_json(silent=True) or {}
         mode = str(body.get("mode", "tcp")).lower()
-        unit = _int(body, "unit", 1)
-        timeout = float(body.get("timeout", 2.0) or 2.0)
-        if not 1 <= unit <= 247:
-            return jsonify({"error": "unit id must be 1-247"}), 400
+        try:
+            unit = _strict_int(body.get("unit", 1), "unit id", 1, 247)
+            timeout = float(body.get("timeout", 2.0) or 2.0)
+            if not 0.05 <= timeout <= 30:
+                raise BadRequest("timeout must be 0.05-30 s")
+            port_raw = body.get("port", 502)
+            port = _strict_int(502 if port_raw in (None, "") else port_raw,
+                               "port", 1, 65535)
+            baudrate = _strict_int(body.get("baudrate", 9600), "baud rate", 300, 921600)
+            stopbits = _strict_int(body.get("stopbits", 1), "stop bits", 1, 2)
+            bytesize = _strict_int(body.get("bytesize", 8), "data bits", 7, 8)
+            parity = str(body.get("parity", "N")).upper()[:1] or "N"
+            if parity not in ("N", "E", "O"):
+                raise BadRequest("parity must be N, E or O")
+        except (BadRequest, TypeError, ValueError) as exc:
+            return _bad(exc if isinstance(exc, BadRequest) else
+                        BadRequest(f"timeout must be a number of seconds"))
 
         _disconnect()
         try:
@@ -222,17 +235,16 @@ def register(app, audit=None):
                     return jsonify({"error": "serial port is required"}), 400
                 transport = RtuTransport(
                     port,
-                    baudrate=_int(body, "baudrate", 9600),
-                    parity=str(body.get("parity", "N")),
-                    stopbits=_int(body, "stopbits", 1),
-                    bytesize=_int(body, "bytesize", 8),
+                    baudrate=baudrate,
+                    parity=parity,
+                    stopbits=stopbits,
+                    bytesize=bytesize,
                     timeout=timeout,
                 )
                 target = f"{port} @ {transport.baudrate} {transport.parity}{transport.bytesize}{transport.stopbits}"
                 kind = "rtu"
             else:
                 host = str(body.get("host", "127.0.0.1")).strip() or "127.0.0.1"
-                port = _int(body, "port", 502)
                 transport = TcpTransport(host, port, timeout=timeout)
                 transport._connect()      # fail fast on a bad host/port
                 target = f"{host}:{port}"
@@ -270,7 +282,10 @@ def register(app, audit=None):
         function = _int(body, "function", mc.FC_READ_HOLDING_REGISTERS)
         address = _int(body, "address", 0)
         count = max(1, min(125, _int(body, "count", 1)))
-        timeout = float(body.get("timeout", 0.4) or 0.4)
+        try:
+            timeout = min(5.0, max(0.05, float(body.get("timeout", 0.4) or 0.4)))
+        except (TypeError, ValueError):
+            return jsonify({"error": "timeout must be a number of seconds"}), 400
         if end - start + 1 > MAX_SCAN_UNITS:
             return jsonify({"error": "range too large"}), 400
 
@@ -398,11 +413,12 @@ def register(app, audit=None):
     def api_modbus_sim_start():
         body = request.get_json(silent=True) or {}
         host = str(body.get("host", "127.0.0.1")).strip() or "127.0.0.1"
-        port = _int(body, "port", SIM_DEFAULT_PORT)
-        units = body.get("units") or [1, 2, 3]
-        if isinstance(units, str):
-            units = [int(tok) for tok in units.replace(",", " ").split() if tok.strip()]
-        units = [int(u) for u in units][:32] or [1]
+        try:
+            units = [_strict_int(u, "unit id", 1, 247)
+                     for u in _tokens(body.get("units") or [1, 2, 3])][:32] or [1]
+            port = _strict_int(body.get("port", SIM_DEFAULT_PORT), "port", 1, 65535)
+        except BadRequest as exc:
+            return _bad(exc)
 
         sim = STATE["simulator"]
         if sim and sim.running:
