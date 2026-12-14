@@ -179,12 +179,24 @@ class RtuTransport(ModbusTransport):
         # into that gap makes it treat our request as a continuation and the CRC
         # fails.  At 9600 baud 3.5 chars is ~4 ms, at 115200 it is ~0.3 ms -- so
         # compute it rather than guessing a fixed sleep.
-        self._frame_gap = max(0.0015, (3.5 * 11) / float(self.baudrate))
+        self._frame_gap = self._gap_for(self.baudrate)
         time.sleep(0.05)
         try:
             self._serial.reset_input_buffer()
         except Exception:
             pass
+
+    @staticmethod
+    def _gap_for(baudrate: float) -> float:
+        """t3.5 per Modbus over Serial Line 2.5.1.1.
+
+        3.5 character times (11 bits each) up to 19200 baud; above that the
+        spec fixes t3.5 at 1.750 ms because slaves cannot time shorter gaps.
+        """
+        baudrate = float(baudrate)
+        if baudrate > 19200:
+            return 0.00175
+        return (3.5 * 11) / baudrate
 
     def exchange(self, adu: bytes) -> bytes:
         with self._lock:
