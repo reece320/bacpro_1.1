@@ -36,13 +36,15 @@ Standard references:
 | BN-02 | Ranged Who-Is encoding | 135 16.10.1 | Ask for `who_is(ranges=[(1000,2500)])` and capture the APDU | `10 08 09 .. 19 ..` with context tags 0 and 1; only devices inside the range answer | – | auto `test_bacnet_audit::test_ranged_who_is_wire_and_filter` |
 | BN-03 | Instance limits 0–4194302 | 135 12.11.1, 15.5.1.1.1 | `parse_instance_ranges("0-4194303, 99999999, -5")` | Values clamp into 0–4194302; 4194303 (wildcard) is never sent as a real instance | – | auto `test_instance_range_limits` |
 | BN-04 | The API refuses instance 4194303 or more as a device argument | 135 12.11.1 | `_device_arg("4194303")`, `_device_arg("4194304")` | 4194303 is treated as wildcard/None and never used as a write target | S | auto `test_device_arg_bounds` |
-| BN-05 | Duplicate device ID detection | 135 12.11.1 (instance unique per internetwork) | Two simulators with the same instance on different ports, then scan | Row status is `conflict`, with both addresses kept | – | legacy `test_inventory` + auto `test_duplicate_instance_conflict` |
+| BN-05 | Duplicate device ID detection | 135 12.11.1 (instance unique per internetwork) | Two simulators with the same instance on different ports, then scan | Row status is `conflict`, with both addresses kept | – | legacy `test_inventory` (conflict status) |
 | BN-06 | UDP 47808 default, demo 47809, `host:port` targets | J.1 | `parse_targets("10.0.0.5:47809")`; client port | Default port is 0xBAC0; non-standard port is honoured for targets | – | legacy `test_discovery` |
 | BN-07 | Configurable client UDP port | J.1 | Look for a setting or flag | **N/S**: the client is fixed at 47808. Recorded as a gap. | – | auto `test_client_port_fixed_documented` |
 | BN-08 | BBMD foreign-device registration and TTL re-register | J.5.2.1, J.5.2.3 | Register against the simulator BBMD with ttl=20 and wait for the renewal | Registered; FDT entry present; renewed at least every TTL/2 (inside the 30 s grace) | – | legacy `test_bbmd` + auto `test_fd_reregisters_before_expiry` |
 | BN-09 | BBMD TTL validation | J.5.2.1 (TTL is Unsigned16) | POST `/api/bbmd/register` with ttl `abc`, 0, 70000 | 400 with a plain message, no 500 or struct error | – | auto `test_bbmd_ttl_validation` |
 | BN-10 | Read BDT/FDT, delete FDT entry | J.2.2–J.2.9 | Against the simulator BBMD | Tables decoded; delete returns a result code | S (changes the BBMD) | legacy `test_bbmd` |
 | BN-11 | Routed devices (DNET/DADR) | 135 6.2.2 | Router simulator with a downstream net; read and write a routed device | Requests carry DNET/DADR; a write reaches only the named device | S | legacy `test_routing` |
+| BN-11b | Routed write never falls back to the router itself | 135 6.2.2 | Router that also has its own AO 1; drop routed traffic; write AO 1 on routed device 7002 | Write fails; the router's own AO 1 is unchanged; no bare-unicast route is pinned (D-18) | S | `test_routed_write_never_falls_back_to_router` |
+| BN-11c | Write to a shared router address must name the device | 135 6.2.2 | `/api/write` with only the router's IP while 6 devices share it | 400 asking for `device_instance`; nothing sent (D-19) | S | `test_write_to_shared_router_address_needs_device` |
 | BN-12 | Multiple NICs and interface choice | J.1, J.4.5 | `/api/interfaces`; scan with `iface=` | Send socket pinned to the chosen IP; directed broadcast computed | – | legacy `test_discovery` |
 | BN-13 | Binding scope | – | Inspect bound sockets after start | HTTP on loopback only. BACnet is `0.0.0.0:47808`, which is required to hear broadcasts. **The demo simulator must not bind all NICs.** | S | auto `test_demo_simulator_loopback_only` |
 | BN-14 | Who-Has / I-Have | 135 16.9 | – | **N/S** | – | N/S |
@@ -63,7 +65,7 @@ Standard references:
 | BS-10 | DeviceCommunicationControl / ReinitializeDevice behind password | 135 16.1/16.4 | – | **N/S**: no code path sends service 17 or 20 | S | auto `test_no_hidden_write_services` |
 | BS-11 | Invoke ID wraparound | 135 20.1.2.3 | Call `_next_invoke` 600 times with some IDs pending | IDs stay in 1–255, skip pending IDs and never collide | – | auto `test_invoke_id_wraps_without_collision` |
 | BS-12 | Segmented ComplexACK reception | 135 5.2, 20.1.5 | Large object list (3,000 objects) | Reassembled; Segment-ACK sent per segment | – | legacy `test_points`/`test_bbmd` |
-| BS-13 | Max_APDU respected | 135 20.1.2.5 | Device advertising 480 | RPM batch shrinks to fit (`_apdu_batch_size`) | – | legacy `test_points` + auto `test_apdu_batch_fits_480` |
+| BS-13 | Max_APDU respected | 135 20.1.2.5 | Device advertising 480 | RPM batch shrinks to fit (`_apdu_batch_size`) | – | legacy `test_points` |
 | BS-14 | APDU timeout and retry | 135 5.4 | Silent target | One timeout per device; circuit breaker after 3 failures | – | legacy `test_routing` |
 | BS-15 | A write must not be sent on extra routes after a definitive Error | 135 5.4.5 (one transaction per request) | Count WriteProperty APDUs received when the device answers with an Error PDU | Exactly one WriteProperty reaches the device | S | auto `test_write_error_not_resent` |
 
@@ -132,7 +134,7 @@ Standard references:
 
 | ID | Feature | Steps | Expected | Safety | Status / test |
 |---|---|---|---|---|---|
-| UI-01 | **BACnet write confirmation cannot be bypassed** | Settings toggle `write_confirm=false`, then write | The dialog still appears; Cancel sends nothing | **S** | auto e2e `ui_guards.mjs` |
+| UI-01 | **BACnet write confirmation cannot be bypassed** | Settings toggle `write_confirm=false`, then write | The dialog still appears; Cancel sends nothing | **S** | auto e2e `tests/e2e/ui_guards.js` |
 | UI-02 | **The confirmation names device, instance, address, object, point, value and priority** | Write from the drawer | Dialog text contains all seven | **S** | auto e2e |
 | UI-03 | **Relinquish confirmation lists the slots that will be cleared** | P8 held, relinquish | Dialog names the slot(s) | **S** | auto e2e |
 | UI-04 | **Modbus write confirmation** | Modbus write | Dialog names target, unit, address and value; Cancel sends nothing | **S** | auto e2e |
