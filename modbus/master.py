@@ -215,7 +215,7 @@ class ModbusMaster:
         # Ring buffer of the last transactions, in wire order. This is what the
         # Traffic panel shows: the actual bytes that went out and came back.
         self.traffic: deque = deque(maxlen=self.TRAFFIC_MAX)
-        self.unit = int(unit) & 0xFF
+        self.unit = int(unit)
         self.timeout = timeout
         self.retries = max(0, int(retries))
         self._transaction = 0
@@ -231,7 +231,9 @@ class ModbusMaster:
             return self._transaction
 
     def _exchange_pdu(self, pdu: bytes, unit: int | None = None) -> bytes:
-        unit = self.unit if unit is None else (int(unit) & 0xFF)
+        # Never mask: unit 300 & 0xFF is unit 44, a different device.  The
+        # codec refuses anything outside 0..255.
+        unit = self.unit if unit is None else int(unit)
         if self.transport.kind == "tcp":
             adu = mc.build_mbap(self._next_transaction(), unit, pdu)
         else:
