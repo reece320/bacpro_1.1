@@ -1471,7 +1471,9 @@ unit and value limits, MBAP transaction matching, RTU timing and CRC, fuzzing, a
 controller, and a headless-Chromium run of the console that tries to bypass every write
 confirmation. It runs on loopback simulators only.
 
-729 checks in total, and CI runs every file. Every test file imports `testenv` first,
+The legacy self-checks add up to 729, and the `Tests` workflow (`.github/workflows/tests.yml`) runs
+`python run_tests.py` (legacy checks plus the pytest suite, with the browser checks required, not skipped)
+on every pull request and push to `main`. Every test file imports `testenv` first,
 which points the run at its own temporary data folder (`BACPRO_DATA_DIR`) and deletes it
 at exit, so the suite never reads or writes your real inventory, settings or device cache. `test_ui.py` runs the console's Device IP
 validator under Node and checks it accepts, refuses and counts exactly what the server

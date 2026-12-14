@@ -88,15 +88,23 @@ def _free_tcp():
     return p
 
 
+def _no_browser(reason):
+    """Skip locally, but fail in CI (BACPRO_REQUIRE_E2E=1) so the UI safety
+    checks can never be silently skipped there."""
+    if os.environ.get("BACPRO_REQUIRE_E2E") == "1":
+        pytest.fail(reason + " (required: BACPRO_REQUIRE_E2E=1)")
+    pytest.skip(reason)
+
+
 @pytest.fixture(scope="module")
 def live_app():
     if not shutil.which("node"):
-        pytest.skip("node not installed")
+        _no_browser("node not installed")
     try:
         subprocess.run(["node", "-e", "require('playwright')"], check=True,
-                       capture_output=True, timeout=20)
+                       capture_output=True, timeout=20, cwd=ROOT)
     except Exception:
-        pytest.skip("playwright (node) not available")
+        _no_browser("playwright (node) not available")
     port = _free_tcp()
     data = tempfile.mkdtemp(prefix="bacpro-e2e-")
     env = dict(os.environ, BACPRO_DATA_DIR=data)

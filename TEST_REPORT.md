@@ -97,7 +97,7 @@ These were not changed, either deliberately or because they need a decision or h
 3. **The HTTP API has no authentication.** It relies on the loopback bind and the Origin/CSRF guard (`test_cross_site_write_refused`). Any local process can still write.
 4. **Write with no priority falls through to the device's default (usually P16).** This is allowed by the standard. The console always sends an explicit priority, so only direct API callers hit it.
 5. **`ModbusTcpSlave` default host is 0.0.0.0** when used as a library. The API always passes 127.0.0.1.
-6. **CI** (`.github/workflows`) still runs only the legacy checks. Adding `pytest tests` needs Node and Playwright on the Windows runner, which could not be verified from here.
+6. **CI** now runs everything (`.github/workflows/tests.yml`, Ubuntu): the legacy checks plus the pytest suite on every PR and push to `main`, with `BACPRO_REQUIRE_E2E=1` so the browser checks fail rather than skip if Playwright is missing. The Windows build workflow is unchanged and still runs no tests, so Windows-specific behaviour (serial port names, the packaged exe) is not covered by CI.
 7. **Not supported** (absence verified; recorded as gaps for a commissioning tool):
    - COV
    - ReadRange / trend logs
