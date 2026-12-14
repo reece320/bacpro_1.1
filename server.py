@@ -607,6 +607,7 @@ def parse_address(value: str) -> tuple[str, int]:
 
 
 MAX_DEVICE_INSTANCE = 4194302
+DEFAULT_WRITE_PRIORITY = 8          # ASHRAE 135 Table 19-1: manual operator
 
 
 def parse_instance_ranges(raw: str) -> list[tuple[int, int]]:
@@ -3258,10 +3259,12 @@ def api_write():
     }
     try:
         if relinquish and relinquish_all:
-            # Relinquish every priority that is actually driving the point,
-            # not just the one the operator happened to select.  A point held
-            # by the control program at P16 and by an operator at P8 needs both
-            # cleared before it returns to its own logic.
+            # Relinquish the occupied priorities from the operator's own slot
+            # down to 16 -- e.g. an operator at P8 and the control program at
+            # P16 -- but never a slot *above* the operator's.  Those belong to
+            # life safety (1-2), critical equipment (5) or minimum on/off (6)
+            # (ASHRAE 135 Table 19-1) and are not the operator's to release.
+            floor = priority if priority else DEFAULT_WRITE_PRIORITY
             timeout = max(0.75, inv.timeout_for(_dev_key(address, device), 1.5))
             try:
                 arr = link_read(address, obj_type, instance,
@@ -3270,11 +3273,15 @@ def api_write():
             except Exception:  # noqa: BLE001
                 arr = None
             if isinstance(arr, list) and arr:
-                slots = [i + 1 for i, v in enumerate(arr[:16]) if v is not None]
+                slots = [i + 1 for i, v in enumerate(arr[:16])
+                         if v is not None and i + 1 >= floor]
             else:
-                slots = list(range(1, 17))
+                # The array could not be read: release only the operator's
+                # slot.  Writing NULL blindly into all sixteen would release
+                # commands nobody here knows about.
+                slots = [floor]
             if not slots:
-                slots = [priority] if priority else list(range(1, 17))
+                slots = [floor]
             cleared = []
             for slot in slots:
                 try:

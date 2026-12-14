@@ -42,7 +42,7 @@
     disc_report_missing: true,
     write_priority: 8,
     write_confirm: true,
-    write_relinquish_all: true,
+    write_relinquish_all: false,
     disp_units: true,
     disp_decimals: 1,
     disp_description: true,
@@ -3616,8 +3616,10 @@ async function loadDevice(refresh) {
           options: Array.from({ length: 16 }, (_, i) => [String(i + 1),
             i + 1 === 8 ? "8 — operator" : String(i + 1)]) },
         { key: "write_confirm", label: "Ask before writing", type: "toggle" },
-        { key: "write_relinquish_all", label: "Relinquish clears every priority", type: "toggle",
-          hint: "Off releases only the slot selected in the drawer." },
+        { key: "write_relinquish_all", label: "Relinquish clears lower priorities too", type: "toggle",
+          hint: "On also releases occupied slots below the selected one (down to 16). "
+            + "A slot above the selected priority is never released. Off releases only "
+            + "the selected slot." },
       ],
     },
     {
