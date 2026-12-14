@@ -54,6 +54,7 @@ MAX_CACHE_HOURS = 720
 DEFAULT_CACHE_HOURS = 168
 
 DENSITIES = ("comfortable", "compact")
+SCALES = ("auto", "80", "90", "100", "110", "125", "150", "175", "200")
 EXPORT_FORMATS = ("csv", "json")
 
 _LOCK = threading.Lock()
@@ -154,6 +155,8 @@ SPEC = {
     "disp_decimals": (lambda v: _as_int(v, 1, 0, 4), 1),
     "disp_description": (lambda v: _as_bool(v, True), True),
     "disp_density": (lambda v: _as_choice(v, "comfortable", DENSITIES), "comfortable"),
+    # UI zoom: "auto" fits the console to the window; or a fixed percentage.
+    "disp_scale": (lambda v: _as_choice(str(v), "auto", SCALES), "auto"),
     "disp_tab": (lambda v: _as_text(v, "all", 24) or "all", "all"),
     "disp_sort": (lambda v: _as_choice(v, "inst", ("inst", "name", "type", "value")), "inst"),
     # routing

@@ -47,6 +47,7 @@
     disp_decimals: 1,
     disp_description: true,
     disp_density: "comfortable",
+    disp_scale: "auto",
     disp_tab: "all",
     disp_sort: "inst",
     route_bbmd: "",
@@ -65,6 +66,54 @@
   }
   function applyDensity() {
     document.body.classList.toggle("dense", cfg("disp_density") === "compact");
+    applyScale();
+  }
+
+  /* ------------------------------------------------------------------
+   * Display scale.  The console is laid out for a ~1440 x 900 window; on a
+   * bigger display "auto" zooms the whole UI so text and controls stay a
+   * comfortable size instead of shrinking into a corner, and on a small
+   * laptop it eases down a little.  A fixed percentage can be chosen in
+   * Settings -> Display.  CSS zoom also scales viewport units, so the
+   * shell's height comes from --app-h (the window height in zoomed px).
+   * ------------------------------------------------------------------ */
+  const SCALE_REF_W = 1440;
+  const SCALE_REF_H = 900;
+  let uiZoom = 1;
+
+  function computeScale() {
+    const pref = String(cfg("disp_scale") || "auto");
+    if (pref !== "auto") {
+      const pct = Number(pref);
+      return Number.isFinite(pct) && pct >= 50 && pct <= 300 ? pct / 100 : 1;
+    }
+    const fit = Math.min(window.innerWidth / SCALE_REF_W, window.innerHeight / SCALE_REF_H);
+    // 5 % steps so a window drag does not make the text shimmer.
+    return Math.min(2, Math.max(0.9, Math.round(fit * 20) / 20));
+  }
+
+  function applyScale() {
+    uiZoom = computeScale();
+    const root = document.documentElement;
+    root.style.zoom = uiZoom === 1 ? "" : String(uiZoom);
+    root.style.setProperty("--app-h", (window.innerHeight / uiZoom) + "px");
+    root.style.setProperty("--app-w", (window.innerWidth / uiZoom) + "px");
+    fitPointsTable();
+  }
+
+  /** Size the point table to the space left in the main pane, so the table's
+   *  own scrollbar is the only one on the points view. */
+  function fitPointsTable() {
+    const main = document.getElementById("main");
+    const wrap = main && main.querySelector(".table-wrap.card");
+    if (!wrap) return;
+    const mainBox = main.getBoundingClientRect();
+    const wrapBox = wrap.getBoundingClientRect();
+    // Both rects are in zoomed pixels; convert back to CSS pixels.
+    const top = (wrapBox.top - mainBox.top) / uiZoom + main.scrollTop;
+    const padBottom = parseFloat(getComputedStyle(main).paddingBottom) || 0;
+    const avail = Math.floor(main.clientHeight - top - padBottom);
+    wrap.style.height = Math.max(240, avail) + "px";
   }
 
   const state = {
@@ -1104,6 +1153,13 @@ async function loadDevice(refresh) {
   }
 
   function renderMain() {
+    renderMainView();
+    fitPointsTable();
+    // Re-mount open confirmations; one whose view has gone is cancelled.
+    syncConfirms();
+  }
+
+  function renderMainView() {
     const main = $("#main");
     if (state.view === "alarms") return renderAlarmsView();
     if (state.view === "commissioning") return renderAuditView();
@@ -1958,6 +2014,7 @@ async function loadDevice(refresh) {
   }
 
   function openDrawer(o) {
+    settleConfirm("cmd", false);
     state.point = o;
     state.priority = null;
     state.cmdDirty = false;
@@ -1969,6 +2026,7 @@ async function loadDevice(refresh) {
   }
 
   function closeDrawer() {
+    settleConfirm("cmd", false);
     state.point = null;
     state.priority = null;
     state.cmdDirty = false;
@@ -2029,7 +2087,7 @@ async function loadDevice(refresh) {
   function applyDrawerWidth(width) {
     const shell = $(".shell");
     if (!shell) return DW_DEFAULT;
-    const max = Math.max(320, Math.round(window.innerWidth * 0.72));
+    const max = Math.max(320, Math.round((window.innerWidth / uiZoom) * 0.72));
     const value = Math.round(Math.min(Math.max(width, 280), max));
     shell.style.setProperty("--dw", value + "px");
     return value;
@@ -2056,7 +2114,7 @@ async function loadDevice(refresh) {
 
     const move = (event) => {
       if (!dragging) return;
-      applyDrawerWidth(startW - (event.clientX - startX));
+      applyDrawerWidth(startW - (event.clientX - startX) / uiZoom);
     };
     const up = () => {
       if (!dragging) return;
@@ -2071,7 +2129,7 @@ async function loadDevice(refresh) {
       event.preventDefault();
       dragging = true;
       startX = event.clientX;
-      startW = drawer.getBoundingClientRect().width;
+      startW = drawer.getBoundingClientRect().width / uiZoom;
       document.body.classList.add("dw-resizing");
       window.addEventListener("mousemove", move);
       window.addEventListener("mouseup", up);
@@ -2086,7 +2144,7 @@ async function loadDevice(refresh) {
 
     // Keyboard: left/right nudge by 24 px, Home resets.
     handle.addEventListener("keydown", (event) => {
-      const current = drawer.getBoundingClientRect().width;
+      const current = drawer.getBoundingClientRect().width / uiZoom;
       if (event.key === "ArrowLeft") {
         event.preventDefault();
         applyDrawerWidth(current + 24);
@@ -2131,7 +2189,9 @@ async function loadDevice(refresh) {
     if (!o) return;
     // Keep anything the operator has typed: a rebuild must never discard a
     // half-entered command.
-    const keep = state.cmdDirty
+    // An open confirmation also pins the form, so the card and the fields
+    // underneath it always agree.
+    const keep = state.cmdDirty || pendingConfirms.cmd
       ? {
           value: $("#cmdValue") ? $("#cmdValue").value : null,
           priority: $("#cmdPriority") ? $("#cmdPriority").value : null,
@@ -2242,6 +2302,7 @@ async function loadDevice(refresh) {
       if (priorityInput && keep.priority !== null) priorityInput.value = keep.priority;
       markCommandDirty();
     }
+    mountConfirm("cmd");
   }
 
   // Refresh the live parts of the drawer without touching the command form.
@@ -2345,6 +2406,7 @@ async function loadDevice(refresh) {
       '<div class="command-actions">' +
       `<button class="btn primary" id="cmdWrite">${icon("bolt")} Write</button>` +
       `<button class="btn" id="cmdRelinquish">Relinquish</button></div>` +
+      '<div class="confirm-slot" data-confirm-slot="cmd"></div>' +
       '<div class="cmd-hold" id="cmdHold" hidden>Holding your entered value — live ' +
       'polling will not overwrite it. <button class="link-btn" id="cmdReset">use live value</button></div>' +
       '<div class="warn-note">Writes go to the live device. Priority 8 is the normal ' +
@@ -2381,6 +2443,98 @@ async function loadDevice(refresh) {
     if (hint) hint.hidden = !state.cmdDirty;
   }
 
+  /* ------------------------------------------------------------------
+   * Inline confirmation card.
+   *
+   * Every write and relinquish is confirmed in a card that opens directly
+   * below the buttons that asked for it, instead of a browser pop-up.  The
+   * card names the full target, nothing is sent until its confirm button is
+   * pressed, and Cancel / Esc / navigating away all resolve to "no".  The
+   * request lives in pendingConfirms so a re-render (live polling repaints
+   * the drawer and the Modbus view) re-mounts the same card rather than
+   * losing it, and the form controls stay locked while it is open so what
+   * the card shows is exactly what will be sent.
+   * ------------------------------------------------------------------ */
+  const pendingConfirms = {};
+
+  function askConfirm(slot, opts) {
+    settleConfirm(slot, false);
+    return new Promise((resolve) => {
+      pendingConfirms[slot] = { opts, resolve, el: null, acked: false };
+      mountConfirm(slot);
+    });
+  }
+
+  function settleConfirm(slot, ok) {
+    const p = pendingConfirms[slot];
+    if (!p) return;
+    delete pendingConfirms[slot];
+    if (p.el) p.el.remove();
+    for (const sel of p.opts.lock || []) {
+      const node = document.querySelector(sel);
+      // Only re-enable what the card disabled (a field that was already
+      // disabled, e.g. Format for coils, stays disabled).
+      if (node && node.dataset.confirmLock === "1") node.disabled = false;
+      if (node) delete node.dataset.confirmLock;
+    }
+    p.resolve(ok);
+  }
+
+  function mountConfirm(slot) {
+    const p = pendingConfirms[slot];
+    if (!p) return;
+    const host = document.querySelector(`[data-confirm-slot="${slot}"]`);
+    if (!host) {
+      // The view that asked is gone: the answer is no.
+      settleConfirm(slot, false);
+      return;
+    }
+    for (const sel of p.opts.lock || []) {
+      const node = document.querySelector(sel);
+      if (node && !node.dataset.confirmLock) {
+        node.dataset.confirmLock = node.disabled ? "was" : "1";
+        node.disabled = true;
+      }
+    }
+    if (p.el && host.contains(p.el)) return;
+    const o = p.opts;
+    const card = el("div", `confirm-card${o.tone ? " " + o.tone : ""}`);
+    card.setAttribute("role", "alertdialog");
+    card.setAttribute("aria-label", o.title);
+    card.innerHTML =
+      `<div class="confirm-head">${icon(o.tone === "danger" ? "bell" : "bolt")}` +
+      `<span>${esc(o.title)}</span></div>` +
+      '<dl class="confirm-rows">' +
+      o.rows.map(([k, v, cls]) =>
+        `<dt>${esc(k)}</dt><dd${cls ? ` class="${cls}"` : ""}>${esc(v)}</dd>`).join("") +
+      "</dl>" +
+      (o.note ? `<div class="confirm-note">${esc(o.note)}</div>` : "") +
+      (o.ack ? `<label class="confirm-ack"><input type="checkbox" class="confirm-ack-box"${p.acked ? " checked" : ""}> ${esc(o.ack)}</label>` : "") +
+      '<div class="confirm-actions">' +
+      '<button type="button" class="btn confirm-cancel">Cancel</button>' +
+      `<button type="button" class="btn ${o.tone === "danger" ? "danger" : "primary"} confirm-ok"` +
+      `${o.ack && !p.acked ? " disabled" : ""}>${esc(o.confirmLabel)}</button></div>`;
+    const ok = card.querySelector(".confirm-ok");
+    card.querySelector(".confirm-cancel").addEventListener("click", () => settleConfirm(slot, false));
+    ok.addEventListener("click", () => settleConfirm(slot, true));
+    const box = card.querySelector(".confirm-ack-box");
+    if (box) box.addEventListener("change", () => { p.acked = box.checked; ok.disabled = !box.checked; });
+    card.addEventListener("keydown", (e) => {
+      if (e.key === "Escape") { e.preventDefault(); e.stopPropagation(); settleConfirm(slot, false); }
+    });
+    host.innerHTML = "";
+    host.appendChild(card);
+    p.el = card;
+    // Focus Cancel, not confirm: a stray Enter must never send a command.
+    card.querySelector(".confirm-cancel").focus({ preventScroll: true });
+    card.scrollIntoView({ block: "nearest", behavior: "smooth" });
+  }
+
+  /** Re-mount (or cancel, if their view has gone) every open confirmation. */
+  function syncConfirms() {
+    Object.keys(pendingConfirms).forEach(mountConfirm);
+  }
+
   async function submitWrite(o, relinquish) {
     if (!state.selected) return;
     // One write at a time: a double-click or a key repeat must never send the
@@ -2413,8 +2567,14 @@ async function loadDevice(refresh) {
     // instance, address, object, point, value and priority.
     const sel = state.selected;
     const objLabel = `${o.type_name || "object type " + o.type} ${o.instance}`;
-    const target = `${sel.device.name || "device"} (device ${sel.instance}, ${sel.address})`;
-    let what;
+    const lock = ["#cmdWrite", "#cmdRelinquish", "#cmdValue", "#cmdPriority"];
+    const rows = [
+      ["Device", `${sel.device.name || "device"} · instance ${sel.instance}`],
+      ["Address", String(sel.address), "mono"],
+      ["Point", `${o.name}`],
+      ["Object", objLabel],
+    ];
+    let confirmed;
     if (relinquish) {
       const occupied = (state.priority || [])
         .map((v, i) => (v !== null && v !== undefined ? i + 1 : null))
@@ -2422,22 +2582,44 @@ async function loadDevice(refresh) {
       const slots = cfg("write_relinquish_all") === true
         ? occupied.filter((p) => p >= priority)
         : [priority];
-      what = `Relinquish (write NULL) ${slots.length ? slots.map((p) => "P" + p).join(", ")
-        : "P" + priority} on ${o.name} [${objLabel}]\non ${target}?\n\n` +
-        "The point returns to the next priority or its relinquish default.";
+      const slotText = (slots.length ? slots : [priority]).map((p) => "P" + p).join(", ");
+      confirmed = await askConfirm("cmd", {
+        title: "Confirm relinquish",
+        rows: rows.concat([["Release", `${slotText} (write NULL)`, "strong"]]),
+        note: "The point returns to the next active priority or its relinquish default.",
+        confirmLabel: "Relinquish",
+        lock,
+      });
     } else {
       const shown = formatPriorityValue(value, o);
-      what = `Write ${shown}${String(shown) !== String(value) ? ` (${value})` : ""} to ` +
-        `${o.name} [${objLabel}]\non ${target}\nat priority ${priority}?`;
+      // Show the raw value too only when the display form differs from it
+      // (e.g. a state name or a rounded number), never "3.30 (3.3)".
+      const same = String(shown) === String(value) || (typeof value === "number" && Number(shown) === value);
+      const valueText = `${shown}${same ? "" : ` (${value})`}`;
+      confirmed = await askConfirm("cmd", {
+        title: "Confirm write",
+        rows: rows.concat([["Value", valueText, "strong"],
+                           ["Priority", `${priority}${priority === 8 ? " — operator" : ""}`, "strong"]]),
+        note: "This writes to the live device.",
+        confirmLabel: "Write",
+        lock,
+      });
     }
-    if (!window.confirm(what)) return;
+    if (!confirmed) return;
     // ASHRAE 135 Table 19-1: 1-2 are life-safety slots.  Always a second,
-    // explicit question, and the server refuses without it.
+    // explicit step, and the server refuses without it.
     const lifeSafety = priority <= 2;
-    if (lifeSafety && !window.confirm(
-      `Priority ${priority} is a LIFE-SAFETY level. ${relinquish ? "Releasing" : "Writing"} it ` +
-      "overrides fire / smoke control. Continue only if this is a life-safety action " +
-      "agreed with the site.")) return;
+    if (lifeSafety && !(await askConfirm("cmd", {
+      title: `Priority ${priority} is a life-safety level`,
+      tone: "danger",
+      rows: [["Point", `${o.name} [${objLabel}]`],
+             ["Device", `${sel.device.name || "device"} · instance ${sel.instance}`],
+             ["Action", relinquish ? `Release P${priority}` : `Write at P${priority}`, "strong"]],
+      note: `${relinquish ? "Releasing" : "Writing"} this slot overrides fire / smoke control.`,
+      ack: "This is a life-safety action agreed with the site",
+      confirmLabel: relinquish ? "Release" : "Write",
+      lock,
+    }))) return;
     const btn = $("#cmdWrite");
     const relBtn = $("#cmdRelinquish");
     btn.disabled = relBtn.disabled = true;
@@ -3115,6 +3297,7 @@ async function loadDevice(refresh) {
       "</select></label>" +
       '<button class="btn" id="modWriteBtn">' + icon("bolt") + " Write</button>" +
       "</div>" +
+      '<div class="confirm-slot" data-confirm-slot="mod"></div>' +
       '<div class="mod-note">Writes go out immediately on the wire and are recorded in the ' +
       "Commissioning log. Float and 32-bit formats occupy two registers.</div>";
     main.appendChild(writer);
@@ -3151,7 +3334,7 @@ async function loadDevice(refresh) {
 
     renderModScanList();
     renderModRegisters();
-    refreshTraffic();
+    refreshTraffic();    mountConfirm("mod");
   }
 
   async function refreshTraffic() {
@@ -3446,12 +3629,22 @@ async function loadDevice(refresh) {
     // A Modbus write has no priority and no relinquish: it changes the
     // device immediately.  Always confirm, naming every part of the target.
     const target = m.mode === "rtu" ? (m.serial_port || "serial port") : `${m.host}:${m.port}`;
-    const what = { coil: "coil", coils: "coils", register: "holding register",
-                   registers: "holding registers" }[m.writeKind] || m.writeKind;
-    const msg = `Write ${raw} (${m.writeKind === "coil" || m.writeKind === "coils" ? "on/off" : m.writeFormat}) ` +
-      `to ${what} at address ${m.writeAddress} (${modiconRef(m.writeKind, m.writeAddress)})\n` +
-      `on unit ${m.unit} at ${target}?\n\nThis changes the device immediately.`;
-    if (!window.confirm(msg)) return;
+    const what = { coil: "Coil", coils: "Coils", register: "Holding register",
+                   registers: "Holding registers" }[m.writeKind] || m.writeKind;
+    const bits = m.writeKind === "coil" || m.writeKind === "coils";
+    const ok = await askConfirm("mod", {
+      title: "Confirm Modbus write",
+      rows: [
+        ["Target", target, "mono"],
+        ["Unit", String(m.unit)],
+        [what, `address ${m.writeAddress} (${modiconRef(m.writeKind, m.writeAddress)})`],
+        ["Value", `${raw}${bits ? "" : ` · ${m.writeFormat}`}`, "strong"],
+      ],
+      note: "Modbus has no priority or relinquish: this changes the device immediately.",
+      confirmLabel: "Write",
+      lock: ["#modWriteBtn", "#modWriteKind", "#modWriteAddress", "#modWriteValue", "#modWriteFormat"],
+    });
+    if (!ok) return;
     const btn = $("#modWriteBtn");
     if (btn) btn.disabled = true;
     try {
@@ -3712,6 +3905,11 @@ async function loadDevice(refresh) {
         { key: "disp_description", label: "Show point descriptions", type: "toggle" },
         { key: "disp_density", label: "Row density", type: "select",
           options: [["comfortable", "Comfortable"], ["compact", "Compact"]] },
+        { key: "disp_scale", label: "Display scale", type: "select",
+          hint: "Auto fits the console to your screen",
+          options: [["auto", "Auto (fit screen)"], ["80", "80 %"], ["90", "90 %"],
+                    ["100", "100 %"], ["110", "110 %"], ["125", "125 %"],
+                    ["150", "150 %"], ["175", "175 %"], ["200", "200 %"]] },
         { key: "disp_tab", label: "Open device on", type: "select",
           options: [["points", "Points"], ["info", "Device info"]] },
         { key: "disp_sort", label: "Default point sort", type: "select",
@@ -4161,7 +4359,7 @@ async function loadDevice(refresh) {
       let dragging = false;
       const move = (event) => {
         if (!dragging) return;
-        const next = Math.min(Math.max(startW + (event.clientX - startX), 240), 560);
+        const next = Math.min(Math.max(startW + (event.clientX - startX) / uiZoom, 240), 560);
         uiState().width = Math.round(next);
         $(".shell").style.setProperty("--sb-w", uiState().width + "px");
       };
@@ -4523,7 +4721,24 @@ async function loadDevice(refresh) {
     applySidebar();
     // Restore the point-drawer width, and keep it legal if the window shrinks.
     applyDrawerWidth(drawerWidth());
+    // The point table is sized to the main pane; refit whenever the pane
+    // changes shape (drawer or sidebar opening, filter bar wrapping).
+    if (window.ResizeObserver) {
+      let fitQueued = false;
+      const refit = () => {
+        if (fitQueued) return;
+        fitQueued = true;
+        requestAnimationFrame(() => { fitQueued = false; fitPointsTable(); });
+      };
+      const ro = new ResizeObserver(refit);
+      ro.observe(document.getElementById("main"));
+      new MutationObserver(() => {
+        const bar = document.querySelector("#main .filters, #main .toolbar");
+        if (bar && !bar.dataset.fitObserved) { bar.dataset.fitObserved = "1"; ro.observe(bar); }
+      }).observe(document.getElementById("main"), { childList: true });
+    }
     window.addEventListener("resize", () => {
+      applyScale();
       applyDrawerWidth(parseInt($(".shell").style.getPropertyValue("--dw"), 10) || drawerWidth());
     });
     // Fluid back/forward: the browser buttons walk between the summary and the

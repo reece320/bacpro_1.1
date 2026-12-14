@@ -20,9 +20,16 @@ async function api(path, body) {
   const page = await browser.newPage({ viewport: { width: 1400, height: 900 }, acceptDownloads: true });
   const errors = [];
   page.on("pageerror", (e) => errors.push(String(e)));
-  let dialogs = [];
-  let dialogAction = "dismiss";
-  page.on("dialog", async (d) => { dialogs.push(d.message()); await (dialogAction === "accept" ? d.accept() : d.dismiss()); });
+  // Writes are confirmed in an inline card (.confirm-card), never a browser
+  // dialog.  Any native dialog during a write is itself a failure.
+  const dialogs = [];
+  page.on("dialog", async (d) => { dialogs.push(d.message()); await d.dismiss(); });
+  const confirmCard = () => page.locator(".confirm-card");
+  async function cardText(slot) {
+    const c = page.locator(`[data-confirm-slot="${slot}"] .confirm-card`);
+    await c.waitFor({ timeout: 5000 });
+    return (await c.innerText()).replace(/\s+/g, " ");
+  }
 
   try {
     // Try to switch confirmations off through Settings, exactly as an operator could.
@@ -52,36 +59,68 @@ async function api(path, body) {
 
     // ---- UI-01 / UI-02: confirmation cannot be bypassed and names the target
     await page.fill("#cmdValue", "3.3");
-    dialogs = []; dialogAction = "dismiss";
     await page.click("#cmdWrite");
-    await page.waitForTimeout(800);
-    check("UI-01 confirm shown with write_confirm=false", dialogs.length >= 1, JSON.stringify(dialogs));
-    const msg = dialogs.join(" | ");
+    let msg = "";
+    try { msg = await cardText("cmd"); } catch (e) { msg = ""; }
+    check("UI-01 confirm shown with write_confirm=false", msg.length > 0, msg || "no card");
     for (const [what, re] of [["device name", /AHU-1/], ["device instance", /1001/],
       ["address", /127\.0\.0\.1/], ["object", /AV\s*101|Analog Value 101/],
-      ["point", /Static Pressure Setpoint/], ["value", /3\.3/], ["priority", /priority 8|P8/i]]) {
+      ["point", /Static Pressure Setpoint/], ["value", /3\.3/], ["priority", /priority 8|P8|Priority\s*8/i]]) {
       check(`UI-02 confirm names ${what}`, re.test(msg), msg);
     }
-    const after = (await api("/api/audit")).entries.length;
-    check("UI-01 cancel sends nothing", after === before, `${before} -> ${after}`);
+    check("UI-02 form locked while confirming", await page.locator("#cmdWrite").isDisabled()
+      && await page.locator("#cmdValue").isDisabled(), "buttons/fields enabled");
+    await page.waitForTimeout(400);
+    let after = (await api("/api/audit")).entries.length;
+    check("UI-01 nothing sent before confirm", after === before, `${before} -> ${after}`);
+    await page.click(".confirm-cancel");
+    await page.waitForTimeout(400);
+    after = (await api("/api/audit")).entries.length;
+    check("UI-01 cancel sends nothing", after === before && (await confirmCard().count()) === 0, `${before} -> ${after}`);
 
-    // ---- UI-05: double click sends one write
-    dialogAction = "accept"; dialogs = [];
+    // Esc also cancels
+    await page.click("#cmdWrite");
+    await cardText("cmd");
+    await page.keyboard.press("Escape");
+    await page.waitForTimeout(300);
+    check("UI-01 Esc cancels", (await confirmCard().count()) === 0
+      && (await api("/api/audit")).entries.length === before, "card still open or write sent");
+
+    // ---- UI-05: double click opens one card and sends one write
     await page.fill("#cmdValue", "3.4");
     await page.dblclick("#cmdWrite");
+    await cardText("cmd");
+    check("UI-05 double click opens one confirm", (await confirmCard().count()) === 1, await confirmCard().count());
+    await page.click(".confirm-ok");
     await page.waitForTimeout(1500);
     const writes = (await api("/api/audit")).entries.filter((e) => e.action === "write" && e.value == 3.4).length;
     check("UI-05 BACnet double click = one write", writes === 1, writes);
 
     // ---- UI-03: relinquish confirmation lists slots
-    dialogs = []; dialogAction = "dismiss";
     await page.locator("#cmdRelinquish").waitFor();
     await page.click("#cmdRelinquish");
-    await page.waitForTimeout(600);
-    check("UI-03 relinquish confirm names slot", /P8|priority 8/i.test(dialogs.join(" ")), JSON.stringify(dialogs));
-    dialogAction = "accept";
-    await page.click("#cmdRelinquish");
+    const rmsg = await cardText("cmd").catch(() => "");
+    check("UI-03 relinquish confirm names slot", /P8|priority 8/i.test(rmsg), rmsg);
+    await page.click(".confirm-ok");
     await page.waitForTimeout(1000);
+
+    // ---- UI-06: priority 1-2 needs a second, ticked life-safety step
+    await page.fill("#cmdValue", "3.5");
+    await page.selectOption("#cmdPriority", "2");
+    const lsBefore = (await api("/api/audit")).entries.length;
+    await page.click("#cmdWrite");
+    await cardText("cmd");
+    await page.click(".confirm-ok");
+    const ls = page.locator('[data-confirm-slot="cmd"] .confirm-card.danger');
+    const lsShown = await ls.waitFor({ timeout: 3000 }).then(() => true, () => false);
+    const okLocked = lsShown && await ls.locator(".confirm-ok").isDisabled();
+    check("UI-06 life-safety second step needs tick", lsShown && okLocked,
+      lsShown ? "confirm enabled before tick" : "no life-safety card");
+    if (lsShown) await page.click(".confirm-cancel");
+    await page.waitForTimeout(400);
+    check("UI-06 life-safety cancel sends nothing",
+      (await api("/api/audit")).entries.length === lsBefore, "write sent");
+    await page.selectOption("#cmdPriority", "8");
 
     // ---- UI-04: Modbus write confirmation
     await page.click('[data-view="modbus"]');
@@ -94,27 +133,32 @@ async function api(path, body) {
     await page.fill("#modWriteAddress", "12");
     await page.fill("#modWriteValue", "4321");
     const simBefore = (await api(`/api/modbus/sim/registers?unit=1&start=12&count=1`));
-    dialogs = []; dialogAction = "dismiss";
     await page.click("#modWriteBtn");
-    await page.waitForTimeout(800);
-    const simAfter = (await api(`/api/modbus/sim/registers?unit=1&start=12&count=1`));
-    check("UI-04 Modbus confirm shown", dialogs.length >= 1, JSON.stringify(dialogs));
-    const mm = dialogs.join(" ");
+    const mm = await cardText("mod").catch(() => "");
+    await page.waitForTimeout(400);
+    const simMid = (await api(`/api/modbus/sim/registers?unit=1&start=12&count=1`));
+    check("UI-04 Modbus confirm shown", mm.length > 0, mm || "no card");
     check("UI-04 Modbus confirm names target/unit/address/value",
-      /127\.0\.0\.1/.test(mm) && /unit 1/i.test(mm) && /12/.test(mm) && /4321/.test(mm), mm);
-    check("UI-04 Modbus cancel sends nothing", simAfter.holding[0] === simBefore.holding[0],
+      /127\.0\.0\.1/.test(mm) && /unit\s*1/i.test(mm) && /12/.test(mm) && /4321/.test(mm), mm);
+    if (mm) await page.click(".confirm-cancel");
+    await page.waitForTimeout(400);
+    const simAfter = (await api(`/api/modbus/sim/registers?unit=1&start=12&count=1`));
+    check("UI-04 Modbus cancel sends nothing", simAfter.holding[0] === simBefore.holding[0]
+      && simMid.holding[0] === simBefore.holding[0],
       `${simBefore.holding[0]} -> ${simAfter.holding[0]}`);
 
     // ---- UI-05 Modbus: double click = one write
-    dialogAction = "accept";
     const nBefore = (simAfter.writes || []).length;
     await page.fill("#modWriteValue", "4322");
     await page.dblclick("#modWriteBtn");
+    await cardText("mod");
+    await page.click(".confirm-ok");
     await page.waitForTimeout(1500);
     const simEnd = await api(`/api/modbus/sim/registers?unit=1&start=12&count=1`);
     const newWrites = (simEnd.writes || []).filter((w) => w.address === 12 && w.value === 4322).length;
     check("UI-05 Modbus double click = one write", newWrites === 1, `${newWrites} (log ${nBefore}->${(simEnd.writes || []).length})`);
 
+    check("UI no native dialogs", dialogs.length === 0, JSON.stringify(dialogs));
     check("UI no page errors", errors.length === 0, errors.join(" | "));
   } catch (exc) {
     check("e2e harness", false, exc.stack || exc);

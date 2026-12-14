@@ -153,6 +153,10 @@ E2E_IDS = [
     "UI-04 Modbus confirm shown", "UI-04 Modbus confirm names target/unit/address/value",
     "UI-04 Modbus cancel sends nothing", "UI-05 Modbus double click = one write",
     "UI-11 header", "UI-11 row has units", "UI no page errors",
+    "UI-01 Esc cancels", "UI-01 nothing sent before confirm",
+    "UI-02 form locked while confirming", "UI-05 double click opens one confirm",
+    "UI-06 life-safety second step needs tick", "UI-06 life-safety cancel sends nothing",
+    "UI no native dialogs",
 ]
 
 
@@ -163,3 +167,23 @@ def test_ui_e2e(e2e_results, check_id):
     found = [r for r in e2e_results if r["id"] == check_id]
     assert found, f"{check_id} not reached"
     assert found[0]["ok"], found[0]["detail"]
+
+
+def test_writes_use_inline_confirm_not_native_dialog():
+    """UI-01 -- write / relinquish / Modbus write are confirmed in the inline
+    card (askConfirm), never a browser confirm() that can be suppressed."""
+    for fn in ("submitWriteOnce", "modWriteOnce"):
+        start = JS.index(f"async function {fn}(")
+        body = JS[start:JS.index("\n  }\n", start)]
+        assert "askConfirm(" in body, fn
+        assert "window.confirm" not in body, fn
+
+
+def test_display_scale_setting_is_validated():
+    """UI -- disp_scale accepts auto or a listed percentage, anything else
+    falls back to auto."""
+    import settings
+    clean = settings.SPEC["disp_scale"][0]
+    assert settings.DEFAULTS["disp_scale"] == "auto"
+    assert clean("125") == "125" and clean(150) == "150"
+    assert clean("999") == "auto" and clean("x; drop") == "auto"
