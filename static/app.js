@@ -3004,7 +3004,7 @@ async function loadDevice(refresh) {
       '<label class="field"><span>Probe</span><select id="modScanFunction">' +
       modOption(MOD_FUNCTIONS, m.scanFunction) +
       "</select></label>" +
-      '<label class="field"><span>Address</span>' +
+      '<label class="field" title="Modbus PDU address, counted from 0. Register 40001 / coil 00001 in Modicon notation is address 0."><span>Address (0-based)</span>' +
       `<input id="modScanAddress" type="number" min="0" max="65535" value="${esc(m.scanAddress)}"></label>` +
       '<button class="btn" id="modScanBtn">' + icon("radar") + " Scan</button>" +
       "</div>" +
@@ -3030,7 +3030,8 @@ async function loadDevice(refresh) {
       `<span>${simRunning ? `Serving units ${esc((m.sim.units || []).join(", "))} on port ${esc(m.sim.port)}` : "Stopped"}</span>` +
       "</div>" +
       '<div class="mod-note">A real Modbus TCP slave on your machine: holding registers 0–19 hold ' +
-      "100 + 7·n, a float 21.5 sits at 40001/2 (address 100), a 32-bit counter 123456 at 110/111. " +
+      "100 + 7·n, a float 21.5 sits at addresses 100–101 (40101/40102), a 32-bit counter 123456 at " +
+      "110–111 (40111/40112). Addresses here are 0-based: Modicon 40001 is address 0. " +
       "Point the master at 127.0.0.1 and the simulator port to try every screen without hardware.</div>";
     grid.appendChild(simCard);
     main.appendChild(grid);
@@ -3048,7 +3049,7 @@ async function loadDevice(refresh) {
       '<label class="field"><span>Function</span><select id="modFunction">' +
       modOption(MOD_FUNCTIONS, m.function) +
       "</select></label>" +
-      '<label class="field"><span>Start address</span>' +
+      '<label class="field" title="Modbus PDU address, counted from 0. Register 40001 / coil 00001 in Modicon notation is address 0."><span>Start address (0-based)</span>' +
       `<input id="modAddress" type="number" min="0" max="65535" value="${esc(m.address)}"></label>` +
       '<label class="field"><span>Quantity</span>' +
       `<input id="modCount" type="number" min="1" max="125" value="${esc(m.count)}"></label>` +
@@ -3099,7 +3100,7 @@ async function loadDevice(refresh) {
         )
         .join("") +
       "</select></label>" +
-      '<label class="field"><span>Address</span>' +
+      '<label class="field" title="Modbus PDU address, counted from 0. Register 40001 / coil 00001 in Modicon notation is address 0."><span>Address (0-based)</span>' +
       `<input id="modWriteAddress" type="number" min="0" max="65535" value="${esc(m.writeAddress)}"></label>` +
       '<label class="field grow"><span>Value' +
       (wKind === "registers" ? " (comma separated)" : wKind === "coils" ? " (1/0, comma separated)" : "") +
@@ -3360,6 +3361,18 @@ async function loadDevice(refresh) {
       toast("Connect to a Modbus device first", "error");
       return;
     }
+    // Never stack a read on one still in flight: on a slow RTU line a 2 s
+    // auto-poll would otherwise queue requests faster than the bus drains.
+    if (m.reading) return;
+    m.reading = true;
+    try {
+      await modReadOnce(m);
+    } finally {
+      m.reading = false;
+    }
+  }
+
+  async function modReadOnce(m) {
     modCapture();
     try {
       const data = await postJson("/api/modbus/read", {
@@ -3387,7 +3400,27 @@ async function loadDevice(refresh) {
     }
   }
 
+  /** Modicon reference for a 0-based PDU address, e.g. holding 0 -> 40001. */
+  function modiconRef(kind, address) {
+    const base = kind === "coil" || kind === "coils" ? 0 : 4;
+    const n = Number(address) + 1;
+    return n <= 9999 ? `${base}${String(n).padStart(4, "0")}`
+                     : `${base}${String(n).padStart(5, "0")}`;
+  }
+
   async function modWrite() {
+    const m = mod();
+    // One write at a time: a double-click must never send the command twice.
+    if (m.writing) return;
+    m.writing = true;
+    try {
+      await modWriteOnce();
+    } finally {
+      m.writing = false;
+    }
+  }
+
+  async function modWriteOnce() {
     modCapture();
     const m = mod();
     if (!m.connected) {
@@ -3408,12 +3441,19 @@ async function loadDevice(refresh) {
       body.value = m.writeFormat === "f32" || m.writeFormat === "f32s" ? Number(raw) : raw;
     } else {
       body.values = raw.split(/[\s,]+/).filter(Boolean);
-      if (m.writeFormat === "f32" || m.writeFormat === "f32s" ||
-          m.writeFormat === "u32" || m.writeFormat === "i32" ||
-          m.writeFormat === "f32s") {
-        body.values = [Number(raw)];
-      }
+      // Every token is validated and encoded by the server in the chosen format.
     }
+    // A Modbus write has no priority and no relinquish: it changes the
+    // device immediately.  Always confirm, naming every part of the target.
+    const target = m.mode === "rtu" ? (m.serial_port || "serial port") : `${m.host}:${m.port}`;
+    const what = { coil: "coil", coils: "coils", register: "holding register",
+                   registers: "holding registers" }[m.writeKind] || m.writeKind;
+    const msg = `Write ${raw} (${m.writeKind === "coil" || m.writeKind === "coils" ? "on/off" : m.writeFormat}) ` +
+      `to ${what} at address ${m.writeAddress} (${modiconRef(m.writeKind, m.writeAddress)})\n` +
+      `on unit ${m.unit} at ${target}?\n\nThis changes the device immediately.`;
+    if (!window.confirm(msg)) return;
+    const btn = $("#modWriteBtn");
+    if (btn) btn.disabled = true;
     try {
       const data = await postJson("/api/modbus/write", body);
       toast(`Wrote ${data.values.join(", ")} to ${data.address} (unit ${data.unit})`, "info");
@@ -3421,6 +3461,9 @@ async function loadDevice(refresh) {
       loadAudit();
     } catch (err) {
       toast(err.message, "error");
+    } finally {
+      const again = $("#modWriteBtn");
+      if (again) again.disabled = false;
     }
   }
 
