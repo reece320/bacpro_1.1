@@ -27,6 +27,9 @@
 }
 
 * { box-sizing: border-box; }
+/* One quiet, neutral scrollbar style everywhere (no system accent colour). */
+* { scrollbar-width: thin; scrollbar-color: #b9c5d0 transparent; }
+*:hover { scrollbar-color: #94a3b2 transparent; }
 [hidden] { display: none !important; }
 html, body { height: 100%; }
 body {
@@ -80,7 +83,7 @@ button { cursor: pointer; }
 .shell {
   display: grid;
   grid-template-columns: 74px var(--sb-w, 320px) minmax(0, 1fr) 0;
-  height: calc(100vh - 54px - 26px); overflow: hidden;
+  height: calc(var(--app-h, 100vh) - 54px - 26px); overflow: hidden;
   transition: grid-template-columns .18s ease;
 }
 .shell.drawer-open { grid-template-columns: 74px var(--sb-w, 320px) minmax(0, 1fr) var(--dw, 392px); }
@@ -462,6 +465,35 @@ body.dw-resizing .shell { transition: none; }
 .command-actions .btn { flex: 1; }
 .warn-note { font-size: 10.5px; color: #8a5a00; background: #fff8e8; border: 1px solid #f3e2b8; border-radius: 5px; padding: 6px 8px; line-height: 1.5; }
 
+/* inline write / relinquish confirmation */
+.confirm-slot:empty { display: none; }
+.confirm-card {
+  margin-top: 8px; background: #fff; border: 1px solid var(--line); border-left: 3px solid var(--blue);
+  border-radius: var(--radius); box-shadow: var(--shadow); padding: 12px 14px;
+  animation: slide-in .16s ease-out;
+}
+.confirm-card.danger { border-left-color: var(--red); background: #fff7f6; border-color: #f4c9c6; }
+.confirm-head { display: flex; align-items: center; gap: 8px; font-weight: 700; font-size: 12.5px; color: var(--ink); margin-bottom: 10px; }
+.confirm-head .ico { color: var(--blue); }
+.confirm-card.danger .confirm-head, .confirm-card.danger .confirm-head .ico { color: var(--red-dark); }
+.confirm-rows {
+  display: grid; grid-template-columns: max-content 1fr; gap: 5px 14px; margin: 0 0 10px;
+  font-size: 12px; line-height: 1.4;
+}
+.confirm-rows dt { color: var(--ink-3); font-weight: 600; font-size: 10.5px; text-transform: uppercase; letter-spacing: .05em; padding-top: 1px; }
+.confirm-rows dd { margin: 0; color: var(--ink); overflow-wrap: anywhere; }
+.confirm-rows dd.mono { font-family: var(--mono); font-size: 11.5px; }
+.confirm-rows dd.strong { font-weight: 700; }
+.confirm-note { font-size: 11px; color: var(--ink-2); background: var(--line-2); border-radius: 5px; padding: 6px 8px; margin-bottom: 10px; line-height: 1.45; }
+.confirm-card.danger .confirm-note { background: #fde8e6; color: var(--red-dark); }
+.confirm-ack { display: flex !important; flex-direction: row !important; align-items: center; gap: 8px; font-size: 11.5px; font-weight: 600; color: var(--ink); margin-bottom: 10px; cursor: pointer; }
+.confirm-ack input { width: auto !important; margin: 0; }
+.confirm-actions { display: flex; gap: 6px; justify-content: flex-end; }
+.confirm-actions .btn { min-width: 84px; }
+.btn.danger { background: var(--red-dark); border-color: var(--red-dark); color: #fff; }
+.btn.danger:hover { background: #9a150f; border-color: #9a150f; }
+.mod-card .confirm-card { max-width: 560px; }
+
 /* toasts */
 .toasts { position: fixed; right: 16px; bottom: 40px; display: flex; flex-direction: column; gap: 8px; z-index: 60; }
 .toast {
@@ -469,6 +501,9 @@ body.dw-resizing .shell { transition: none; }
   box-shadow: var(--shadow-lg); font-size: 12px; max-width: 340px;
   border-left: 3px solid #3ddc84; animation: slide-in .18s ease-out;
 }
+/* With the point drawer open, toasts move to the bottom centre so they never
+   cover the drawer's write / relinquish confirmation. */
+body:has(.shell.drawer-open) .toasts { right: auto; left: 50%; transform: translateX(-50%); align-items: center; }
 .toast.error { border-left-color: var(--red); }
 .toast.info { border-left-color: #4aa3e8; }
 @keyframes slide-in { from { transform: translateY(8px); opacity: 0; } to { transform: none; opacity: 1; } }
@@ -668,7 +703,8 @@ table.reg.traffic td.err { color: var(--red-dark); font-weight: 600; font-family
    pinned, and every row is exactly ROW_H tall so offsets are pure arithmetic. */
 .table-wrap.card {
   display: flex; flex-direction: column; overflow: hidden;
-  height: calc(100dvh - 340px); min-height: 320px;
+  /* fitPointsTable() sets the exact height; this is the first-paint guess. */
+  height: calc(var(--app-h, 100dvh) - 340px); min-height: 240px;
 }
 .table-wrap.card .table-scroll { flex: 1 1 auto; min-height: 0; overflow: auto; }
 .table-wrap.card .table-foot { flex: 0 0 auto; border-top: 1px solid var(--line-2); background: #fff; }
@@ -975,7 +1011,7 @@ body.dense .table-wrap td { padding-top: 2px; padding-bottom: 2px; }
 }
 .sb-guide[open] > summary::after { transform: rotate(-135deg); }
 .sb-guide-body {
-  max-height: 40vh; overflow: auto;
+  max-height: calc(var(--app-h, 100vh) * .4); overflow: auto;
   padding: 2px 14px 12px;
   font-size: 11px; line-height: 1.6; color: var(--ink-2);
 }
@@ -1134,7 +1170,7 @@ body.dense .table-wrap td { padding-top: 2px; padding-bottom: 2px; }
   }
   .sidebar {
     display: flex; position: fixed; z-index: 45; left: 0; top: 54px; bottom: 26px;
-    width: min(340px, 92vw); box-shadow: var(--shadow-lg);
+    width: min(340px, calc(var(--app-w, 100vw) * .92)); box-shadow: var(--shadow-lg);
     transform: translateX(-100%); visibility: hidden;
     transition: transform .18s ease, visibility 0s linear .18s;
   }

@@ -775,7 +775,7 @@ behaviour rather than decoration:
 | Discovery | Who-Is wait, global broadcast, routed networks, auto-open first device, re-verify, report missing |
 | Polling | Refresh interval, pause while the window is in the background |
 | Writes & overrides | Default priority, confirm before writing, relinquish-all behaviour |
-| Display | Units, decimal places, descriptions, row density, opening tab, default sort |
+| Display | Units, decimal places, descriptions, row density, display scale (Auto fits the console to your screen, or a fixed 80–200 %), opening tab, default sort |
 | Routing & BBMD | BBMD address, foreign-device TTL, auto-registration, hidden networks |
 | Adapters | Preferred network card, extra directed broadcast addresses |
 | Cache & export | Cache lifetime in hours, CSV or JSON export, three cache-clearing buttons |
@@ -1134,9 +1134,12 @@ value** link discards your pending entry and re-syncs immediately.
   control to whatever is next in the array — usually the sequence or schedule.
 * To release everything, relinquish each slot you own. A point is only back to
   **Normal** once no slot above the relinquish-default holds a value.
-* Every write and relinquish asks for confirmation, naming the controller, device
-  instance, address, object, point, value and priority. The confirmation cannot be
-  switched off. Priorities **1–2** (life safety) need a second, explicit confirmation, the
+* Every write and relinquish opens a confirmation card directly below the Write and
+  Relinquish buttons, naming the controller, device instance, address, object, point,
+  value and priority. Nothing is sent until you press its confirm button. Cancel or Esc
+  sends nothing, and the form is locked while the card is open. The confirmation cannot
+  be switched off. Priorities **1–2** (life safety) need a second step in a red card, where
+  you tick that the action is agreed with the site. The
   API refuses them without `confirm_life_safety: true`, and the default priority can only
   be set to 3–16.
 
