@@ -36,37 +36,11 @@ BVLC_DISTRIBUTE_BROADCAST = 0x09
 BVLC_UNICAST = 0x0A
 BVLC_BROADCAST = 0x0B
 
-# Reject-PDU reason codes (ASHRAE 135 Table 18-9).  The two that matter to a
-# commissioning console are 7 (the request was too big -- halve and retry) and
-# 9 (the device does not implement the service -- stop asking).
-REJECT_REASONS = {
-    0: "other",
-    1: "buffer-overflow",
-    2: "incoherent-parameters",
-    3: "invalid-parameter-data-type",
-    4: "invalid-tag",
-    5: "missing-required-parameter",
-    6: "parameter-out-of-range",
-    7: "too-many-arguments",
-    8: "undefined-enumeration",
-    9: "unrecognized-service",
-    10: "non-segmented-response-not-supported",
-    11: "secure-transport-not-supported",
-    12: "security-error",
-    13: "addressing-error",
-    14: "write-bdt-failed",
-    15: "read-bdt-failed",
-    16: "register-foreign-device-failed",
-    17: "abort-buffer-overflow",
-    18: "abort-invalid-apdu-in-this-state",
-    19: "abort-preempted-by-higher-priority-task",
-    20: "abort-segmentation-not-supported",
-    21: "abort-window-size-out-of-range",
-    22: "abort-application-exceeded-reply-time",
-    23: "abort-out-of-resources",
-    24: "abort-tsm-timeout",
-    25: "abort-apdu-too-long",
-}
+# Reject / abort / error enumerations live in errors.py, generated from the
+# standard.  Reject reason 7 (too-many-arguments) means "halve and retry";
+# 9 (unrecognized-service) means the device does not implement the service.
+from .errors import (ABORT_REASONS, ERROR_CLASSES, ERROR_CODES,  # noqa: E402,F401
+                     REJECT_REASONS, abort_text, error_text, reject_text)
 
 # BVLC-Result codes (ASHRAE 135 Table 5-1)
 BVLC_RESULT_CODES = {
@@ -81,17 +55,6 @@ BVLC_RESULT_CODES = {
     0x0060: "distribute-broadcast: incorrect length",
 }
 
-ERROR_CODES = {
-    0: "other",
-    9: "write access denied",
-    32: "unknown property",
-    37: "value out of range",
-    40: "invalid data type",
-    42: "invalid configuration data",
-    45: "invalid priority",
-    50: "property is not an array",
-    51: "invalid array index",
-}
 
 DEFAULT_PORT = 47808
 DEMO_PORT = 47809
@@ -364,6 +327,19 @@ class BacnetError(Exception):
         super().__init__(message)
         self.error_class = error_class
         self.error_code = error_code
+
+
+def apdu_failure(apdu: bytes) -> "BacnetError":
+    """Plain-language error for an Error, Reject or Abort APDU (any data link)."""
+    pdu_type = apdu[0] & 0xF0 if apdu else None
+    reason = apdu[2] if len(apdu) > 2 else None
+    if pdu_type == 0x50:
+        return BacnetClient._parse_error(apdu)
+    if pdu_type == 0x60:
+        return BacnetError(f"Request rejected by device ({reject_text(reason)})")
+    if pdu_type == 0x70:
+        return BacnetError(f"Request aborted by device ({abort_text(reason)})")
+    return BacnetError(f"unexpected APDU type 0x{(pdu_type or 0):02X}")
 
 
 class BacnetTimeout(BacnetError):
@@ -862,11 +838,13 @@ class BacnetClient:
                 # the *third* octet; reading the second one took the invoke ID
                 # for the reason, so the two were told apart at random.
                 reason = apdu[2] if len(apdu) > 2 else None
-                label = REJECT_REASONS.get(reason, "unknown")
                 slot["error"] = BacnetError(
-                    f"Request rejected by device (reason {reason}: {label})")
+                    f"Request rejected by device ({reject_text(reason)})")
             else:
-                slot["error"] = BacnetError("Request aborted by device")
+                # Abort-PDU (clause 20.1.9): type|server, invoke ID, reason.
+                reason = apdu[2] if len(apdu) > 2 else None
+                slot["error"] = BacnetError(
+                    f"Request aborted by device ({abort_text(reason)})")
             slot["event"].set()
 
     def _handle_segment(self, apdu: bytes, addr):
@@ -1472,9 +1450,8 @@ class BacnetClient:
             error_class, offset = enc.decode_app(tag, apdu, offset, length)
             tag, context, length, offset = enc.read_tag(apdu, offset)
             error_code, offset = enc.decode_app(tag, apdu, offset, length)
-            label = ERROR_CODES.get(error_code, f"code {error_code}")
             return BacnetError(
-                f"Device rejected request: {label} (class {error_class}, code {error_code})",
+                f"Device rejected request: {error_text(error_class, error_code)}",
                 error_class=error_class, error_code=error_code,
             )
         except Exception:

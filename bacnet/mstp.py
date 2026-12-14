@@ -496,7 +496,8 @@ class MstpClient:
                       prop_id: int, array_index: Optional[int] = None,
                       timeout: float = 3.0, retries: int = 1):
         from . import encoding as enc
-        from .client import BacnetError, BacnetTimeout, parse_complex_ack
+        from .client import (BacnetError, BacnetTimeout, apdu_failure,
+                             parse_complex_ack)
 
         last_error = None
         for _ in range(retries + 1):
@@ -517,8 +518,8 @@ class MstpClient:
             pdu_type = response[0] & 0xF0
             if pdu_type == 0x30:
                 return parse_complex_ack(response)["value"]
-            if pdu_type == 0x50:
-                raise BacnetError("BACnet error response over MS/TP")
+            if pdu_type in (0x50, 0x60, 0x70):
+                raise apdu_failure(response)
             last_error = BacnetError(f"unexpected APDU type 0x{pdu_type:02X}")
         raise last_error or BacnetTimeout("MS/TP read timed out")
 
@@ -557,16 +558,10 @@ class MstpClient:
                             for e in entries}
                 last_error = BacnetError("unexpected service in MS/TP ComplexACK")
                 continue
-            if pdu_type == 0x60:
+            if pdu_type in (0x50, 0x60, 0x70):
                 # Same wording as the IP client, so the server can tell "RPM is
                 # not implemented" (reason 9) from "that request was too big".
-                reason = response[2] if len(response) > 2 else None
-                raise BacnetError(
-                    f"Request rejected by device (reason {reason}) over MS/TP")
-            if pdu_type == 0x70:
-                raise BacnetError("Request aborted by device over MS/TP")
-            if pdu_type == 0x50:
-                raise BacnetError("device refused ReadPropertyMultiple over MS/TP")
+                raise apdu_failure(response)
             last_error = BacnetError(f"unexpected APDU type 0x{pdu_type:02X}")
         raise last_error or BacnetTimeout("MS/TP ReadPropertyMultiple timed out")
 
@@ -583,7 +578,7 @@ class MstpClient:
                        array_index: Optional[int] = None,
                        timeout: float = 3.0) -> bool:
         from . import encoding as enc
-        from .client import BacnetError
+        from .client import BacnetError, apdu_failure
 
         invoke = self._next_invoke()
         apdu = bytes([0x00, 0x05, invoke, 0x0F])
@@ -600,4 +595,4 @@ class MstpClient:
         pdu_type = response[0] & 0xF0
         if pdu_type == 0x20:
             return True
-        raise BacnetError(f"write rejected (APDU 0x{pdu_type:02X})")
+        raise apdu_failure(response)

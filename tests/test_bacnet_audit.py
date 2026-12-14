@@ -312,6 +312,8 @@ def test_reject_and_abort_reasons(server):
     for code, label in table(RejectReason).items():
         assert _norm(bc.REJECT_REASONS.get(code, "")) == label, code
     for code, label in table(AbortReason).items():
+        if code >= 64:      # vendor range (bacpypes3-local), not ASHRAE
+            continue
         assert _norm(bc.ABORT_REASONS.get(code, "")) == label, code
 
     client = server.ip_client
