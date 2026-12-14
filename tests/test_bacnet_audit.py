@@ -423,3 +423,20 @@ def test_routed_write_never_falls_back_to_router(server, bsim_factory):
     assert not wrong, f"write landed on the router's own object: {wrong}"
     with pytest.raises(BacnetError):
         server.link_read(addr, 1, 1, 77, device=7002)  # must not read the router's name
+
+
+def test_write_to_shared_router_address_needs_device(server, api, bsim_factory):
+    """BN-11c -- several controllers share a router's address: a write that
+    does not name its device instance must be refused, not guessed."""
+    sim = bsim_factory(SlowDownstreamRouter)
+    server.ip_client.who_is(targets=[_addr(sim)], timeout=1.2, global_broadcast=True)
+    body = {"address": f"127.0.0.1:{sim.port}", "object_type": 1, "instance": 1,
+            "value": 12.0, "priority": 8}
+    sim.write_log.clear()
+    res = api.post("/api/write", json=body)
+    assert res.status_code == 400, res.get_json()
+    assert "device" in res.get_json()["error"].lower()
+    assert sim.write_log == []
+    res = api.post("/api/write", json=dict(body, device_instance=7002))
+    assert res.status_code == 200, res.get_json()
+    api.post("/api/write", json=dict(body, device_instance=7002, relinquish=True))

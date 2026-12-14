@@ -3251,6 +3251,21 @@ def api_write():
                                  "life-safety command is really intended."}), 400
     if not relinquish and value in (None, ""):
         return jsonify({"error": "value is required"}), 400
+    if device is None:
+        try:
+            kind_, ip_addr = resolve_address(address)
+        except (ValueError, TypeError):
+            kind_, ip_addr = None, None
+        if kind_ == "ip":
+            sharing = {key[2] for key, _entry in ip_client._routes_for_address(ip_addr)
+                       if len(key) > 2 and key[2]}
+            if len(sharing) > 1:
+                # Several controllers answer from this address (a router and
+                # the devices behind it).  Without an instance the write would
+                # go to whichever answered last -- refuse to guess.
+                return jsonify({"error": f"{len(sharing)} BACnet devices share "
+                                         f"{ip_addr[0]}:{ip_addr[1]} (a router). "
+                                         "Name the target with device_instance."}), 400
 
     started = time.time()
     entry = {
