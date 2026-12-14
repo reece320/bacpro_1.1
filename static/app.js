@@ -2383,6 +2383,18 @@ async function loadDevice(refresh) {
 
   async function submitWrite(o, relinquish) {
     if (!state.selected) return;
+    // One write at a time: a double-click or a key repeat must never send the
+    // same command twice.
+    if (state.writeInFlight) return;
+    state.writeInFlight = true;
+    try {
+      await submitWriteOnce(o, relinquish);
+    } finally {
+      state.writeInFlight = false;
+    }
+  }
+
+  async function submitWriteOnce(o, relinquish) {
     const priority = Number($("#cmdPriority").value);
     let value = null;
     if (!relinquish) {
@@ -2396,12 +2408,29 @@ async function loadDevice(refresh) {
       else if (o.type === 19) value = Number(raw);
       else if (o.type === 0 || o.type === 1 || o.type === 2) value = Number(raw);
     }
-    if (cfg("write_confirm")) {
-      const what = relinquish
-        ? `Relinquish ${o.name}? The point returns to automatic control.`
-        : `Write ${value} to ${o.name} at priority ${priority}?`;
-      if (!window.confirm(what)) return;
+    // The confirmation is not optional: a write changes real plant.  It names
+    // everything the operator needs to catch a wrong target -- controller,
+    // instance, address, object, point, value and priority.
+    const sel = state.selected;
+    const objLabel = `${o.type_name || "object type " + o.type} ${o.instance}`;
+    const target = `${sel.device.name || "device"} (device ${sel.instance}, ${sel.address})`;
+    let what;
+    if (relinquish) {
+      const occupied = (state.priority || [])
+        .map((v, i) => (v !== null && v !== undefined ? i + 1 : null))
+        .filter((p) => p !== null);
+      const slots = cfg("write_relinquish_all") === true
+        ? occupied.filter((p) => p >= priority)
+        : [priority];
+      what = `Relinquish (write NULL) ${slots.length ? slots.map((p) => "P" + p).join(", ")
+        : "P" + priority} on ${o.name} [${objLabel}]\non ${target}?\n\n` +
+        "The point returns to the next priority or its relinquish default.";
+    } else {
+      const shown = formatPriorityValue(value, o);
+      what = `Write ${shown}${String(shown) !== String(value) ? ` (${value})` : ""} to ` +
+        `${o.name} [${objLabel}]\non ${target}\nat priority ${priority}?`;
     }
+    if (!window.confirm(what)) return;
     // ASHRAE 135 Table 19-1: 1-2 are life-safety slots.  Always a second,
     // explicit question, and the server refuses without it.
     const lifeSafety = priority <= 2;
@@ -3623,7 +3652,6 @@ async function loadDevice(refresh) {
         { key: "write_priority", label: "Default priority", type: "select",
           options: Array.from({ length: 14 }, (_, i) => [String(i + 3),
             i + 3 === 8 ? "8 — operator" : String(i + 3)]) },
-        { key: "write_confirm", label: "Ask before writing", type: "toggle" },
         { key: "write_relinquish_all", label: "Relinquish clears lower priorities too", type: "toggle",
           hint: "On also releases occupied slots below the selected one (down to 16). "
             + "A slot above the selected priority is never released. Off releases only "

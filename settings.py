@@ -144,7 +144,9 @@ SPEC = {
     "write_priority": (lambda v: _as_int(v, DEFAULT_PRIORITY, MIN_DEFAULT_PRIORITY,
                                          MAX_PRIORITY),
                        DEFAULT_PRIORITY),
-    "write_confirm": (lambda v: _as_bool(v, True), True),
+    # Kept for old settings files but always True: the write confirmation
+    # cannot be switched off.
+    "write_confirm": (lambda v: True, True),
     # Off by default: Relinquish releases only the slot the operator chose.
     "write_relinquish_all": (lambda v: _as_bool(v, False), False),
     # display
