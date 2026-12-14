@@ -83,6 +83,107 @@ def _int(body, key, default):
         return default
 
 
+class BadRequest(ValueError):
+    """Input the operator must correct; answered with HTTP 400."""
+
+
+def _strict_int(raw, what: str, low: int, high: int) -> int:
+    """An integer in [low, high] or BadRequest -- never a silent clamp or mask."""
+    if isinstance(raw, bool):
+        raise BadRequest(f"{what} must be a number")
+    try:
+        if isinstance(raw, float):
+            if not raw.is_integer():
+                raise ValueError
+            value = int(raw)
+        else:
+            value = int(str(raw).strip(), 10)
+    except (TypeError, ValueError):
+        raise BadRequest(f"{what} must be a whole number, got {raw!r}") from None
+    if not low <= value <= high:
+        raise BadRequest(f"{what} must be {low}-{high}, got {value}")
+    return value
+
+
+def _unit_arg(body):
+    """Per-request unit id, validated (Modbus over Serial Line 2.2).
+
+    0 is the broadcast address: every slave on the line acts on it and none
+    answers, so a broadcast write cannot be confirmed and is refused here.
+    248-255 are reserved.  Values are never masked to 8 bits.
+    """
+    raw = body.get("unit")
+    if raw in (None, ""):
+        return None
+    if str(raw).strip() == "0":
+        raise BadRequest("unit 0 is the Modbus broadcast address: every device on "
+                         "the line would act on it and none can confirm. Use the "
+                         "unit id of one device (1-247).")
+    return _strict_int(raw, "unit id", 1, 247)
+
+
+def _bad(exc):
+    return jsonify({"error": str(exc)}), 400
+
+
+def _tokens(raw):
+    if raw in (None, "", []):
+        return []
+    if isinstance(raw, str):
+        raw = [raw]
+    out = []
+    for item in raw:
+        if isinstance(item, str):
+            out.extend(t for t in item.replace(",", " ").split() if t)
+        else:
+            out.append(item)
+    return out
+
+
+def _plan_write(kind, fmt, body, address):
+    """Validate a write completely before anything goes on the wire.
+
+    Returns ``(kind, values)`` where values are coil booleans or raw 16-bit
+    registers.  Raises BadRequest for anything that does not fit: a value
+    outside the data type, too many items (MB-AP 6.11 / 6.12), or a block
+    that runs past address 65535.
+    """
+    if kind in ("coil", "coils"):
+        raw = [body.get("value")] if kind == "coil" else _tokens(body.get("values"))
+        if not raw or raw == [None]:
+            raise BadRequest("no coil values supplied")
+        values = []
+        for item in raw:
+            text = str(item).strip().lower()
+            if isinstance(item, bool) or text in ("1", "0", "true", "false", "on", "off"):
+                values.append(item if isinstance(item, bool) else text in ("1", "true", "on"))
+            else:
+                raise BadRequest(f"coil value {item!r} must be on/off, true/false or 1/0")
+        if len(values) > mc.MAX_WRITE_BITS:
+            raise BadRequest(f"at most {mc.MAX_WRITE_BITS} coils per write")
+    elif kind in ("register", "registers"):
+        if fmt not in mc.FORMATS:
+            raise BadRequest(f"unknown format {fmt}")
+        raw = [body.get("value")] if kind == "register" else _tokens(body.get("values"))
+        if not raw or raw == [None] or raw == [""]:
+            raise BadRequest("no register values supplied")
+        values = []
+        for item in raw:
+            try:
+                values.extend(mc.encode_registers(item, fmt))
+            except (TypeError, ValueError, OverflowError) as exc:
+                raise BadRequest(f"value {item!r}: {exc}") from None
+        if kind == "register" and len(values) != 1:
+            raise BadRequest("single-register writes need a 16-bit format")
+        if len(values) > mc.MAX_WRITE_REGISTERS:
+            raise BadRequest(f"at most {mc.MAX_WRITE_REGISTERS} registers per write")
+    else:
+        raise BadRequest(f"unknown write kind {kind}")
+    if address + len(values) - 1 > 65535:
+        raise BadRequest("the block runs past address 65535")
+    return kind, values
+
+
 def register(app, audit=None):
     global _AUDIT_FN
     if audit is not None:
@@ -108,10 +209,23 @@ def register(app, audit=None):
     def api_modbus_connect():
         body = request.get_json(silent=True) or {}
         mode = str(body.get("mode", "tcp")).lower()
-        unit = _int(body, "unit", 1)
-        timeout = float(body.get("timeout", 2.0) or 2.0)
-        if not 1 <= unit <= 247:
-            return jsonify({"error": "unit id must be 1-247"}), 400
+        try:
+            unit = _strict_int(body.get("unit", 1), "unit id", 1, 247)
+            timeout = float(body.get("timeout", 2.0) or 2.0)
+            if not 0.05 <= timeout <= 30:
+                raise BadRequest("timeout must be 0.05-30 s")
+            port_raw = body.get("port", 502)
+            port = _strict_int(502 if port_raw in (None, "") else port_raw,
+                               "port", 1, 65535)
+            baudrate = _strict_int(body.get("baudrate", 9600), "baud rate", 300, 921600)
+            stopbits = _strict_int(body.get("stopbits", 1), "stop bits", 1, 2)
+            bytesize = _strict_int(body.get("bytesize", 8), "data bits", 7, 8)
+            parity = str(body.get("parity", "N")).upper()[:1] or "N"
+            if parity not in ("N", "E", "O"):
+                raise BadRequest("parity must be N, E or O")
+        except (BadRequest, TypeError, ValueError) as exc:
+            return _bad(exc if isinstance(exc, BadRequest) else
+                        BadRequest(f"timeout must be a number of seconds"))
 
         _disconnect()
         try:
@@ -121,17 +235,16 @@ def register(app, audit=None):
                     return jsonify({"error": "serial port is required"}), 400
                 transport = RtuTransport(
                     port,
-                    baudrate=_int(body, "baudrate", 9600),
-                    parity=str(body.get("parity", "N")),
-                    stopbits=_int(body, "stopbits", 1),
-                    bytesize=_int(body, "bytesize", 8),
+                    baudrate=baudrate,
+                    parity=parity,
+                    stopbits=stopbits,
+                    bytesize=bytesize,
                     timeout=timeout,
                 )
                 target = f"{port} @ {transport.baudrate} {transport.parity}{transport.bytesize}{transport.stopbits}"
                 kind = "rtu"
             else:
                 host = str(body.get("host", "127.0.0.1")).strip() or "127.0.0.1"
-                port = _int(body, "port", 502)
                 transport = TcpTransport(host, port, timeout=timeout)
                 transport._connect()      # fail fast on a bad host/port
                 target = f"{host}:{port}"
@@ -169,7 +282,10 @@ def register(app, audit=None):
         function = _int(body, "function", mc.FC_READ_HOLDING_REGISTERS)
         address = _int(body, "address", 0)
         count = max(1, min(125, _int(body, "count", 1)))
-        timeout = float(body.get("timeout", 0.4) or 0.4)
+        try:
+            timeout = min(5.0, max(0.05, float(body.get("timeout", 0.4) or 0.4)))
+        except (TypeError, ValueError):
+            return jsonify({"error": "timeout must be a number of seconds"}), 400
         if end - start + 1 > MAX_SCAN_UNITS:
             return jsonify({"error": "range too large"}), 400
 
@@ -199,10 +315,12 @@ def register(app, audit=None):
             return jsonify({"error": str(exc)}), 409
 
         function = _int(body, "function", mc.FC_READ_HOLDING_REGISTERS)
-        address = _int(body, "address", 0)
-        count = _int(body, "count", 10)
-        unit = body.get("unit")
-        unit = int(unit) if unit not in (None, "") else None
+        try:
+            address = _strict_int(body.get("address", 0), "address", 0, 65535)
+            count = _strict_int(body.get("count", 10), "count", 0, 65535)
+            unit = _unit_arg(body)
+        except BadRequest as exc:
+            return _bad(exc)
         fmt = str(body.get("format", "u16"))
         if function not in (mc.FC_READ_COILS, mc.FC_READ_DISCRETE_INPUTS,
                             mc.FC_READ_HOLDING_REGISTERS, mc.FC_READ_INPUT_REGISTERS):
@@ -212,6 +330,8 @@ def register(app, audit=None):
         limit = mc.MAX_READ_BITS if function in (mc.FC_READ_COILS, mc.FC_READ_DISCRETE_INPUTS) else mc.MAX_READ_REGISTERS
         if not 1 <= count <= limit:
             return jsonify({"error": f"count must be 1-{limit}"}), 400
+        if address + count - 1 > 65535:
+            return jsonify({"error": "the block runs past address 65535"}), 400
 
         started = time.time()
         try:
@@ -257,46 +377,24 @@ def register(app, audit=None):
             return jsonify({"error": str(exc)}), 409
 
         kind = str(body.get("kind", "register")).lower()
-        unit = body.get("unit")
-        unit = int(unit) if unit not in (None, "") else None
-        address = _int(body, "address", 0)
         fmt = str(body.get("format", "u16"))
+        try:
+            unit = _unit_arg(body)
+            address = _strict_int(body.get("address", 0), "address", 0, 65535)
+            plan = _plan_write(kind, fmt, body, address)
+        except BadRequest as exc:
+            return _bad(exc)
 
         try:
-            if kind == "coil":
-                value = bool(body.get("value"))
-                master.write_coil(address, value, unit=unit)
-                written = [1 if value else 0]
-            elif kind == "coils":
-                values = [bool(v) for v in (body.get("values") or [])]
-                if not values:
-                    return jsonify({"error": "no coil values supplied"}), 400
-                master.write_coils(address, values, unit=unit)
-                written = [1 if v else 0 for v in values]
-            elif kind == "register":
-                value = body.get("value")
-                if fmt in ("u16", "i16", "hex", "bin"):
-                    registers = mc.encode_registers(value, fmt)
-                else:
-                    return jsonify({"error": "single-register writes need a 16-bit format"}), 400
-                master.write_register(address, registers[0], unit=unit)
-                written = registers
-            elif kind == "registers":
-                raw = body.get("values")
-                if raw in (None, "", []):
-                    return jsonify({"error": "no register values supplied"}), 400
-                if isinstance(raw, str):
-                    registers = [int(tok, 0) for tok in raw.replace(",", " ").split()]
-                elif isinstance(raw, list) and len(raw) == 1 and isinstance(raw[0], str):
-                    registers = [int(tok, 0) for tok in raw[0].replace(",", " ").split()]
-                else:
-                    registers = [int(v) for v in raw]
-                if fmt not in ("u16", "hex", "bin"):
-                    registers = mc.encode_registers(raw[0] if isinstance(raw, list) else raw, fmt)
-                master.write_registers(address, registers, unit=unit)
-                written = registers
+            if plan[0] == "coil":
+                master.write_coil(address, plan[1][0], unit=unit)
+            elif plan[0] == "coils":
+                master.write_coils(address, plan[1], unit=unit)
+            elif plan[0] == "register":
+                master.write_register(address, plan[1][0], unit=unit)
             else:
-                return jsonify({"error": f"unknown write kind {kind}"}), 400
+                master.write_registers(address, plan[1], unit=unit)
+            written = [int(v) for v in plan[1]]
         except mc.ModbusException as exc:
             return jsonify({"error": str(exc), "exception": True, "code": exc.code}), 502
         except Exception as exc:  # noqa: BLE001
@@ -315,11 +413,12 @@ def register(app, audit=None):
     def api_modbus_sim_start():
         body = request.get_json(silent=True) or {}
         host = str(body.get("host", "127.0.0.1")).strip() or "127.0.0.1"
-        port = _int(body, "port", SIM_DEFAULT_PORT)
-        units = body.get("units") or [1, 2, 3]
-        if isinstance(units, str):
-            units = [int(tok) for tok in units.replace(",", " ").split() if tok.strip()]
-        units = [int(u) for u in units][:32] or [1]
+        try:
+            units = [_strict_int(u, "unit id", 1, 247)
+                     for u in _tokens(body.get("units") or [1, 2, 3])][:32] or [1]
+            port = _strict_int(body.get("port", SIM_DEFAULT_PORT), "port", 1, 65535)
+        except BadRequest as exc:
+            return _bad(exc)
 
         sim = STATE["simulator"]
         if sim and sim.running:

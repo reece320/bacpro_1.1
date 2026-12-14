@@ -244,8 +244,10 @@ class ModbusTcpSlave(SlaveCore):
             threading.Thread(target=self._serve, args=(conn,), daemon=True).start()
 
     def _serve(self, conn: socket.socket):
-        conn.settimeout(1.0)
         try:
+            # Inside the try: stop() may close the socket before this thread
+            # runs, and that must not surface as an unhandled thread error.
+            conn.settimeout(1.0)
             while self._running:
                 header = self._recv_exact(conn, 7, allow_idle=True)
                 if header is None:

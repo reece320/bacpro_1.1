@@ -1,0 +1,51 @@
+name: Tests
+
+# Runs the legacy self-checks and the pytest audit suite (BACnet, Modbus,
+# UI e2e in headless Chromium, robustness) on every pull request and on
+# pushes to main. Everything runs against loopback simulators only.
+
+on:
+  pull_request:
+  push:
+    branches: [main]
+  workflow_dispatch:
+
+permissions:
+  contents: read
+
+concurrency:
+  group: tests-${{ github.ref }}
+  cancel-in-progress: true
+
+jobs:
+  test:
+    runs-on: ubuntu-latest
+    timeout-minutes: 20
+    env:
+      # Fail instead of skip if node/playwright is missing, so the UI
+      # write-confirmation checks cannot be silently skipped in CI.
+      BACPRO_REQUIRE_E2E: "1"
+    steps:
+      - uses: actions/checkout@v4
+
+      - uses: actions/setup-python@v5
+        with:
+          python-version: "3.11"
+          cache: pip
+
+      - name: Install Python dependencies
+        run: |
+          python -m pip install --upgrade pip
+          pip install -r requirements.txt
+
+      - uses: actions/setup-node@v4
+        with:
+          node-version: "20"
+
+      - name: Install Playwright + Chromium (UI e2e)
+        run: |
+          npm install --no-save playwright
+          npx playwright install --with-deps chromium
+
+      - name: Run all tests
+        run: python run_tests.py

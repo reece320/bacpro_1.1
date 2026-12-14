@@ -318,8 +318,12 @@ class BacnetSimulator:
                  site_device: bool = False,
                  latency: float = 0.0,
                  silent_unknown_property: bool = False,
-                 router_net: int = 0):
+                 router_net: int = 0,
+                 host: str = "127.0.0.1"):
         self.port = port
+        # Loopback by default: the demo controllers (and the simulator's BBMD
+        # role) must never be visible to a site network the laptop is on.
+        self.host = host
         self.devices = _build_devices(large_points, site_device)
         # Router role.  When ``router_net`` is set the simulator also stands in
         # for a BACnet router with a downstream ARCNET segment carrying three
@@ -366,7 +370,7 @@ class BacnetSimulator:
         self.sock = socket.socket(socket.AF_INET, socket.SOCK_DGRAM)
         self.sock.setsockopt(socket.SOL_SOCKET, socket.SO_REUSEADDR, 1)
         self.sock.setsockopt(socket.SOL_SOCKET, socket.SO_BROADCAST, 1)
-        self.sock.bind(("0.0.0.0", self.port))
+        self.sock.bind((self.host, self.port))
         self.port = self.sock.getsockname()[1]
         self.sock.settimeout(0.25)
         self._running = True
@@ -671,7 +675,9 @@ class BacnetSimulator:
             return
         value, kind = self._lookup(obj_type, obj_instance, prop_id, index, owner)
         if value is None and kind is None:
-            self._send_error(invoke, obj_type, obj_instance, prop_id, addr)
+            error_class, code = self._missing(obj_type, obj_instance, owner)
+            self._send_error(invoke, obj_type, obj_instance, prop_id, addr,
+                             error_class=error_class, code=code)
             return
 
         body = self._encode_value(value, kind)
@@ -724,6 +730,23 @@ class BacnetSimulator:
         if found is None:
             return None, None
         return self._device_property(found, prop_id, index)
+
+    def _object_exists(self, obj_type: int, obj_instance: int, device=None) -> bool:
+        if obj_type == 8:
+            if device is not None:
+                return device["instance"] == obj_instance
+            return obj_instance in self.devices
+        candidates = [device] if device is not None else list(self.devices.values())
+        return any(p["type"] == obj_type and p["instance"] == obj_instance
+                   for d in candidates for p in d["points"])
+
+    def _missing(self, obj_type: int, obj_instance: int, device=None) -> tuple:
+        """(error-class, error-code) for a failed lookup, per 135 15.5.1.3.1:
+        object/unknown-object when the object is absent, else
+        property/unknown-property."""
+        if self._object_exists(obj_type, obj_instance, device):
+            return 2, 32
+        return 1, 31
 
     def _handle_rpm(self, apdu: bytes, addr, route=None):
         """ReadPropertyMultiple: answer every requested property in one ACK."""
@@ -807,9 +830,11 @@ class BacnetSimulator:
                 if index is not None:
                     out += enc.ctx_uint(3, index)
                 if value is None and kind is None:
-                    # unknown-property (class 2, code 32), scoped to this entry
-                    out += (enc.ctx_opening(5) + enc.ctx_uint(0, 2)
-                            + enc.ctx_uint(1, 32) + enc.ctx_closing(5))
+                    # propertyAccessError [5] Error: error-class and error-code
+                    # as application-tagged ENUMERATED (135 21, BACnet-Error).
+                    error_class, code = self._missing(otype, oinst, owner)
+                    out += (enc.ctx_opening(5) + enc.enc_enum(error_class)
+                            + enc.enc_enum(code) + enc.ctx_closing(5))
                 else:
                     out += (enc.ctx_opening(4) + self._encode_value(value, kind)
                             + enc.ctx_closing(4))
@@ -1011,10 +1036,11 @@ class BacnetSimulator:
     def _send_error(self, invoke: int, obj_type: int, obj_instance: int,
                     prop: int, addr, error_class: int = 2, code: int = 32,
                     service: int = 0x0C):
+        # 135 20.1.7 / 21: an Error-PDU for ReadProperty or WriteProperty
+        # carries just BACnet-Error -- error-class and error-code, both
+        # application-tagged ENUMERATED.
         apdu = (
             bytes([0x50, invoke, service])
-            + enc.ctx_objid(0, obj_type, obj_instance)
-            + enc.ctx_uint(1, prop)
             + enc.enc_enum(error_class)
             + enc.enc_enum(code)
         )
@@ -1070,14 +1096,15 @@ class BacnetSimulator:
                     break
 
         if point is None or device is None:
+            # object / unknown-object
             self._send_error(invoke, obj_type, obj_instance, prop_id, addr,
-                             service=0x0F)
+                             error_class=1, code=31, service=0x0F)
             return
 
         if prop_id != P_PRESENT_VALUE or obj_type not in COMMANDABLE:
-            # write-access-denied
+            # property / write-access-denied (ASHRAE 135 code 40)
             self._send_error(invoke, obj_type, obj_instance, prop_id, addr,
-                             error_class=2, code=9, service=0x0F)
+                             error_class=2, code=40, service=0x0F)
             self._log_write(device, point, value, priority, "denied")
             return
 
@@ -1086,6 +1113,14 @@ class BacnetSimulator:
         if not 1 <= priority <= 16:
             self._send_error(invoke, obj_type, obj_instance, prop_id, addr,
                              error_class=2, code=37, service=0x0F)  # value out of range
+            return
+
+        if (value is not None and obj_type in (13, 14, 19) and point.get("states")
+                and not 1 <= int(value) <= len(point["states"])):
+            # Multi-state values are 1..Number_Of_States (135 12.18-12.20).
+            self._send_error(invoke, obj_type, obj_instance, prop_id, addr,
+                             error_class=2, code=37, service=0x0F)
+            self._log_write(device, point, value, priority, "denied")
             return
 
         if value is None:

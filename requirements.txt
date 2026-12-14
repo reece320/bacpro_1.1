@@ -6,3 +6,8 @@ psutil>=5.9,<8
 # build-time only
 pyinstaller>=6.0,<7
 pillow>=10.0
+
+# test-time only (independent reference stacks + runner)
+pytest>=8
+bacpypes3>=0.0.98
+pymodbus>=3.6

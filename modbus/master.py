@@ -49,15 +49,36 @@ class TcpTransport(ModbusTransport):
         self._sock = sock
 
     def exchange(self, adu: bytes) -> bytes:
+        """Send one ADU and return the reply carrying the same transaction id.
+
+        Modbus Messaging on TCP/IP 3.1.3: the transaction identifier pairs a
+        response with its request.  A reply that arrives after its request
+        timed out would otherwise be read as the answer to the *next* request
+        -- a value from the wrong register shown as current.  Frames with a
+        different id are discarded, and any failure drops the connection so
+        nothing stale can be left in the stream (the next call reconnects).
+        """
+        want = struct.unpack(">H", adu[:2])[0]
         with self._lock:
-            self._connect()
-            self._sock.sendall(adu)
-            header = self._recv_exact(7)
-            if len(header) < 7:
-                raise mc.ModbusError("connection closed before MBAP header")
-            _txn, _proto, length, _unit = struct.unpack(">HHHB", header)
-            body = self._recv_exact(max(0, length - 1))
-            return header + body
+            try:
+                self._connect()
+                self._sock.sendall(adu)
+                deadline = time.monotonic() + self.timeout
+                while True:
+                    header = self._recv_exact(7)
+                    if len(header) < 7:
+                        raise mc.ModbusError("connection closed before MBAP header")
+                    txn, _proto, length, _unit = struct.unpack(">HHHB", header)
+                    body = self._recv_exact(max(0, length - 1))
+                    if len(body) < max(0, length - 1):
+                        raise mc.ModbusError("connection closed mid-frame")
+                    if txn == want:
+                        return header + body
+                    if time.monotonic() >= deadline:
+                        raise mc.ModbusError("timed out waiting for the slave")
+            except (mc.ModbusError, OSError):
+                self.close()
+                raise
 
     def exchange_many(self, adus: list[bytes], timeout: float | None = None) -> list[bytes | None]:
         """Send several ADUs back to back, then collect the replies.
@@ -158,12 +179,24 @@ class RtuTransport(ModbusTransport):
         # into that gap makes it treat our request as a continuation and the CRC
         # fails.  At 9600 baud 3.5 chars is ~4 ms, at 115200 it is ~0.3 ms -- so
         # compute it rather than guessing a fixed sleep.
-        self._frame_gap = max(0.0015, (3.5 * 11) / float(self.baudrate))
+        self._frame_gap = self._gap_for(self.baudrate)
         time.sleep(0.05)
         try:
             self._serial.reset_input_buffer()
         except Exception:
             pass
+
+    @staticmethod
+    def _gap_for(baudrate: float) -> float:
+        """t3.5 per Modbus over Serial Line 2.5.1.1.
+
+        3.5 character times (11 bits each) up to 19200 baud; above that the
+        spec fixes t3.5 at 1.750 ms because slaves cannot time shorter gaps.
+        """
+        baudrate = float(baudrate)
+        if baudrate > 19200:
+            return 0.00175
+        return (3.5 * 11) / baudrate
 
     def exchange(self, adu: bytes) -> bytes:
         with self._lock:
@@ -215,7 +248,7 @@ class ModbusMaster:
         # Ring buffer of the last transactions, in wire order. This is what the
         # Traffic panel shows: the actual bytes that went out and came back.
         self.traffic: deque = deque(maxlen=self.TRAFFIC_MAX)
-        self.unit = int(unit) & 0xFF
+        self.unit = int(unit)
         self.timeout = timeout
         self.retries = max(0, int(retries))
         self._transaction = 0
@@ -230,23 +263,35 @@ class ModbusMaster:
             self._transaction = (self._transaction + 1) & 0xFFFF
             return self._transaction
 
-    def _exchange_pdu(self, pdu: bytes, unit: int | None = None) -> bytes:
-        unit = self.unit if unit is None else (int(unit) & 0xFF)
+    def _exchange_pdu(self, pdu: bytes, unit: int | None = None,
+                      retries: int | None = None) -> bytes:
+        # Never mask: unit 300 & 0xFF is unit 44, a different device.  The
+        # codec refuses anything outside 0..255.
+        unit = self.unit if unit is None else int(unit)
         if self.transport.kind == "tcp":
             adu = mc.build_mbap(self._next_transaction(), unit, pdu)
         else:
             adu = mc.build_rtu(unit, pdu)
 
         last_error: Exception | None = None
-        for _attempt in range(self.retries + 1):
+        attempts = (self.retries if retries is None else max(0, int(retries))) + 1
+        for _attempt in range(attempts):
             started = time.perf_counter()
             try:
                 with self._exchange_lock:
                     raw = self.transport.exchange(adu)
                 if self.transport.kind == "tcp":
-                    _txn, _unit, response = mc.parse_mbap(raw)
+                    _txn, reply_unit, response = mc.parse_mbap(raw)
                 else:
-                    _unit, response = mc.parse_rtu(raw)
+                    reply_unit, response = mc.parse_rtu(raw)
+                # A reply for another unit or another function is not ours.
+                if reply_unit != unit:
+                    raise mc.ModbusError(
+                        f"reply came from unit {reply_unit}, expected unit {unit}")
+                if not response or (response[0] & 0x7F) != pdu[0]:
+                    got = f"{response[0]:#04x}" if response else "nothing"
+                    raise mc.ModbusError(
+                        f"reply is for function {got}, expected {pdu[0]:#04x}")
                 self._record(adu, raw, unit, pdu, started, None)
                 return response
             except mc.ModbusException as exc:
@@ -313,6 +358,9 @@ class ModbusMaster:
         pdu = mc.build_read_request(function, address, count)
         response = self._exchange_pdu(pdu, unit)
         values = mc.parse_response(response)
+        if len(values) < count:
+            raise mc.ModbusError(
+                f"slave returned {len(values)} values, {count} were requested")
         return values[:count]
 
     def read_coils(self, address: int, count: int = 1, unit: int | None = None):
@@ -330,21 +378,32 @@ class ModbusMaster:
     # ------------------------------------------------------------------
     # Writes
     # ------------------------------------------------------------------
+    # A write is sent exactly once.  If the reply is lost the slave may still
+    # have acted on it; re-sending behind the operator's back would repeat a
+    # command on live plant.  The error is reported and the operator decides.
+    def _write(self, pdu: bytes, unit):
+        response = self._exchange_pdu(pdu, unit, retries=0)
+        mc.parse_response(response)
+        # MB-AP 6.5/6.6 echo the whole request; 6.11/6.12 echo address and
+        # quantity.  Anything else means the slave did not do what we asked.
+        expect = pdu if pdu[0] in (mc.FC_WRITE_SINGLE_COIL,
+                                   mc.FC_WRITE_SINGLE_REGISTER) else pdu[:5]
+        if response[:len(expect)] != expect:
+            raise mc.ModbusError(
+                f"write echo mismatch: sent {expect.hex(' ')}, got {response.hex(' ')}")
+        return mc.parse_response(response)
+
     def write_coil(self, address: int, value: bool, unit: int | None = None):
-        pdu = mc.build_write_single_coil(address, value)
-        return mc.parse_response(self._exchange_pdu(pdu, unit))
+        return self._write(mc.build_write_single_coil(address, value), unit)
 
     def write_register(self, address: int, value: int, unit: int | None = None):
-        pdu = mc.build_write_single_register(address, value)
-        return mc.parse_response(self._exchange_pdu(pdu, unit))
+        return self._write(mc.build_write_single_register(address, value), unit)
 
     def write_coils(self, address: int, values, unit: int | None = None):
-        pdu = mc.build_write_multiple_coils(address, values)
-        return mc.parse_response(self._exchange_pdu(pdu, unit))
+        return self._write(mc.build_write_multiple_coils(address, values), unit)
 
     def write_registers(self, address: int, values, unit: int | None = None):
-        pdu = mc.build_write_multiple_registers(address, values)
-        return mc.parse_response(self._exchange_pdu(pdu, unit))
+        return self._write(mc.build_write_multiple_registers(address, values), unit)
 
     # ------------------------------------------------------------------
     # Discovery

@@ -103,8 +103,31 @@ def check_crc(frame: bytes) -> bool:
 # ---------------------------------------------------------------------------
 # RTU framing
 # ---------------------------------------------------------------------------
+def _check_unit(unit) -> int:
+    unit = int(unit)
+    if not 0 <= unit <= 255:
+        raise ModbusError(f"unit id {unit} outside 0..255")
+    return unit
+
+
+def _check_span(address, count: int = 1) -> int:
+    """A PDU address is 0..65535 and the block must not run past 65535.
+
+    Masking with ``& 0xFFFF`` turned address 70000 into register 4464 -- a
+    write to a register nobody asked for.  Refuse instead.
+    """
+    if isinstance(address, bool) or int(address) != address:
+        raise ModbusError(f"address {address!r} is not an integer")
+    address = int(address)
+    if not 0 <= address <= 0xFFFF:
+        raise ModbusError(f"address {address} outside 0..65535")
+    if address + int(count) - 1 > 0xFFFF:
+        raise ModbusError(f"{count} items from address {address} run past 65535")
+    return address
+
+
 def build_rtu(unit: int, pdu: bytes) -> bytes:
-    return append_crc(bytes([unit & 0xFF]) + pdu)
+    return append_crc(bytes([_check_unit(unit)]) + pdu)
 
 
 def parse_rtu(frame: bytes):
@@ -120,7 +143,7 @@ def parse_rtu(frame: bytes):
 # TCP MBAP framing
 # ---------------------------------------------------------------------------
 def build_mbap(transaction: int, unit: int, pdu: bytes) -> bytes:
-    header = struct.pack(">HHHB", transaction & 0xFFFF, 0, len(pdu) + 1, unit & 0xFF)
+    header = struct.pack(">HHHB", transaction & 0xFFFF, 0, len(pdu) + 1, _check_unit(unit))
     return header + pdu
 
 
@@ -149,17 +172,27 @@ def build_read_request(function: int, address: int, count: int) -> bytes:
         raise ModbusError(f"not a read function: {function:#04x}")
     if not 1 <= count <= limit:
         raise ModbusError(f"quantity {count} outside 1..{limit}")
-    return struct.pack(">BHH", function, address & 0xFFFF, count)
+    return struct.pack(">BHH", function, _check_span(address, count), count)
+
+
+def _check_register(value) -> int:
+    """A raw register is an unsigned 16-bit word; never wrap a bigger value."""
+    if isinstance(value, bool) or int(value) != value:
+        raise ModbusError(f"register value {value!r} is not an integer")
+    value = int(value)
+    if not 0 <= value <= 0xFFFF:
+        raise ModbusError(f"register value {value} outside 0..65535")
+    return value
 
 
 def build_write_single_coil(address: int, value: bool) -> bytes:
-    return struct.pack(">BHH", FC_WRITE_SINGLE_COIL, address & 0xFFFF,
+    return struct.pack(">BHH", FC_WRITE_SINGLE_COIL, _check_span(address),
                        0xFF00 if value else 0x0000)
 
 
 def build_write_single_register(address: int, value: int) -> bytes:
-    return struct.pack(">BHH", FC_WRITE_SINGLE_REGISTER, address & 0xFFFF,
-                       int(value) & 0xFFFF)
+    value = _check_register(value)
+    return struct.pack(">BHH", FC_WRITE_SINGLE_REGISTER, _check_span(address), value)
 
 
 def build_write_multiple_coils(address: int, values) -> bytes:
@@ -171,17 +204,19 @@ def build_write_multiple_coils(address: int, values) -> bytes:
     for i, bit in enumerate(values):
         if bit:
             packed[i // 8] |= 1 << (i % 8)
-    return (struct.pack(">BHHB", FC_WRITE_MULTIPLE_COILS, address & 0xFFFF,
-                        len(values), nbytes) + bytes(packed))
+    return (struct.pack(">BHHB", FC_WRITE_MULTIPLE_COILS,
+                        _check_span(address, len(values)), len(values), nbytes)
+            + bytes(packed))
 
 
 def build_write_multiple_registers(address: int, values) -> bytes:
-    values = [int(v) & 0xFFFF for v in values]
+    values = [_check_register(v) for v in values]
     if not 1 <= len(values) <= MAX_WRITE_REGISTERS:
         raise ModbusError("register quantity out of range")
     body = b"".join(struct.pack(">H", v) for v in values)
-    return (struct.pack(">BHHB", FC_WRITE_MULTIPLE_REGISTERS, address & 0xFFFF,
-                        len(values), len(body)) + body)
+    return (struct.pack(">BHHB", FC_WRITE_MULTIPLE_REGISTERS,
+                        _check_span(address, len(values)), len(values), len(body))
+            + body)
 
 
 # ---------------------------------------------------------------------------
@@ -351,20 +386,65 @@ def format_registers(registers, fmt: str = "u16"):
     return out
 
 
-def encode_registers(value, fmt: str = "u16") -> list[int]:
-    """Turn one Python value into the 16-bit registers needed to hold it."""
-    if fmt in ("u16", "hex", "bin"):
-        return [int(value) & 0xFFFF]
-    if fmt == "i16":
-        return [struct.unpack(">H", struct.pack(">h", int(value)))[0]]
+RANGES = {
+    "u16": (0, 0xFFFF), "hex": (0, 0xFFFF), "bin": (0, 0xFFFF),
+    "i16": (-0x8000, 0x7FFF),
+    "u32": (0, 0xFFFFFFFF), "u32s": (0, 0xFFFFFFFF),
+    "i32": (-0x80000000, 0x7FFFFFFF), "i32s": (-0x80000000, 0x7FFFFFFF),
+}
+F32_MAX = 3.4028234663852886e38
+
+
+def parse_value(value, fmt: str = "u16"):
+    """Turn operator input into a number that fits *fmt*, or raise ValueError.
+
+    Integers accept decimal, 0x hex and 0b binary text.  Nothing is wrapped
+    or truncated: 70000 is not a u16, 1.5 is not an integer, -1 is not
+    unsigned.
+    """
+    if fmt not in FORMATS:
+        raise ValueError(f"unknown format {fmt}")
+    if isinstance(value, bool):
+        raise ValueError("a register value cannot be true/false")
     if fmt in ("f32", "f32s"):
-        raw = struct.pack(">f", float(value))
-    elif fmt in ("u32", "u32s"):
-        raw = struct.pack(">I", int(value) & 0xFFFFFFFF)
-    elif fmt in ("i32", "i32s"):
-        raw = struct.pack(">i", int(value))
+        number = float(value)
+        if number != number or abs(number) > F32_MAX:
+            raise ValueError(f"{value!r} does not fit a 32-bit float")
+        return number
+    if isinstance(value, str):
+        text = value.strip()
+        number = int(text, 0) if text.lower().startswith(("0x", "0b", "-0x")) \
+            else int(text) if text.lstrip("+-").isdigit() else None
+        if number is None:
+            raise ValueError(f"{value!r} is not an integer")
+    elif isinstance(value, float):
+        if not value.is_integer():
+            raise ValueError(f"{value!r} is not an integer")
+        number = int(value)
     else:
-        raise ModbusError(f"unknown format {fmt}")
+        number = int(value)
+    low, high = RANGES[fmt]
+    if not low <= number <= high:
+        raise ValueError(f"{number} is outside {low}..{high} for {FORMAT_LABELS[fmt]}")
+    return number
+
+
+def encode_registers(value, fmt: str = "u16") -> list[int]:
+    """Turn one Python value into the 16-bit registers needed to hold it.
+
+    Raises ValueError when the value does not fit the format.
+    """
+    number = parse_value(value, fmt)
+    if fmt in ("u16", "hex", "bin"):
+        return [number]
+    if fmt == "i16":
+        return [struct.unpack(">H", struct.pack(">h", number))[0]]
+    if fmt in ("f32", "f32s"):
+        raw = struct.pack(">f", number)
+    elif fmt in ("u32", "u32s"):
+        raw = struct.pack(">I", number)
+    else:
+        raw = struct.pack(">i", number)
     hi, lo = struct.unpack(">HH", raw)
     if fmt.endswith("s"):
         return [lo, hi]

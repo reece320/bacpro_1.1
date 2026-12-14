@@ -607,6 +607,8 @@ def parse_address(value: str) -> tuple[str, int]:
 
 
 MAX_DEVICE_INSTANCE = 4194302
+DEFAULT_WRITE_PRIORITY = 8          # ASHRAE 135 Table 19-1: manual operator
+LIFE_SAFETY_PRIORITIES = (1, 2)     # Table 19-1: manual / automatic life safety
 
 
 def parse_instance_ranges(raw: str) -> list[tuple[int, int]]:
@@ -3169,7 +3171,9 @@ def _device_arg(raw):
         value = int(raw)
     except (TypeError, ValueError):
         return None
-    return value if 0 <= value <= 4194303 else None
+    # 4194303 is the wildcard instance (135 12.11.1 / 15.5.1.1.1), not a
+    # device: it must never select the controller a write goes to.
+    return value if 0 <= value <= MAX_DEVICE_INSTANCE else None
 
 
 @app.route("/api/read", methods=["POST"])
@@ -3238,8 +3242,30 @@ def api_write():
 
     if priority is not None and not 1 <= priority <= 16:
         return jsonify({"error": "priority must be 1-16"}), 400
+    if priority in LIFE_SAFETY_PRIORITIES and body.get("confirm_life_safety") is not True:
+        # ASHRAE 135 Table 19-1: 1 = manual life safety, 2 = automatic life
+        # safety.  Writing or releasing one overrides fire/smoke logic, so the
+        # caller must say so explicitly; the console asks the operator first.
+        return jsonify({"error": f"Priority {priority} is reserved for life safety. "
+                                 "Resend with confirm_life_safety: true only if a "
+                                 "life-safety command is really intended."}), 400
     if not relinquish and value in (None, ""):
         return jsonify({"error": "value is required"}), 400
+    if device is None:
+        try:
+            kind_, ip_addr = resolve_address(address)
+        except (ValueError, TypeError):
+            kind_, ip_addr = None, None
+        if kind_ == "ip":
+            sharing = {key[2] for key, _entry in ip_client._routes_for_address(ip_addr)
+                       if len(key) > 2 and key[2]}
+            if len(sharing) > 1:
+                # Several controllers answer from this address (a router and
+                # the devices behind it).  Without an instance the write would
+                # go to whichever answered last -- refuse to guess.
+                return jsonify({"error": f"{len(sharing)} BACnet devices share "
+                                         f"{ip_addr[0]}:{ip_addr[1]} (a router). "
+                                         "Name the target with device_instance."}), 400
 
     started = time.time()
     entry = {
@@ -3258,10 +3284,12 @@ def api_write():
     }
     try:
         if relinquish and relinquish_all:
-            # Relinquish every priority that is actually driving the point,
-            # not just the one the operator happened to select.  A point held
-            # by the control program at P16 and by an operator at P8 needs both
-            # cleared before it returns to its own logic.
+            # Relinquish the occupied priorities from the operator's own slot
+            # down to 16 -- e.g. an operator at P8 and the control program at
+            # P16 -- but never a slot *above* the operator's.  Those belong to
+            # life safety (1-2), critical equipment (5) or minimum on/off (6)
+            # (ASHRAE 135 Table 19-1) and are not the operator's to release.
+            floor = priority if priority else DEFAULT_WRITE_PRIORITY
             timeout = max(0.75, inv.timeout_for(_dev_key(address, device), 1.5))
             try:
                 arr = link_read(address, obj_type, instance,
@@ -3270,11 +3298,15 @@ def api_write():
             except Exception:  # noqa: BLE001
                 arr = None
             if isinstance(arr, list) and arr:
-                slots = [i + 1 for i, v in enumerate(arr[:16]) if v is not None]
+                slots = [i + 1 for i, v in enumerate(arr[:16])
+                         if v is not None and i + 1 >= floor]
             else:
-                slots = list(range(1, 17))
+                # The array could not be read: release only the operator's
+                # slot.  Writing NULL blindly into all sixteen would release
+                # commands nobody here knows about.
+                slots = [floor]
             if not slots:
-                slots = [priority] if priority else list(range(1, 17))
+                slots = [floor]
             cleared = []
             for slot in slots:
                 try:
@@ -3365,6 +3397,30 @@ def api_audit():
 # ---------------------------------------------------------------------------
 # BBMD / foreign device
 # ---------------------------------------------------------------------------
+class BadInput(ValueError):
+    """Operator input that is answered with HTTP 400, never a 500."""
+
+
+def _int_field(body, key, default, low, high, what=None):
+    raw = body.get(key, default)
+    if raw in (None, ""):
+        raw = default
+    if isinstance(raw, bool):
+        raise BadInput(f"{what or key} must be a number")
+    try:
+        value = int(str(raw).strip(), 10) if not isinstance(raw, int) else raw
+    except (TypeError, ValueError):
+        raise BadInput(f"{what or key} must be a whole number, got {raw!r}") from None
+    if not low <= value <= high:
+        raise BadInput(f"{what or key} must be {low}-{high}, got {value}")
+    return value
+
+
+@app.errorhandler(BadInput)
+def _bad_input(exc):
+    return jsonify({"error": str(exc)}), 400
+
+
 def _bbmd_target(raw: str):
     host, port = parse_address(raw)
     return (host, port)
@@ -3389,7 +3445,8 @@ def api_bbmd_register():
     raw = str(body.get("bbmd", "")).strip()
     if not raw:
         return jsonify({"error": "A BBMD address is required"}), 400
-    ttl = int(body.get("ttl") or 300)
+    # J.5.2.1: Time-to-Live is an Unsigned16 number of seconds.
+    ttl = _int_field(body, "ttl", 300, 1, 65535, "TTL (seconds)")
     try:
         target = _bbmd_target(raw)
         result = ip_client.start_foreign_registration(target, ttl)
@@ -3433,7 +3490,7 @@ def api_bbmd_delete():
     body = request.get_json(force=True, silent=True) or {}
     raw = str(body.get("bbmd", "")).strip()
     address = str(body.get("address", "")).strip()
-    port = int(body.get("port") or 47808)
+    port = _int_field(body, "port", 47808, 1, 65535, "port")
     if not raw or not address:
         return jsonify({"error": "bbmd and address are required"}), 400
     try:
@@ -3463,9 +3520,9 @@ def api_mstp_ports():
 def api_mstp_connect():
     body = request.get_json(silent=True) or {}
     port = str(body.get("port", "")).strip()
-    baud = int(body.get("baud", 38400))
-    mac = int(body.get("mac", 1))
-    max_master = int(body.get("max_master", 127))
+    baud = _int_field(body, "baud", 38400, 1200, 115200, "baud rate")
+    mac = _int_field(body, "mac", 1, 0, 255, "MAC address")
+    max_master = _int_field(body, "max_master", 127, 1, 127, "max master")
 
     if not port:
         return jsonify({"error": "serial port is required"}), 400
@@ -3533,4 +3590,6 @@ except Exception as exc:  # noqa: BLE001
 
 
 if __name__ == "__main__":
-    app.run(host="0.0.0.0", port=5001, threaded=True, use_reloader=False)
+    # Loopback only, like run.py: the API can write to live controllers and
+    # has no authentication, so it must not be reachable from the LAN.
+    app.run(host="127.0.0.1", port=5001, threaded=True, use_reloader=False)

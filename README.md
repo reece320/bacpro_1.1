@@ -860,12 +860,16 @@ Any point the operator has written this session is flagged in the table with a s
 the record in `WRITTEN` and stamps it onto every load, so a poll can never clear it; a
 relinquish removes it.
 
-#### Relinquish clears every priority
+#### Relinquish clears every priority (bounded in 1.8.2)
 
 Relinquishing a point used to write NULL to the one priority the operator had selected,
 leaving a value held by the control program at another priority still driving the point.
-bacpro now reads the priority array, collects every occupied slot, and writes NULL to each,
-reporting the cleared slots in the toast and the audit log.
+With **Settings → Writes → Relinquish clears lower priorities too** switched on, bacpro reads
+the priority array and writes NULL to every occupied slot *from the selected priority down
+to 16*, reporting the cleared slots in the toast and the audit log. Since 1.8.2 it never
+releases a slot above the selected one (1–7 belong to life safety, critical equipment and
+minimum on/off, ASHRAE 135 Table 19-1), never writes blind NULLs when the array cannot be
+read, and the option is **off** by default.
 
 #### Refresh is scoped to the selected type
 
@@ -1130,6 +1134,11 @@ value** link discards your pending entry and re-syncs immediately.
   control to whatever is next in the array — usually the sequence or schedule.
 * To release everything, relinquish each slot you own. A point is only back to
   **Normal** once no slot above the relinquish-default holds a value.
+* Every write and relinquish asks for confirmation, naming the controller, device
+  instance, address, object, point, value and priority. The confirmation cannot be
+  switched off. Priorities **1–2** (life safety) need a second, explicit confirmation, the
+  API refuses them without `confirm_life_safety: true`, and the default priority can only
+  be set to 3–16.
 
 ### What you can and cannot write
 
@@ -1139,9 +1148,10 @@ value** link discards your pending entry and re-syncs immediately.
 | AI, BI, MSI | No — inputs are read-only; the device returns *write access denied* |
 | Device object | Read-only properties only |
 
-bacpro surfaces the device's own error text (`write access denied`, `value out of range`,
-`invalid priority`, `unknown property`) rather than a generic failure, so you know whether
-the problem is permissions, range, or addressing.
+bacpro surfaces the device's own error, decoded with the ASHRAE 135 enumerations — for
+example `write-access-denied (class property, code 40)`, `value-out-of-range`,
+`unknown-object`, `unknown-property` — and Reject/Abort reasons by name, on BACnet/IP and
+MS/TP alike, so you know whether the problem is permissions, range, or addressing.
 
 ---
 
@@ -1236,7 +1246,9 @@ at 32-way concurrency. RTU sweeps are sequential, because the bus is.
 
 ### Registers
 
-The viewer reads 1–125 registers or coils at a time from any of the four tables:
+The viewer reads 1–125 registers or 1–2000 coils at a time from any of the four tables.
+**Every address field in bacpro is the 0-based PDU address** (Modbus Application Protocol
+4.4): Modicon register 40001 is address 0, 40101 is address 100.
 
 | Table | Function | Address range |
 |---|---|---|
@@ -1258,6 +1270,15 @@ coils (15). Values are entered in the same format as the viewer, so typing `21.5
 *float* selected writes the correct two words. Every write is echoed in the **Command** log
 with the target, address, value and result, and Modbus exceptions are surfaced in plain
 English (*illegal data value*, *server device failure*, and so on) rather than as a timeout.
+
+Since 1.8.2 a write is checked completely before anything is sent, and refused with a
+plain message if it does not fit: unit 1–247 (unit 0, broadcast, is refused because no
+device can confirm it), address 0–65535 with the whole block inside the address space,
+each value inside its data type (no wrapping: 70000 is not a u16), at most 123 registers or
+1968 coils. Every write asks for confirmation naming the target, unit, address (with its
+Modicon reference) and value; it is sent once and never retried behind your back, and the
+slave's echo is checked against the request. Replies are matched to requests by MBAP
+transaction id, and a dropped TCP connection is reopened on the next request.
 
 ### Traffic — the raw frames
 
@@ -1436,7 +1457,23 @@ python test_points.py       # 168 passed, 0 failed
 python test_ui.py           # 61 passed, 0 failed (needs Node; skipped without it)
 ```
 
-729 checks in total, and CI runs every file. Every test file imports `testenv` first,
+Or run everything, legacy scripts and the pytest end-to-end audit suite in `tests/`, with
+one command:
+
+```bash
+pip install -r requirements.txt     # includes pytest, bacpypes3, pymodbus
+python run_tests.py                 # add --quick for the pytest suite only
+```
+
+The audit suite (see `TEST_PLAN.md`, `DEFECTS.md`, `TEST_REPORT.md`) covers ASHRAE 135
+error decoding against bacpypes3, priority/relinquish safety, Modbus quantity, address,
+unit and value limits, MBAP transaction matching, RTU timing and CRC, fuzzing, a 10,000-point
+controller, and a headless-Chromium run of the console that tries to bypass every write
+confirmation. It runs on loopback simulators only.
+
+The legacy self-checks add up to 729, and the `Tests` workflow (`.github/workflows/tests.yml`) runs
+`python run_tests.py` (legacy checks plus the pytest suite, with the browser checks required, not skipped)
+on every pull request and push to `main`. Every test file imports `testenv` first,
 which points the run at its own temporary data folder (`BACPRO_DATA_DIR`) and deletes it
 at exit, so the suite never reads or writes your real inventory, settings or device cache. `test_ui.py` runs the console's Device IP
 validator under Node and checks it accepts, refuses and counts exactly what the server
