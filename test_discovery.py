@@ -111,7 +111,9 @@ def test_live_scan():
         # one, a broken decoder still passed every test while real devices were
         # invisible on site -- so check the fields, not just the instance.
         first = client.who_is(targets=target, timeout=1.2)[0]
-        check("I-Am carries the right max APDU", first.get("max_apdu") == 5,
+        # maxAPDULengthAccepted is a length in octets (16.9.2), not the 4-bit
+        # size code of a confirmed-request header.
+        check("I-Am carries the right max APDU", first.get("max_apdu") == 1476,
               first.get("max_apdu"))
         check("I-Am carries the right segmentation", first.get("segmentation") == 3,
               first.get("segmentation"))

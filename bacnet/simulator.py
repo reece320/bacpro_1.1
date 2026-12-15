@@ -630,19 +630,19 @@ class BacnetSimulator:
                 continue
             if not self._owns(device, route):
                 continue
-            # Standard I-Am (ASHRAE 135 clause 16.9.2): the device identifier
-            # is context tag 0, and the three trailing fields are context tags
-            # 1, 2 and 3.  Emitting the standard form here matters: an earlier
-            # build emitted a hand-rolled untagged variant, which let a broken
-            # I-Am decoder pass every test while real devices stayed invisible.
+            # Standard I-Am (ASHRAE 135 clause 16.9.2 / 21).  I-Am-Request is a
+            # SEQUENCE of untagged fields, so every one is *application*
+            # tagged: ObjectIdentifier, Unsigned max-APDU in octets (1476, not
+            # the 4-bit size code 5), ENUMERATED segmentation and Unsigned
+            # vendor.  This used to send ``11 05`` (an application BOOLEAN and
+            # a stray octet), ``21 03`` (Unsigned) and ``32`` (Signed), which
+            # only decoded because the BOOLEAN decoder was wrong as well.
             apdu_out = (
                 bytes([0x10, 0x00])                       # unconfirmed I-Am
-                + bytes([0xC4])                           # application tag 12, 4 octets
-                + struct.pack(">I", (8 << 22) | inst)
-                + bytes([0x11, 0x05])                     # [1] max APDU = 1476
-                + bytes([0x21, 0x03])                     # [2] segmented-both
-                + bytes([0x32])                           # [3] vendor, 2 octets
-                + struct.pack(">H", device["vendor_id"])
+                + enc.enc_objid(8, inst)                  # C4 + object identifier
+                + enc.enc_unsigned(1476)                  # 22 05 C4
+                + enc.enc_enum(3)                         # 91 03  segmented-both
+                + enc.enc_unsigned(device["vendor_id"])   # 22 03 E7
             )
             self._send(apdu_out, addr, device)
 
