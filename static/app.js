@@ -2982,6 +2982,10 @@ async function loadDevice(refresh) {
     { value: "bin", label: "Binary" },
   ];
 
+  function modFraming(m) {
+    return `${m.parity || "N"}${m.stopbits || 1}`;
+  }
+
   function modDefaults() {
     return {
       mode: "tcp",
@@ -2990,6 +2994,7 @@ async function loadDevice(refresh) {
       serial_port: "",
       baudrate: 9600,
       parity: "N",
+      stopbits: 1,
       unit: 1,
       timeout: 2,
       connected: false,
@@ -3042,7 +3047,9 @@ async function loadDevice(refresh) {
     m.port = Number(val("#modPort", m.port)) || m.port;
     m.serial_port = val("#modSerial", m.serial_port);
     m.baudrate = Number(val("#modBaud", m.baudrate)) || m.baudrate;
-    m.parity = val("#modParity", m.parity);
+    const framing = val("#modParity", modFraming(m)) || "N1";
+    m.parity = framing.charAt(0);
+    m.stopbits = Number(framing.charAt(1)) || 1;
     m.unit = Number(val("#modUnit", m.unit)) || m.unit;
     m.timeout = Number(val("#modTimeout", m.timeout)) || m.timeout;
     m.function = Number(val("#modFunction", m.function));
@@ -3099,9 +3106,12 @@ async function loadDevice(refresh) {
       "</div>" +
       (!tcp
         ? '<div class="field-row" style="margin-top:8px">' +
-          '<label class="field" style="flex:0 0 92px"><span>Parity</span><select id="modParity">' +
-          [["N", "8N1"], ["E", "8E1"], ["O", "8O1"]]
-            .map(([p, label]) => `<option value="${p}"${p === m.parity ? " selected" : ""}>${label}</option>`)
+          '<label class="field" style="flex:0 0 92px"><span>Framing</span><select id="modParity" ' +
+          'title="Modbus over Serial Line 2.5.1: even parity is the standard default; no parity calls for 2 stop bits">' +
+          // value = parity + stop bits; 8N2 is the standard's no-parity mode,
+          // 8N1 the common field variant.
+          [["N1", "8N1"], ["E1", "8E1"], ["O1", "8O1"], ["N2", "8N2"]]
+            .map(([p, label]) => `<option value="${p}"${p === modFraming(m) ? " selected" : ""}>${label}</option>`)
             .join("") +
           "</select></label>" +
           '<label class="field grow"><span>Unit ID</span>' +
@@ -3113,7 +3123,8 @@ async function loadDevice(refresh) {
         ? '<div class="sb-field" data-field="instance">' +
           '<div class="field-row">' +
           '<label class="field grow"><span>Unit ID</span>' +
-          `<input id="modUnit" type="number" min="1" max="247" value="${esc(m.unit)}"></label>` +
+          `<input id="modUnit" type="number" min="1" max="255" value="${esc(m.unit)}" ` +
+          'title="1-247 for a device behind a gateway; 255 for a Modbus/TCP device addressed by its IP alone"></label>' +
           '<label class="field" style="flex:0 0 92px"><span>Timeout s</span>' +
           `<input id="modTimeout" type="number" min="0.2" max="10" step="0.1" value="${esc(m.timeout)}"></label>` +
           "</div></div>"
@@ -3505,6 +3516,7 @@ async function loadDevice(refresh) {
             serial_port: m.serial_port,
             baudrate: m.baudrate,
             parity: m.parity,
+            stopbits: m.stopbits || 1,
             unit: m.unit,
             timeout: m.timeout,
           }
