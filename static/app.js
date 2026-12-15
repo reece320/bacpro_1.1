@@ -2175,6 +2175,10 @@ async function loadDevice(refresh) {
       });
       const data = await api("/api/priority?" + params.toString());
       state.priority = data.priority_array || null;
+      // The controller's own words for a binary point (Occupied/Unoccupied,
+      // Open/Closed), when it defines them.
+      if (data.active_text) o.active_text = data.active_text;
+      if (data.inactive_text) o.inactive_text = data.inactive_text;
       if (state.point && state.point.type === o.type && state.point.instance === o.instance) {
         syncDrawer();
       }
@@ -2360,12 +2364,18 @@ async function loadDevice(refresh) {
   function formatPriorityValue(value, o) {
     if (value === null || value === undefined) return "NULL";
     if (typeof value === "number") {
-      if (o.type === 3 || o.type === 4 || o.type === 5) return value ? "Active" : "Inactive";
+      if (o.type === 3 || o.type === 4 || o.type === 5) return binaryLabel(o, value);
       if (o.state_text && o.state_text[value - 1]) return o.state_text[value - 1];
       return Number.isInteger(value) ? String(value) : value.toFixed(2);
     }
-    if (typeof value === "boolean") return value ? "Active" : "Inactive";
+    if (typeof value === "boolean") return binaryLabel(o, value);
     return String(value);
+  }
+
+  function binaryLabel(o, value) {
+    const text = value ? o.active_text : o.inactive_text;
+    const word = value ? "Active" : "Inactive";
+    return text && text.toLowerCase() !== word.toLowerCase() ? `${word} (${text})` : word;
   }
 
   function buildCommandPanel(o) {
@@ -2375,10 +2385,13 @@ async function loadDevice(refresh) {
 
     let valueControl;
     if (o.type === 3 || o.type === 4 || o.type === 5) {
+      const on = o.active_text ? `Active — ${esc(o.active_text)}` : "Active / On";
+      const off = o.inactive_text ? `Inactive — ${esc(o.inactive_text)}` : "Inactive / Off";
       valueControl =
-        '<select id="cmdValue"><option value="1">Active / On</option>' +
-        '<option value="0">Inactive / Off</option></select>';
-    } else if (o.type === 19 && Array.isArray(o.state_text) && o.state_text.length) {
+        `<select id="cmdValue"><option value="1">${on}</option>` +
+        `<option value="0">${off}</option></select>`;
+    } else if ((o.type === 14 || o.type === 19) && Array.isArray(o.state_text) && o.state_text.length) {
+      // MSO as well as MSV: a Multi-state Output was offered a bare number box.
       valueControl =
         '<select id="cmdValue">' +
         o.state_text

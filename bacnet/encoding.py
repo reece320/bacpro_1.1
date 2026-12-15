@@ -452,6 +452,16 @@ def encode_write_value(obj_type: int, value, state_text=None) -> bytes:
             lowered = value.strip().lower()
             value = lowered in ("1", "true", "on", "yes", "active")
         body = enc_enum(1 if value else 0)
+    elif obj_type in (24, 54):                       # pulse converter, lighting output
+        body = enc_real(float(value))
+    elif obj_type == 45:                             # integer value: INTEGER
+        body = enc_signed(int(value))
+    elif obj_type == 46:                             # large analog value: Double
+        body = enc_double(float(value))
+    elif obj_type == 48:                             # positive integer value
+        body = enc_unsigned(int(value))
+    elif obj_type == 40:                             # characterstring value
+        body = enc_string(str(value))
     elif obj_type in (13, 14, 19):                   # multi-state
         if isinstance(value, str) and state_text:
             for index, label in enumerate(state_text, start=1):

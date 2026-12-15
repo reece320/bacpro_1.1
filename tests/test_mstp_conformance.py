@@ -454,3 +454,27 @@ def test_mstp_connect_refuses_nonstandard_settings(api, body, needle):
     response = api.post("/api/mstp/connect", json=body)
     assert response.status_code == 400
     assert needle in response.get_json()["error"]
+
+
+def test_mstp_discover_load_and_write_through_the_api(mstp_server, api):
+    """The whole console flow over MS/TP: discover, open a device, write."""
+    server, slave = mstp_server
+    found = api.get("/api/discover?transport=mstp&timeout=1.5").get_json()
+    devices = found.get("devices") or []
+    assert {d["instance"] for d in devices} >= {1001, 2002}, found
+    row = next(d for d in devices if d["instance"] == 1001)
+    assert row["transport"] == "mstp" and row["mac"] == 2
+    assert row["name"] != "Device-1001", row     # identity read over MS/TP worked
+    loaded = api.get("/api/device?address=mstp:2&instance=1001").get_json()
+    objects = loaded.get("objects") or []
+    assert len(objects) >= 20, loaded
+    av = next(o for o in objects if o["type"] == 1 and o["instance"] == 101)
+    assert isinstance(av.get("present_value"), float)
+    res = api.post("/api/write", json={
+        "address": "mstp:2", "object_type": 1, "instance": 101, "value": 55.5,
+        "priority": 8, "device_instance": 1001, "confirm": True})
+    assert res.status_code == 200, res.get_json()
+    assert abs(server.link_read("mstp:2", 1, 101, 85, device=1001) - 55.5) < 0.01
+    api.post("/api/write", json={"address": "mstp:2", "object_type": 1, "instance": 101,
+                                 "relinquish": True, "priority": 8,
+                                 "device_instance": 1001, "confirm": True})

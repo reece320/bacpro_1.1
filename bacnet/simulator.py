@@ -48,6 +48,8 @@ P_OBJECT_LIST = 76
 P_MAX_APDU = 62
 P_SEGMENTATION = 107
 P_NUMBER_OF_STATES = 74
+P_ACTIVE_TEXT = 4
+P_INACTIVE_TEXT = 46
 P_STATE_TEXT = 110
 P_POLARITY = 84
 P_DATABASE_REVISION = 155
@@ -63,8 +65,11 @@ from .constants import ANALOG_TYPES, VALUE_TYPES  # noqa: F401  (re-exported)
 
 def _point(obj_type: int, instance: int, name: str, description: str,
            pv, units: Optional[int] = None, jitter: float = 0.0,
-           states: Optional[list] = None, flags: Optional[list] = None) -> dict:
+           states: Optional[list] = None, flags: Optional[list] = None,
+           texts: Optional[tuple] = None) -> dict:
+    """``texts`` is a binary object's (Active_Text, Inactive_Text)."""
     return {
+        "texts": texts,
         "type": obj_type,
         "instance": instance,
         "name": name,
@@ -152,9 +157,12 @@ def _build_routed_devices(net: int) -> dict[int, dict]:
             _point(0, 3, "Static Pressure", "Duct static pressure", 312.0, 53, 4.0),
             _point(1, 1, "Damper Position", "Damper command", 45.0, 98, 1.5),
             _point(2, 1, "Cooling Setpoint", "Occupied cooling setpoint", 23.0, 62),
-            _point(3, 1, "Fan Status", "Supply fan proof", 1),
-            _point(4, 1, "Fan Command", "Supply fan command", 1),
-            _point(5, 1, "Occupied", "Occupancy flag", 1),
+            _point(3, 1, "Fan Status", "Supply fan proof", 1,
+                   texts=("Proven", "No Flow")),
+            _point(4, 1, "Fan Command", "Supply fan command", 1,
+                   texts=("Start", "Stop")),
+            _point(5, 1, "Occupied", "Occupancy flag", 1,
+                   texts=("Occupied", "Unoccupied")),
             _point(19, 1, "Operating Mode", "Unit operating mode", 1,
                    states=["Off", "Fan Only", "Cooling", "Heating"]),
         ]
@@ -195,10 +203,12 @@ def _build_devices(large_points: int = 0, site_device: bool = False) -> dict[int
         _point(3, 1, "Supply Fan Status", "Fan proof switch", 1),
         _point(3, 2, "Filter Alarm", "Dirty filter switch", 1, flags=[1, 0, 0, 0]),
         _point(3, 3, "Freeze Stat", "Low limit freeze protection", 0),
-        _point(4, 1, "Supply Fan Command", "Fan start/stop command", 1),
+        _point(4, 1, "Supply Fan Command", "Fan start/stop command", 1,
+               texts=("Start", "Stop")),
         _point(4, 2, "Alarm Horn", "Alarm output", 0),
         _point(5, 1, "Fan Enable Flag", "Software enable flag", 1),
-        _point(5, 2, "Night Setback Flag", "Unoccupied setback active", 0),
+        _point(5, 2, "Night Setback Flag", "Unoccupied setback active", 0,
+               texts=("Setback", "Normal")),
         _point(13, 1, "Fan Speed Stage", "Physical fan speed input", 2,
                states=["Off", "Low", "Medium", "High"]),
         _point(14, 1, "Damper Mode", "Damper position command", 2,
@@ -947,6 +957,8 @@ class BacnetSimulator:
             if 1 <= index <= len(prio):
                 return prio[index - 1], "prio_value"
             return None, None
+        if prop in (P_ACTIVE_TEXT, P_INACTIVE_TEXT) and point.get("texts"):
+            return point["texts"][0 if prop == P_ACTIVE_TEXT else 1], "string"
         if prop == P_NUMBER_OF_STATES and point["states"]:
             return len(point["states"]), "unsigned"
         if prop == P_STATE_TEXT and point["states"]:

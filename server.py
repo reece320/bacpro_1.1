@@ -98,6 +98,10 @@ def refuse_forged_requests():
       ``Sec-Fetch-Site: cross-site`` and send an Origin that is not this
       server (``null`` from a sandboxed frame).  The console's own calls, a
       typed URL, curl and scripts send neither and pass.
+    * Nor from another port on this machine: a page served by some other
+      local dev server is ``same-site`` (ports do not count), and an <img>
+      GET from it carries no Origin -- enough to start /api/discover, a
+      network-wide Who-Is.  Only ``same-origin`` and ``none`` are the console.
     """
     try:
         hostname = urlsplit("//" + (request.host or "")).hostname
@@ -107,7 +111,7 @@ def refuse_forged_requests():
         return jsonify({"error": "bacpro only answers on localhost"}), 403
     if not request.path.startswith("/api/"):
         return None
-    if request.headers.get("Sec-Fetch-Site") == "cross-site":
+    if request.headers.get("Sec-Fetch-Site") in ("cross-site", "same-site"):
         return jsonify({"error": "cross-site request refused"}), 403
     origin = request.headers.get("Origin")
     if origin is not None:
@@ -3238,9 +3242,38 @@ def api_priority():
         if not isinstance(values, list):
             values = []
         values = (values + [None] * 16)[:16]
-        return jsonify({"priority_array": json_safe(values)})
+        payload = {"priority_array": json_safe(values)}
+        if obj_type in (3, 4, 5):
+            payload.update(binary_texts(address, obj_type, instance, device, timeout))
+        return jsonify(payload)
     except Exception as exc:  # noqa: BLE001
         return jsonify({"error": str(exc)}), 502
+
+
+# Active_Text / Inactive_Text of binary objects, read once per object when its
+# drawer opens.  They are optional properties, so they stay out of the walk:
+# a controller that times out on unknown properties would make every walk pay
+# for them.  One bounded best-effort read per opened point costs nothing.
+BINARY_TEXT: dict = {}
+ACTIVE_TEXT, INACTIVE_TEXT = 4, 46
+
+
+def binary_texts(address, obj_type, instance, device, timeout) -> dict:
+    key = (_dev_key(address, device), obj_type, instance)
+    if key not in BINARY_TEXT:
+        texts = {}
+        try:
+            got = read_props(address, obj_type, instance, [INACTIVE_TEXT, ACTIVE_TEXT],
+                             timeout=min(timeout, 1.0), device=device, budget=1.5)
+            for prop, name in ((ACTIVE_TEXT, "active_text"),
+                               (INACTIVE_TEXT, "inactive_text")):
+                value = got.get(prop)
+                if isinstance(value, str) and value.strip():
+                    texts[name] = value.strip()
+        except Exception:  # noqa: BLE001 - labels are a nicety, never an error
+            pass
+        BINARY_TEXT[key] = texts
+    return dict(BINARY_TEXT[key])
 
 
 @app.route("/api/write", methods=["POST"])

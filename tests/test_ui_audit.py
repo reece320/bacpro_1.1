@@ -79,6 +79,16 @@ def test_cross_site_write_refused(api):
                     headers={"Origin": "null"}).status_code == 403
 
 
+def test_other_local_port_cannot_start_a_scan(api):
+    """A page on another localhost port is same-site (ports do not count) and
+    an <img> GET from it sends no Origin.  It could start /api/discover."""
+    res = api.get("/api/discover?transport=ip&timeout=1",
+                  headers={"Sec-Fetch-Site": "same-site"})
+    assert res.status_code == 403
+    assert api.get("/api/status", headers={"Sec-Fetch-Site": "same-origin"}).status_code == 200
+    assert api.get("/api/status", headers={"Sec-Fetch-Site": "none"}).status_code == 200
+
+
 # ------------------------------------------------------------------ e2e
 def _free_tcp():
     s = socket.socket()
