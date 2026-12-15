@@ -652,7 +652,7 @@ class BacnetSimulator:
                 bytes([0x10, 0x00])                       # unconfirmed I-Am
                 + enc.enc_objid(8, inst)                  # C4 + object identifier
                 + enc.enc_unsigned(self.max_apdu)         # 22 05 C4
-                + enc.enc_enum(3)                         # 91 03  segmented-both
+                + enc.enc_enum(3)                         # 91 03  no-segmentation (135 21)
                 + enc.enc_unsigned(device["vendor_id"])   # 22 03 E7
             )
             self._send(apdu_out, addr, device)
