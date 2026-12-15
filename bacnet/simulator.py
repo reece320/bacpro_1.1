@@ -310,6 +310,7 @@ class BacnetSimulator:
     max_props_per_object = 0
     silent_unknown_property = False
     latency = 0.0
+    max_apdu = 1476                 # 480 on MS/TP
 
     def __init__(self, port: int = DEMO_PORT, large_points: int = 0,
                  refuse_whole_array: bool = False,
@@ -640,7 +641,7 @@ class BacnetSimulator:
             apdu_out = (
                 bytes([0x10, 0x00])                       # unconfirmed I-Am
                 + enc.enc_objid(8, inst)                  # C4 + object identifier
-                + enc.enc_unsigned(1476)                  # 22 05 C4
+                + enc.enc_unsigned(self.max_apdu)         # 22 05 C4
                 + enc.enc_enum(3)                         # 91 03  segmented-both
                 + enc.enc_unsigned(device["vendor_id"])   # 22 03 E7
             )

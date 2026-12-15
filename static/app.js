@@ -295,8 +295,8 @@
   function renderMstpStatus(data) {
     const st = (data && data.status) || {};
     const rows = [
-      `<span class="ok">Connected</span> · ${esc(st.port || $("#serialPort").value)}`,
-      `MAC ${esc(st.mac)} · ${esc(st.baud)} baud · max ${esc(st.max_master)}`,
+      `<span class="ok">Connected</span> · ${esc((data && data.port) || $("#serialPort").value)}`,
+      `MAC ${esc(st.mac)} · ${esc((data && data.baud) || $("#baudSelect").value)} baud · max ${esc(st.max_master)}`,
     ];
     if (st.stats) {
       const s = st.stats;
@@ -2891,7 +2891,8 @@ async function loadDevice(refresh) {
       ["CRC errors", stats.crc_errors],
       ["Timeouts", stats.timeouts],
       ["Polls", stats.polls],
-      ["Next station", mstpStatus.ns],
+      ["Next station", mstpStatus.next_station],
+      ["Token state", mstpStatus.sole_master ? "Sole master" : mstpStatus.state],
     ];
     statRows.forEach(([k, v]) => {
       const row = el("div", "info-row");

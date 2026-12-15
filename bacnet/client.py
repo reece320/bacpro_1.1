@@ -72,9 +72,19 @@ CONFIRMED_REQUEST = 0x02     # PDU type 0, SA = 1
 MAX_SEGS_MAX_APDU = (0b110 << 4) | 0b0101
 
 
-def confirmed_header(invoke: int, service: int) -> bytes:
-    """The four octets that open every Confirmed-Request APDU we send."""
-    return bytes([CONFIRMED_REQUEST, MAX_SEGS_MAX_APDU, invoke & 0xFF, service & 0xFF])
+# MS/TP: no segmented replies (the MS/TP client does not reassemble), and
+# max-APDU code 3 = 480 octets, the most a 501-octet MS/TP frame can carry.
+MSTP_SEGS_APDU = 0b0011
+
+
+def confirmed_header(invoke: int, service: int,
+                     segs_apdu: int = MAX_SEGS_MAX_APDU) -> bytes:
+    """The four octets that open every Confirmed-Request APDU we send.
+
+    Octet 1 is the PDU type with the segmented-response-accepted bit set only
+    when *segs_apdu* advertises segments (clause 20.1.2.4)."""
+    pdu = CONFIRMED_REQUEST if segs_apdu & 0x70 else 0x00
+    return bytes([pdu, segs_apdu & 0x7F, invoke & 0xFF, service & 0xFF])
 
 
 def parse_iam(apdu: bytes):
@@ -195,7 +205,7 @@ def enc_object_name() -> int:
     return PROP_OBJECT_NAME
 
 
-def encode_rpm(invoke: int, specs) -> bytes:
+def encode_rpm(invoke: int, specs, segs_apdu: int = MAX_SEGS_MAX_APDU) -> bytes:
     """Build a ReadPropertyMultiple Confirmed-Request.
 
     ``specs`` is ``[(obj_type, instance, [prop_id | (prop_id, index), ...]), ...]``.
@@ -203,7 +213,7 @@ def encode_rpm(invoke: int, specs) -> bytes:
     the whole point: a B-BC with 3,000 points otherwise costs three round trips
     per point instead of one.
     """
-    apdu = confirmed_header(invoke, RPM_SERVICE)
+    apdu = confirmed_header(invoke, RPM_SERVICE, segs_apdu)
     # No opening tag around the body.  ReadPropertyMultiple-Request is a
     # SEQUENCE whose only element is an untagged SEQUENCE OF, so the service
     # data starts straight at the first ReadAccessSpecification.  Wrapping it

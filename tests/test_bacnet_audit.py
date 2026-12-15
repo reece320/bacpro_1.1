@@ -124,7 +124,18 @@ def test_no_hidden_write_services():
     for rel in ("bacnet/client.py", "bacnet/mstp.py", "server.py"):
         src = open(os.path.join(ROOT, rel), encoding="utf-8").read()
         confirmed |= {int(m, 16) for m in re.findall(
-            r"bytes\(\[0x00,\s*0x0?5,\s*invoke,\s*(0x[0-9A-Fa-f]+)\]\)", src)}
+            r"bytes\(\[0x0[02],\s*0x[0-9A-Fa-f]+,\s*invoke,\s*(0x[0-9A-Fa-f]+)\]\)", src)}
+        # Every Confirmed-Request header now comes from confirmed_header();
+        # each call names its service, so the guard reads those too.
+        calls = re.findall(r"confirmed_header\(\s*\w+,\s*([A-Za-z_0-9]+)", src)
+        assert calls or rel == "server.py", f"no confirmed_header calls found in {rel}"
+        for service in calls:
+            if service.startswith("0x"):
+                confirmed.add(int(service, 16))
+            elif service == "RPM_SERVICE":
+                confirmed.add(0x0E)
+            elif service != "service":           # the helper's own parameter
+                confirmed.add(-1)                # unknown: fail loudly
         unconfirmed |= {int(m, 16) for m in re.findall(
             r"bytes\(\[0x10,\s*(0x[0-9A-Fa-f]+)\]\)", src)}
     src = open(os.path.join(ROOT, "bacnet/client.py"), encoding="utf-8").read()

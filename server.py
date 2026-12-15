@@ -17,6 +17,7 @@ from urllib.parse import urlsplit
 from flask import Flask, jsonify, request, send_from_directory
 
 from bacnet import BacnetClient, BacnetSimulator, MstpClient, MstpTransport
+from bacnet.mstp import MSTP_BAUD_RATES
 from bacnet import firewall, netinfo
 from bacnet.client import DEMO_PORT, BacnetError, BacnetTimeout
 from bacnet.constants import (
@@ -3551,8 +3552,17 @@ def api_mstp_connect():
 
     if not port:
         return jsonify({"error": "serial port is required"}), 400
+    if baud not in MSTP_BAUD_RATES:
+        # Clause 9.2.3: an MS/TP node runs at one of these rates only; any
+        # other rate garbles every frame on the trunk for everyone.
+        rates = ", ".join(str(r) for r in MSTP_BAUD_RATES)
+        return jsonify({"error": f"MS/TP baud rate must be one of {rates}"}), 400
     if not 0 <= mac <= 127:
-        return jsonify({"error": "MAC address must be 0-127"}), 400
+        return jsonify({"error": "MAC address must be 0-127 (a master node)"}), 400
+    if mac > max_master:
+        return jsonify({"error": f"Our MAC ({mac}) must not exceed Max Master "
+                                 f"({max_master}), or no master would ever pass "
+                                 "the token to us"}), 400
 
     disconnect_mstp()
     try:
@@ -3577,7 +3587,8 @@ def api_mstp_connect():
         "error": None,
     })
     time.sleep(0.8)  # let the token state machine settle
-    return jsonify({"connected": True, "status": transport.status()})
+    return jsonify({"connected": True, "port": port, "baud": baud,
+                    "status": transport.status()})
 
 
 @app.route("/api/mstp/disconnect", methods=["POST"])
