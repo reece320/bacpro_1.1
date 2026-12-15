@@ -880,7 +880,9 @@ class BacnetSimulator:
         if prop == P_LOCATION:
             return device["location"], "string"
         if prop == P_MAX_APDU:
-            return 1024, "unsigned"
+            # The same value the I-Am announces: a device whose Device object
+            # contradicts its own I-Am is not one bacpro should be tested on.
+            return self.max_apdu, "unsigned"
         if prop == P_SEGMENTATION:
             return 3, "enum"
         if prop == P_DATABASE_REVISION:

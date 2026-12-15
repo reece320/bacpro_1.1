@@ -179,6 +179,51 @@ def test_ui_e2e(e2e_results, check_id):
     assert found[0]["ok"], found[0]["detail"]
 
 
+@pytest.fixture(scope="module")
+def polish_results(live_app):
+    base, _ = live_app
+    out = subprocess.run(["node", os.path.join(ROOT, "tests/e2e/ui_polish.js"), base],
+                         capture_output=True, text=True, timeout=180, cwd=ROOT)
+    rows = [json.loads(line) for line in out.stdout.splitlines() if line.startswith("{")]
+    assert rows, out.stderr[-2000:]
+    return rows
+
+
+POLISH_IDS = [
+    "UI-P1 binary command options use device texts",
+    "UI-P1 drawer value uses device text",
+    "UI-P2 Status column visible with drawer open",
+    "UI-P3 Escape closes the drawer only",
+    "UI-P3 Escape in a field stays in the device",
+    "UI-P4 Max APDU matches the I-Am (1476)",
+    "UI-P5 alarm badge equals alarms view",
+    "UI-P5 alarm row opens its point",
+    "UI-P6 alarm badge clears when leaving the device",
+    "UI-P7 singular count label",
+    "UI-P no page errors",
+]
+
+
+@pytest.mark.parametrize("check_id", POLISH_IDS)
+def test_ui_polish(polish_results, check_id):
+    """D-40/D-42 and walkthrough polish: device state texts, Status column,
+    one Escape = one step, Max APDU agreement, alarm badge and rows."""
+    harness = [r for r in polish_results if r["id"] == "e2e harness"]
+    assert not harness, harness[0]["detail"]
+    found = [r for r in polish_results if r["id"] == check_id]
+    assert found, f"{check_id} not reached"
+    assert found[0]["ok"], found[0]["detail"]
+
+
+def test_one_escape_handler():
+    """D-42 -- exactly one document-level Escape handler, so one key press
+    cannot both close the drawer and leave the controller."""
+    assert JS.count("function onEscape(") == 1
+    handlers = re.findall(r'document\.addEventListener\("keydown"[^\n]*\n(.{0,160})', JS)
+    escapes = [h for h in handlers if "Escape" in h]
+    assert len(escapes) == 1, escapes
+
+
 def test_writes_use_inline_confirm_not_native_dialog():
     """UI-01 -- write / relinquish / Modbus write are confirmed in the inline
     card (askConfirm), never a browser confirm() that can be suppressed."""

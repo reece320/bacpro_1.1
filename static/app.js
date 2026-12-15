@@ -117,6 +117,7 @@
   }
 
   const state = {
+    binaryText: {},          // "device/type:instance" -> {active, inactive}
     iface: "",               // local adapter IP to bind the Who-Is socket to
     transport: "ip",
     devices: [],
@@ -615,7 +616,7 @@
       if (payload.done) {
         setScanBusy(false);
         const counts = payload.counts || {};
-        setConnPill("ok", `${counts.discovered || 0} devices`);
+        setConnPill("ok", plural(counts.discovered || 0, "device"));
         if (state.scanTimer) clearInterval(state.scanTimer);
         state.scanTimer = null;
         if (payload.phase === "failed") {
@@ -1154,6 +1155,10 @@ async function loadDevice(refresh) {
 
   function renderMain() {
     renderMainView();
+    // The rail badge counts the open controller's alarms; keep it in step
+    // whenever the object list is swapped or dropped (leaving a device, a
+    // new scan, a settings change), not only after a fresh read.
+    updateAlarmBanner();
     fitPointsTable();
     // Re-mount open confirmations; one whose view has gone is cancelled.
     syncConfirms();
@@ -1283,7 +1288,7 @@ async function loadDevice(refresh) {
     const chips = $("#deviceChips");
     if (chips) chips.innerHTML = deviceChips(device);
     const count = $("#crumbCount");
-    if (count) count.textContent = `${objects.length} objects`;
+    if (count) count.textContent = plural(objects.length, "object");
     const row = $("#deviceStats");
     if (row) row.innerHTML = statsTiles(stats);
   }
@@ -1496,7 +1501,7 @@ async function loadDevice(refresh) {
     const tableWrap = el("section", "sum-block");
     tableWrap.innerHTML =
       '<div class="sum-block-head"><h2>Controller inventory</h2>' +
-      `<span class="sum-block-sub">${state.devices.length} devices \u00b7 every field read from the device object</span></div>` +
+      `<span class="sum-block-sub">${plural(state.devices.length, "device")} \u00b7 every field read from the device object</span></div>` +
       '<div class="sum-table-wrap"><table class="sum-table"><thead><tr>' +
       "<th>Controller</th><th>Device ID</th><th>Model</th><th>Vendor</th><th>Firmware</th>" +
       "<th>Address</th><th>Network</th><th>MAC</th><th>Max APDU</th>" +
@@ -1722,7 +1727,7 @@ async function loadDevice(refresh) {
       "</td>" +
       `<td class="pv">${esc(o.present_value_display)}</td>` +
       `<td class="units">${esc(cfg("disp_units") ? (o.units || "") : "")}</td>` +
-      `<td class="spark-cell">${sparkline(o)}</td>` +
+      `<td class="spark-cell col-trend">${sparkline(o)}</td>` +
       `<td><span class="status-badge ${statusClass(o.status)}">${esc(o.status)}</span></td>` +
       "</tr>"
     );
@@ -1779,7 +1784,7 @@ async function loadDevice(refresh) {
       sortHeader("instance", "Inst", " style='width:64px'") +
       sortHeader("name", "Point name") +
       sortHeader("value", "Present value", " style='width:110px;text-align:right'") +
-      "<th style='width:64px'>Units</th><th style='width:110px'>Trend</th>" +
+      "<th style='width:64px'>Units</th><th class='col-trend' style='width:110px'>Trend</th>" +
       sortHeader("status", "Status", " style='width:104px'") +
       "</tr></thead>";
     const body = el("tbody");
@@ -1808,9 +1813,9 @@ async function loadDevice(refresh) {
     wrap.appendChild(scroller);
     const foot = el("div", "table-foot");
     foot.innerHTML =
-      `<span>${rows.length} of ${points.length} points</span>` +
+      `<span>${rows.length} of ${plural(points.length, "point")}</span>` +
       (state.data && state.data.stats && state.data.stats.skipped_types
-        ? `<span class="muted">${state.data.stats.skipped_types} objects hidden by Settings</span>`
+        ? `<span class="muted">${plural(state.data.stats.skipped_types, "object")} hidden by Settings</span>`
         : "") +
       "<span>Click a row to inspect & command</span>";
     wrap.appendChild(foot);
@@ -2176,9 +2181,13 @@ async function loadDevice(refresh) {
       const data = await api("/api/priority?" + params.toString());
       state.priority = data.priority_array || null;
       // The controller's own words for a binary point (Occupied/Unoccupied,
-      // Open/Closed), when it defines them.
-      if (data.active_text) o.active_text = data.active_text;
-      if (data.inactive_text) o.inactive_text = data.inactive_text;
+      // Open/Closed), when it defines them.  Kept by point, not on the row
+      // object: the live poll replaces the rows every few seconds.
+      if (data.active_text || data.inactive_text) {
+        state.binaryText[pointKey(o)] = {
+          active: data.active_text || "", inactive: data.inactive_text || "" };
+        refreshBinaryOptions(o);
+      }
       if (state.point && state.point.type === o.type && state.point.instance === o.instance) {
         syncDrawer();
       }
@@ -2358,6 +2367,11 @@ async function loadDevice(refresh) {
         return { text: formatPriorityValue(state.priority[slot], o), slot };
       }
     }
+    const texts = binaryTexts(o);
+    if ((o.type === 3 || o.type === 4 || o.type === 5) && typeof o.present_value === "number" &&
+        (texts.active || texts.inactive)) {
+      return { text: binaryLabel(o, o.present_value), slot: -1 };
+    }
     return { text: o.present_value_display, slot: -1 };
   }
 
@@ -2372,10 +2386,36 @@ async function loadDevice(refresh) {
     return String(value);
   }
 
+  function pointKey(o) {
+    return `${state.selected ? state.selected.instance : ""}/${o.type}:${o.instance}`;
+  }
+
+  function binaryTexts(o) {
+    return state.binaryText[pointKey(o)] || { active: "", inactive: "" };
+  }
+
   function binaryLabel(o, value) {
-    const text = value ? o.active_text : o.inactive_text;
+    const text = value ? binaryTexts(o).active : binaryTexts(o).inactive;
     const word = value ? "Active" : "Inactive";
     return text && text.toLowerCase() !== word.toLowerCase() ? `${word} (${text})` : word;
+  }
+
+  function binaryOptions(o) {
+    const t = binaryTexts(o);
+    return [[1, t.active ? `Active \u2014 ${t.active}` : "Active / On"],
+            [0, t.inactive ? `Inactive \u2014 ${t.inactive}` : "Inactive / Off"]];
+  }
+
+  // Relabel the command select in place once the texts arrive; the drawer is
+  // not rebuilt for this, so a half-entered command is never lost.
+  function refreshBinaryOptions(o) {
+    const select = $("#cmdValue");
+    if (!select || !state.point || pointKey(state.point) !== pointKey(o)) return;
+    if (!(o.type === 4 || o.type === 5)) return;
+    binaryOptions(o).forEach(([value, label]) => {
+      const option = select.querySelector(`option[value="${value}"]`);
+      if (option) option.textContent = label;
+    });
   }
 
   function buildCommandPanel(o) {
@@ -2385,11 +2425,10 @@ async function loadDevice(refresh) {
 
     let valueControl;
     if (o.type === 3 || o.type === 4 || o.type === 5) {
-      const on = o.active_text ? `Active — ${esc(o.active_text)}` : "Active / On";
-      const off = o.inactive_text ? `Inactive — ${esc(o.inactive_text)}` : "Inactive / Off";
       valueControl =
-        `<select id="cmdValue"><option value="1">${on}</option>` +
-        `<option value="0">${off}</option></select>`;
+        '<select id="cmdValue">' +
+        binaryOptions(o).map(([v, label]) => `<option value="${v}">${esc(label)}</option>`).join("") +
+        "</select>";
     } else if ((o.type === 14 || o.type === 19) && Array.isArray(o.state_text) && o.state_text.length) {
       // MSO as well as MSV: a Multi-state Output was offered a bare number box.
       valueControl =
@@ -2608,7 +2647,9 @@ async function loadDevice(refresh) {
       // Show the raw value too only when the display form differs from it
       // (e.g. a state name or a rounded number), never "3.30 (3.3)".
       const same = String(shown) === String(value) || (typeof value === "number" && Number(shown) === value);
-      const valueText = `${shown}${same ? "" : ` (${value})`}`;
+      // A middle dot, not brackets: a binary label already carries its own
+      // ("Inactive (Stop)"), and "Inactive (Stop) (false)" reads as a typo.
+      const valueText = `${shown}${same ? "" : ` \u00b7 ${value}`}`;
       confirmed = await askConfirm("cmd", {
         title: "Confirm write",
         rows: rows.concat([["Value", valueText, "strong"],
@@ -2750,16 +2791,27 @@ async function loadDevice(refresh) {
       );
       return;
     }
+    // Each alarm opens its point in the controller view, drawer and all, so
+    // the operator goes from "what is wrong" to the priority array in a click.
     const list = el("div", "audit-list");
     alarms.forEach((alarm) => {
-      const row = el("div", "audit-row");
+      const row = el("button", "audit-row alarm-row");
+      row.type = "button";
+      row.title = "Open this point";
+      const badge = OBJ_BADGE[alarm.type] || String(alarm.type);
+      const objClass = OBJ_BADGE[alarm.type] ? `obj-${alarm.type}` : "obj-other";
       row.innerHTML =
-        `<span class="audit-time">${esc(alarm.status)}</span>` +
+        `<span><span class="obj-badge ${objClass}">${esc(badge)}</span></span>` +
         `<div><div class="audit-main"><b>${esc(alarm.name)}</b> \u00b7 ` +
         `${esc(alarm.type_name)} ${esc(alarm.instance)}</div>` +
         `<div class="audit-sub">${esc(alarm.description || "No description")} \u00b7 ` +
         `present value ${esc(alarm.present_value_display)}</div></div>` +
-        `<span class="outcome ${alarm.status === "Fault" ? "failed" : ""}">${esc(alarm.status)}</span>`;
+        `<span class="status-badge ${statusClass(alarm.status)}">${esc(alarm.status)}</span>`;
+      row.addEventListener("click", () => {
+        setView("devices");
+        const o = findObject(alarm.type, alarm.instance);
+        if (o) openDrawer(o);
+      });
       list.appendChild(row);
     });
     main.appendChild(list);
@@ -2784,7 +2836,7 @@ async function loadDevice(refresh) {
     const failed = state.audit.filter((e) => e.outcome === "failed" || (!e.outcome && e.error)).length;
     head.innerHTML =
       '<div class="device-title"><h1>Command log</h1>' +
-      `<div class="chips"><span class="chip">${state.audit.length} operations</span>` +
+      `<div class="chips"><span class="chip">${plural(state.audit.length, "operation")}</span>` +
       `<span class="chip ok">${ok} ok</span>` +
       `<span class="chip red">${failed} failed</span></div></div>` +
       `<div class="header-actions"><button class="btn" id="auditRefresh">${icon("refresh")} Refresh</button></div>`;
@@ -2862,7 +2914,7 @@ async function loadDevice(refresh) {
     head.innerHTML =
       '<div class="device-title"><h1>Network</h1><div class="chips">' +
       `<span class="chip blue">${state.transport === "mstp" ? "MS/TP RS-485" : "BACnet/IP"}</span>` +
-      `<span class="chip">${state.devices.length} devices</span></div></div>`;
+      `<span class="chip">${plural(state.devices.length, "device")}</span></div></div>`;
     main.appendChild(head);
 
     const grid = el("div", "info-grid");
@@ -4085,7 +4137,7 @@ async function loadDevice(refresh) {
           '<button class="btn ghost" id="cacheMemory">Clear memory cache</button>' +
           '<button class="btn ghost" id="cacheDisk">Clear device cache</button>' +
           '<button class="btn ghost" id="cacheLearned">Forget learned batches</button>' +
-          '<span class="muted" id="cacheCount">' + (s.cache_entries || 0) + " devices in memory</span>" +
+          '<span class="muted" id="cacheCount">' + inMemoryLabel(s.cache_entries) + "</span>" +
           "</div>"
         : "") +
       "</section>"
@@ -4134,9 +4186,9 @@ async function loadDevice(refresh) {
     const clear = (what, label) => async () => {
       try {
         const res = await postJson("/api/cache/clear", { what });
-        toast(label + " cleared" + (res.removed ? " (" + res.removed + " files)" : ""), "info");
+        toast(label + " cleared" + (res.removed ? " (" + plural(res.removed, "file") + ")" : ""), "info");
         const c = $("#cacheCount");
-        if (c) c.textContent = (res.cache_entries || 0) + " devices in memory";
+        if (c) c.textContent = inMemoryLabel(res.cache_entries);
         state.data = null;
       } catch (err) {
         toast(err.message, "error");
@@ -4186,6 +4238,17 @@ async function loadDevice(refresh) {
       toast(err.message, "error");
       buttons.forEach((b) => (b.disabled = false));
     }
+  }
+
+  // "1 device", "3 devices": every count label goes through here.
+  function plural(n, word) {
+    n = Number(n) || 0;
+    return `${n} ${word}${n === 1 ? "" : "s"}`;
+  }
+
+  function inMemoryLabel(n) {
+    n = n || 0;
+    return plural(n, "device") + " in memory";
   }
 
   async function resetSettings() {
@@ -4691,11 +4754,7 @@ async function loadDevice(refresh) {
       })
     );
     document.addEventListener("keydown", (event) => {
-      if (event.key === "Escape") {
-        const shell = $(".shell");
-        if (shell && shell.classList.contains("sb-mobile-open")) setSidebarSheet(false);
-        else closeDrawer();
-      }
+      if (event.key === "Escape") onEscape(event);
       if (event.key === "Enter" && !event.isComposing &&
           (event.target.id === "targetsInput" ||
            event.target.id === "instanceInput")) discover();
@@ -4706,6 +4765,21 @@ async function loadDevice(refresh) {
   // A bookmarked or reloaded #device-<instance> link reopens that controller.
   // The device list lives in memory, so fall back to the persisted inventory
   // registry to recover the address the controller last answered from.
+  // One Escape press takes exactly one step back: close the mobile sidebar
+  // sheet, else the point drawer, else leave the controller for the summary.
+  // Escape typed into a field (search, value box, select) belongs to that
+  // field, and a confirm dialog that handled it has already cancelled it.
+  function onEscape(event) {
+    if (event.defaultPrevented) return;
+    const shell = $(".shell");
+    if (shell && shell.classList.contains("sb-mobile-open")) { setSidebarSheet(false); return; }
+    const drawer = $("#drawer");
+    if (drawer && !drawer.hidden) { closeDrawer(); return; }
+    const t = event.target;
+    if (t && (t.isContentEditable || /^(INPUT|SELECT|TEXTAREA)$/.test(t.tagName))) return;
+    if (state.selected && state.view === "devices") backToSummary();
+  }
+
   async function restoreFromHash() {
     const match = /^#device-(\d+)$/.exec(location.hash || "");
     if (!match) return false;
@@ -4776,12 +4850,6 @@ async function loadDevice(refresh) {
         if (device) { selectDevice(device); return; }
       }
       if (state.selected) backToSummary(false);
-    });
-    document.addEventListener("keydown", (event) => {
-      if (event.key !== "Escape") return;
-      const drawer = $("#drawer");
-      if (drawer && !drawer.hidden) { closeDrawer(); return; }
-      if (state.selected && state.view === "devices") backToSummary();
     });
     renderEmpty();
     restoreFromHash();
