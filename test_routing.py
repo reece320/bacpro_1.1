@@ -84,7 +84,7 @@ class FakeRouter:
                                                         len(self.mac)) + self.mac + iam
                 self.sock.sendto(bvlc(0x0A, npdu), addr)
                 continue
-            if apdu[0] == 0x00 and len(apdu) >= 4 and apdu[3] == 0x0C:
+            if (apdu[0] & 0xF0) == 0x00 and len(apdu) >= 4 and apdu[3] == 0x0C:
                 if info["dnet"] == self.network and info["dadr"] == self.mac:
                     self.routed_unicasts += 1
                     invoke = apdu[2]
@@ -92,7 +92,12 @@ class FakeRouter:
                     ack += enc.ctx_objid(0, 8, 1001) + enc.ctx_uint(1, 77)
                     ack += bytes([0x3E]) + enc.enc_string("Routed-Device")
                     ack += bytes([0x3F])
-                    self.sock.sendto(bvlc(0x0A, bytes([0x01, 0x00]) + ack), addr)
+                    # A router stamps SNET/SADR on what it forwards from the
+                    # remote network (135 clause 6.5), exactly as on the I-Am.
+                    npdu = (bytes([0x01, 0x08]) + struct.pack(">HB", self.network,
+                                                              len(self.mac))
+                            + self.mac + ack)
+                    self.sock.sendto(bvlc(0x0A, npdu), addr)
                 else:
                     self.bare_unicasts += 1
                     # A real router drops this without a reply.
@@ -222,7 +227,7 @@ class FakeBbmd:
                 frame = bvlc(0x04, origin + npdu)
                 self.sock.sendto(frame, addr)
                 continue
-            if apdu[0] == 0x00 and len(apdu) >= 4 and apdu[3] == 0x0C:
+            if (apdu[0] & 0xF0) == 0x00 and len(apdu) >= 4 and apdu[3] == 0x0C:
                 # Only a request that arrives at the BBMD addressed to the
                 # device's 6-byte address can be delivered.
                 if info["dnet"] == 88 and info["dadr"] == b"\x0a\x00\x03\xea":
@@ -232,7 +237,10 @@ class FakeBbmd:
                     ack += enc.ctx_objid(0, 8, 2002) + enc.ctx_uint(1, 77)
                     ack += bytes([0x3E]) + enc.enc_string("Relayed-Device")
                     ack += bytes([0x3F])
-                    self.sock.sendto(bvlc(0x0A, bytes([0x01, 0x00]) + ack), addr)
+                    # Routed back from network 88: SNET/SADR as on the I-Am.
+                    npdu = (bytes([0x01, 0x08]) + struct.pack(">HB", 88, 4)
+                            + b"\x0a\x00\x03\xea" + ack)
+                    self.sock.sendto(bvlc(0x0A, npdu), addr)
                 else:
                     self.direct_replies += 1
                 continue
