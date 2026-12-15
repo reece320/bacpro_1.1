@@ -245,6 +245,29 @@ def _missed(key: str, count: int = 1) -> None:
         entry["misses"] += max(1, count)
 
 
+def liveness_mark(key: str) -> tuple:
+    """Snapshot to pass to ``silent_since`` once a sweep has finished."""
+    with _LIVENESS_GUARD:
+        entry = _LIVENESS.get(key) or {"misses": 0, "heard": 0.0}
+        return (time.time(), entry["misses"])
+
+
+def silent_since(key: str, mark: tuple) -> bool:
+    """Did a sweep that started at *mark* hear nothing, and time out at least once?
+
+    The console's "showing last values" flag must not depend on how long the
+    sweep happened to take.  ``device_silent`` needs two seconds of silence,
+    and an offline poll that gives up quickly (as it should) used to finish
+    inside those two seconds and report every timed-out value as fresh.
+    """
+    started, misses = mark
+    with _LIVENESS_GUARD:
+        entry = _LIVENESS.get(key)
+        if not entry:
+            return False
+        return entry["heard"] < started and entry["misses"] > misses
+
+
 def device_silent(key: str) -> bool:
     """Has this device stopped answering?  See the liveness note above."""
     with _LIVENESS_GUARD:
@@ -2174,19 +2197,21 @@ def load_device(address, inst: int, refresh: bool = False,
         # Analog tab does not re-read ninety binary values over a slow MS/TP
         # link.
         subset = [o for o in meta["objects"] if o["type"] in only_types]
+        mark = liveness_mark(key)
         fresh = {(o["type"], o["instance"]): o
                  for o in read_live_batch(address, subset, device=inst)}
         live_objects = []
         for o in meta["objects"]:
             updated = fresh.get((o["type"], o["instance"]))
             live_objects.append(dict(updated) if updated else dict(o))
-        stale = device_silent(key)
+        stale = device_silent(key) or silent_since(key, mark)
         meta["objects"] = [dict(o) for o in live_objects]
         if not stale:
             meta["loaded_at"] = time.time()
     else:
+        mark = liveness_mark(key)
         live_objects = read_live_batch(address, meta["objects"], device=inst)
-        stale = device_silent(key)
+        stale = device_silent(key) or silent_since(key, mark)
         # Keep the cache in step with what the operator is now looking at, so
         # the next poll shows the refreshed values instead of the pre-refresh
         # ones it was holding.
