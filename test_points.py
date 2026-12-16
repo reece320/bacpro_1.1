@@ -931,6 +931,105 @@ def test_batch_size_follows_the_devices_max_apdu():
     _forget_devices()
 
 
+def _ignores_rpm_sim(port):
+    sim = BacnetSimulator(port=port)
+    sim.drop_rpm = True
+    sim.start()
+    time.sleep(0.3)
+    return sim
+
+
+def test_device_that_ignores_rpm():
+    print("== a device that silently ignores ReadPropertyMultiple (pCOWeb) ==")
+    # From vigilant-pasteur 12ef110: one silent RPM, then one plain
+    # ReadProperty; an answer means "drops RPM", silence means offline.
+    sim = _ignores_rpm_sim(47876)
+    server.ip_client.demo_target = False
+    addr = ("127.0.0.1", 47876)
+    try:
+        found = server.ip_client.who_is(targets=[addr], timeout=1.0, unicast_only=True)
+        iam = next((d for d in found if d["device_instance"] == 1001), None)
+        check("it answers Who-Is", iam is not None)
+        if iam is None:
+            return
+        started = time.time()
+        summary = server.read_device_summary(addr, iam)
+        took = time.time() - started
+        check("its device summary reads", summary["status"] == "identified",
+              summary.get("detail"))
+        check("well inside the scan's time limit", took < 6.0, f"{took:.1f}s")
+        check("its name is the device's own", summary.get("name") == "AHU-1",
+              summary.get("name"))
+        server.CACHE.clear()
+        started = time.time()
+        data = server.load_device(addr, 1001, refresh=True)
+        took = time.time() - started
+        points = [o for o in data["objects"] if o["type"] != 8]
+        check("its points load", len(points) > 0, len(points))
+        check("with live values",
+              any(o.get("present_value") is not None for o in points))
+        check("the point load is quick", took < 15.0, f"{took:.1f}s")
+    finally:
+        server.CACHE.clear()
+        server.RPM_UNSUPPORTED.clear()
+        sim.stop()
+
+
+def test_ignores_rpm_opened_without_scan():
+    print("== the same device opened from the inventory, before any scan ==")
+    sim = _ignores_rpm_sim(47877)
+    addr = ("127.0.0.1", 47877)
+    try:
+        server.CACHE.clear()
+        started = time.time()
+        data = server.load_device(addr, 1001, refresh=True)
+        took = time.time() - started
+        points = [o for o in data["objects"] if o["type"] != 8]
+        check("points load without a scan", len(points) > 0, len(points))
+        check("quickly", took < 15.0, f"{took:.1f}s")
+    finally:
+        server.CACHE.clear()
+        server.RPM_UNSUPPORTED.clear()
+        sim.stop()
+
+
+def test_one_lost_rpm_does_not_demote():
+    print("== one lost ReadPropertyMultiple reply does not demote an RPM device ==")
+    # vigilant-pasteur d702117 (H1).  One usable route only: the situation on
+    # a PC that shares UDP 47808 with a BMS server, where a single loss used
+    # to be enough.
+    sim = BacnetSimulator(port=47878)
+    sim.start()
+    time.sleep(0.3)
+    client = server.ip_client
+    real_plan = client._send_plan
+    client._send_plan = lambda a, d=None, every_source=False: (
+        real_plan(a, d, every_source)[0][:1], False)
+    handler = sim._handle_rpm
+    state = {"lost": 0}
+
+    def lose_one(apdu, addr, route=None):
+        if state["lost"] == 0:
+            state["lost"] += 1
+            return
+        return handler(apdu, addr, route)
+    sim._handle_rpm = lose_one
+    addr = ("127.0.0.1", 47878)
+    try:
+        client.who_is(targets=[addr], timeout=1.0, unicast_only=True)
+        values = server.read_props(addr, 8, 1001, [77, 70], device=1001)
+        check("the read still completes", values.get(77) == "AHU-1", values)
+        check("one reply really was lost", state["lost"] == 1, state)
+        key = server._dev_key(addr, 1001)
+        check("RPM stays enabled after one lost reply",
+              key not in server.RPM_UNSUPPORTED)
+    finally:
+        client._send_plan = real_plan
+        server.RPM_UNSUPPORTED.clear()
+        server.RPM_STRIKES.clear()
+        sim.stop()
+
+
 def main():
     test_all_nine_types()
     test_writes_to_every_commandable_type()
@@ -953,6 +1052,9 @@ def main():
     test_an_offline_device_costs_one_timeout()
     test_width_limited_device_keeps_rpm()
     test_batch_size_follows_the_devices_max_apdu()
+    test_device_that_ignores_rpm()
+    test_ignores_rpm_opened_without_scan()
+    test_one_lost_rpm_does_not_demote()
     print(f"\n{PASS} passed, {FAIL} failed")
     return 1 if FAIL else 0
 

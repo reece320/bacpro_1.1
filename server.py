@@ -1211,6 +1211,19 @@ def read_many(address, specs, timeout=None, device=None,
                 break
             except BacnetTimeout:
                 timed_out += 1
+                if attempt == 0 and attempts > 1 and len(specs) <= 8:
+                    # One silent RPM: one plain read tells "ignores RPM"
+                    # from "offline" (see _after_silent_rpm).  Wide requests
+                    # are left to the halving below: their silence is usually
+                    # an oversized reply, not a missing service.
+                    verdict = _after_silent_rpm(address, specs, key, device,
+                                                timeout, left())
+                    if verdict == "silent":
+                        _missed(key, timed_out + 1)
+                        return out
+                    if verdict == "dropped":
+                        return _single_reads(address, specs, key, device,
+                                             deadline, out)
             except Exception as exc:   # noqa: BLE001 - Reject / Abort / Error
                 refused = exc
                 break
@@ -1265,6 +1278,85 @@ def read_many(address, specs, timeout=None, device=None,
         return fallback
 
     return _single_reads(address, specs, key, device, deadline, out)
+
+
+def _after_silent_rpm(address, specs, key, device, timeout, remaining):
+    """After one silent ReadPropertyMultiple: is RPM being *ignored*?
+
+    Some devices (Carel pCOWeb cards are the common one) neither answer nor
+    reject ReadPropertyMultiple; they drop it.  Retrying RPM then used the
+    whole scan budget, and a controller that answers a plain ReadProperty in
+    milliseconds was reported as unreadable.  So ask one plain read of the
+    first property (from vigilant-pasteur 12ef110):
+
+    * no answer -> ``"silent"``: the device is offline; stop now instead of
+      paying a second, longer RPM timeout;
+    * an answer from a controller directly on this BACnet/IP network that has
+      never answered RPM this session -> one more one-property RPM decides
+      (vigilant-pasteur d702117, H1).  Silent again: the device drops RPM, so
+      it goes to single reads now (``"dropped"``).  Answered: the first reply
+      was lost, RPM stays on and the caller retries (``None``).  Demoting on
+      one silent request switched an RPM-capable controller to single reads
+      for the session after one lost datagram;
+    * an answer from a routed controller or an MS/TP one, or from one that has
+      answered RPM before -> ``None``: a slow RPM there is congestion, not a
+      missing service, and RPM is retried as usual (main's strike rule still
+      demotes a device that keeps ignoring it).
+    """
+    if remaining is not None and remaining < 0.05:
+        return None
+    wait = timeout if remaining is None else min(timeout, remaining)
+    obj_type, obj_instance, props = specs[0]
+    first = next(_spec_props(props), None)
+    if first is None:
+        return None
+    pid, index = first
+    kind, addr = resolve_address(address)
+    started = time.time()
+    try:
+        if kind == "mstp":
+            if not mstp_connected():
+                return None
+            MSTP["client"].read_property(addr, obj_type, obj_instance, pid,
+                                         array_index=index, timeout=wait,
+                                         retries=0, device=device)
+        else:
+            ip_client.read_property(addr, obj_type, obj_instance, pid,
+                                    array_index=index, timeout=wait,
+                                    retries=0, device=device)
+        inv.record_rtt(key, time.time() - started)
+    except BacnetTimeout:
+        return "silent"
+    except Exception as exc:  # noqa: BLE001 - an Error PDU still means "alive"
+        if not _answered(exc):
+            return None       # not sent (no route, link down): decide nothing
+    _heard(key)
+    if kind != "ip" or key in RPM_WORKS:
+        return None
+    try:
+        routed = device is not None and ip_client.is_routed(addr, device)
+    except Exception:  # noqa: BLE001
+        routed = True
+    if routed:
+        return None
+    left = None if remaining is None else remaining - (time.time() - started)
+    if left is not None and left < 0.05:
+        return None
+    try:
+        link_rpm(address, [(obj_type, obj_instance, [(pid, index)])],
+                 timeout=timeout if left is None else min(timeout, left),
+                 device=device)
+        return None                    # RPM answered: the first reply was lost
+    except BacnetTimeout:
+        pass
+    except Exception as exc:  # noqa: BLE001 - Reject / Abort / Error
+        if _rpm_failed(key, exc):
+            RPM_UNSUPPORTED.add(key)
+            return "dropped"
+        return None
+    RPM_STRIKES[key] = RPM_STRIKE_LIMIT
+    RPM_UNSUPPORTED.add(key)
+    return "dropped"
 
 
 def _rpm_refused(address, specs, timeout, out, key, exc, device, deadline) -> dict:
@@ -1996,6 +2088,26 @@ def _batches(items, size: int):
 
 def _walk_device(address, kind: str, addr: str, inst: int) -> dict:
     """Read a device's whole object list and every object's metadata + value."""
+    # One small RPM first.  It costs one round trip on a normal device, and it
+    # is how a device that silently ignores RPM is recognised in seconds;
+    # otherwise the first wide metadata batch would find out only after a
+    # long chain of halvings and timeouts (vigilant-pasteur 12ef110).
+    key = _dev_key(address, inst)
+    if key not in RPM_WORKS and key not in RPM_UNSUPPORTED:
+        mark = liveness_mark(key)
+        try:
+            first = read_props(address, 8, inst, [PROPERTIES["object-name"]],
+                               device=inst)
+        except Exception:  # noqa: BLE001 - the walk below reports real failures
+            first = {}
+        if (first.get(PROPERTIES["object-name"]) is None
+                and silent_since(key, mark) and device_silent(key)):
+            # The RPM and the plain read after it both went unanswered, and
+            # the device has not been heard from since: it is offline.  The
+            # object-list reads below would only add their own timeouts.
+            raise RuntimeError(
+                f"Device {inst} answered Who-Is but not ReadProperty, so its "
+                f"object list could not be read. {_unreachable_detail(address)}")
     # Read the count first: it is one cheap request and it tells us whether a
     # whole-array read is even worth attempting.  On a small device the indexed
     # path is a single batch anyway; on a large one the whole array turns ~94
