@@ -16,7 +16,8 @@ Also from the branch's test_run.py, which main had no equivalent of:
 * closing the app window ends bacpro and frees the port (a stand-in
   "chromium" plays the window); a terminate request while the window is
   open closes the window too, instead of orphaning it;
-* with no window to track, --idle-timeout ends a launch no page reaches;
+* with no window to track, --idle-timeout ends a launch no page reaches,
+  and one whose page stopped sending heartbeats ("page closed");
 * a second launch on the same port finds the first and exits 0;
 * the log file rotates at 2 MB with three backups, in the data folder.
 
@@ -51,15 +52,32 @@ ROOT = os.path.dirname(os.path.dirname(os.path.abspath(__file__)))
 
 def _no_browser_env(folder=None):
     """Environment in which run.find_chromium finds nothing (or only the
-    stand-in in *folder*) and webbrowser.open() runs something harmless."""
+    stand-in in *folder*) and the default browser is a stand-in that opens
+    nothing.
+
+    A fallback through $BROWSER is not enough on Windows: webbrowser always
+    keeps "windows-default" (os.startfile) after it, so the runner's real
+    default browser was handed the URL; its page then sent heartbeats and
+    the idle-timeout launch never ended (CI run 49910088653, timed out after
+    40 s).  tests/guarded_run.py swaps webbrowser.open for a recorder when
+    BACPRO_TEST_BROWSER_LOG is set, on every platform."""
     empty = tempfile.mkdtemp(prefix="nobrowser-", dir=testenv.DATA_DIR)
     env = {"PROGRAMFILES": empty, "PROGRAMFILES(X86)": empty, "LOCALAPPDATA": empty,
-           # webbrowser runs "$BROWSER <url>": python with a URL as its script
-           # exits at once with an error, and opens nothing.
+           "BACPRO_TEST_BROWSER_LOG": os.path.join(empty, "default-browser.txt"),
+           # Belt and braces for a run outside guarded_run.py: python with a
+           # URL as its script exits at once and opens nothing.
            "BROWSER": sys.executable}
     if os.name != "nt":
         env["PATH"] = folder or _basic_bin()
     return env
+
+
+def _default_browser_urls(env):
+    try:
+        with open(env["BACPRO_TEST_BROWSER_LOG"], encoding="utf-8") as fh:
+            return fh.read().split()
+    except OSError:
+        return []
 
 
 def _basic_bin():
@@ -85,11 +103,11 @@ def _fake_chromium(seconds):
     return folder, marker
 
 
-def _launch(*args, env_extra=None, data=None):
+def _launch(*args, env_extra=None, data=None, browser_env=None):
     data = data or tempfile.mkdtemp(prefix="bacpro-stop-", dir=testenv.DATA_DIR)
     guard = os.path.join(data, "guard.log")
     env = dict(os.environ, BACPRO_DATA_DIR=data, BACPRO_GUARD_LOG=guard)
-    env.update(_no_browser_env())
+    env.update(browser_env or _no_browser_env())
     env.update(env_extra or {})
     # On Windows a console process group lets the test send Ctrl+Break
     # (SIGBREAK), the one terminate request Windows delivers as a signal.
@@ -268,11 +286,47 @@ def test_a_terminate_request_closes_the_app_window_too():
 
 def test_idle_timeout_ends_a_launch_no_page_reaches():
     port = free_port(socket.SOCK_STREAM)
-    proc, data, guard = _launch("--port", str(port), "--idle-timeout", "2")
+    browser = _no_browser_env()
+    proc, data, guard = _launch("--port", str(port), "--idle-timeout", "2",
+                                browser_env=browser)
     try:
-        code = proc.wait(40)
+        try:
+            code = proc.wait(40)
+        except subprocess.TimeoutExpired:
+            pytest.fail("the launch did not end: " + _log(data)[-900:])
         assert code == 0, (code, _log(data)[-600:])
         assert "no page connected" in _log(data), _log(data)[-600:]
+        # With no Chromium found the console URL went to the default browser
+        # (here the stand-in), once; nothing real was opened.
+        assert _default_browser_urls(browser) == [f"http://127.0.0.1:{port}/"], \
+            (_default_browser_urls(browser), _log(data)[-600:])
+        _guard_clean(guard)
+    finally:
+        if proc.poll() is None:
+            proc.kill()
+
+
+def test_a_page_that_keeps_beating_keeps_the_launch_alive():
+    """The heartbeat path the Windows runner's own browser took: while a page
+    pings, the launch stays up past the idle timeout; once the pings stop it
+    ends with "page closed"."""
+    port = free_port(socket.SOCK_STREAM)
+    base = f"http://127.0.0.1:{port}"
+    proc, data, guard = _launch("--port", str(port), "--idle-timeout", "2")
+    try:
+        assert _wait_up(base, proc), _log(data)[-600:]
+        until = time.time() + 5.0              # 2.5 idle timeouts of beats
+        while time.time() < until:
+            urllib.request.urlopen(base + "/api/ping", timeout=2).read()
+            assert proc.poll() is None, ("ended while a page was beating",
+                                         _log(data)[-600:])
+            time.sleep(0.5)
+        try:
+            code = proc.wait(20)
+        except subprocess.TimeoutExpired:
+            pytest.fail("the launch outlived its page: " + _log(data)[-900:])
+        assert code == 0, (code, _log(data)[-600:])
+        assert "shutting down (page closed)" in _log(data), _log(data)[-600:]
         _guard_clean(guard)
     finally:
         if proc.poll() is None:

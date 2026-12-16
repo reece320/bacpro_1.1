@@ -5,6 +5,8 @@ broadcasts Who-Is on every adapter.  testenv's guard only covers the process
 that imports it, so this launcher imports it first, then runs run.py exactly
 as the command line would.  Set BACPRO_GUARD_LOG to a file and the guard
 writes each packet it drops there (testenv.read_guard_log reads it back).
+Set BACPRO_TEST_BROWSER_LOG to a file and webbrowser.open() writes the URL
+there instead of opening the machine's default browser.
 
 The caller's BACPRO_DATA_DIR is kept: testenv would otherwise swap in a
 folder of its own that the test cannot inspect.
@@ -26,6 +28,22 @@ if _data:
 
 if not getattr(__import__("socket").socket, "_bacpro_guarded", False):
     raise SystemExit("network guard not installed; refusing to start bacpro")
+
+_browser_log = os.environ.get("BACPRO_TEST_BROWSER_LOG")
+if _browser_log:
+    # The default browser is a recorder: it notes the URL and opens nothing.
+    # Without it, a launch that finds no Chromium hands the console URL to
+    # the machine's real default browser (on Windows webbrowser always falls
+    # back to os.startfile), whose page then keeps the launch alive.
+    import webbrowser
+
+    def _record(url, *args, **kwargs):
+        with open(_browser_log, "a", encoding="utf-8") as fh:
+            fh.write(url + "\n")
+        return True
+
+    webbrowser.open = _record
+    webbrowser.open_new = webbrowser.open_new_tab = _record
 
 sys.argv = [os.path.join(ROOT, "run.py")] + sys.argv[1:]
 runpy.run_path(sys.argv[0], run_name="__main__")
