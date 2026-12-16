@@ -1404,7 +1404,11 @@ def _hex_mac(raw) -> Optional[str]:
 def vendor_label(vendor_id: Optional[int]) -> str:
     if vendor_id is None:
         return "Unknown"
-    return VENDORS.get(vendor_id, f"Vendor {vendor_id}")
+    # A device can answer Vendor_Identifier with any datatype, a list
+    # included: only an Unsigned is looked up.
+    if isinstance(vendor_id, int) and not isinstance(vendor_id, bool):
+        return VENDORS.get(vendor_id, f"Vendor {vendor_id}")
+    return f"Vendor {vendor_id}"
 
 
 def status_from_flags(flags) -> Optional[str]:
