@@ -198,6 +198,65 @@ floor); counted against Phase 4.
   Also cured an intermittent failure (Windows run 49799800619; 7/40 on
   Linux).
 
+* `9fd6854` an Error-PDU answering RPM is an answer, not a refusal of RPM
+  (vigilant 89af500).
+* `ee40793` device instance 0 is a real device; an unnamed request never
+  goes to it (vigilant 66ae41c L4). **Correction to its message:** it says
+  "Before the fix 4 of 5 fail"; in fact 3 of the 4 route/API tests failed
+  before the fix and the diagnose test passed by coincidence.
+* `f8fe645` inventory saves are serialised and a failed save is retried
+  (vigilant da67320).
+* `256cb26` the Modbus simulator listens on loopback unless told otherwise
+  (vigilant da67320).
+* `9b712f1` an offline controller is polled one batch at a time, not every
+  batch at once (Linux CI 49807362368 found the burst).
+* `1c77e48` BRANCH_RECONCILIATION.md started (vigilant, awesome-johnson,
+  safety-review); .gitignore.
+* `2aa0cfa` the offline-poll test prints a timeline of every request (time,
+  kind, source port) so the Windows count (31, against 15 on Linux) can be
+  read from the CI log. Limit unchanged.
+* `f70dbb0` **friendly-bohr's MS/TP data link adopted** (bacnet/mstp.py,
+  mstp_sim.py, rs485.py, adapters.py, adapter_check.py, server MS/TP API),
+  with main's rules kept on top of it:
+  * a frame over 501 octets is refused at build time (MstpFrameTooLong);
+  * a write is sent once; once its frame has left, a lost reply is
+    MstpReplyLost and the user is told the device may have applied it and
+    to read back before writing again; a write never sent says "Nothing was
+    sent, so nothing was written";
+  * confirmed requests use the shared confirmed_header / encode_rpm, so no
+    hidden service can be built;
+  * Max Master below bacpro's own MAC is refused by the API.
+  Evidence: main's test_mstp_conformance.py rewritten to the new Frame API
+  with bacpypes3 decoding the ranged Who-Is; friendly-bohr's test_mstp.py
+  (145) and test_adapters.py (85); tests/test_mstp_write_once.py (new).
+* `3197e35` a too-long MS/TP frame is skipped whole (SKIP_DATA state, as
+  bacnet-stack's src/bacnet/datalink/mstp.c does for FrameTooLong); before,
+  the receiver searched inside it and found a token hidden in the payload.
+  Three tests, all failed before the fix.
+* `4d16950` the foreign-device renewal test waits for the renewal (flaked
+  once under load with a 0.6 s margin); asserts the renewal is not early.
+* `5d0304c` MS/TP sidebar from friendly-bohr: port list with refresh and
+  hints, auto baud, auto MAC, direction, Test adapter report, link health in
+  the status line and Diagnostics. 16 browser checks (hostile adapter
+  strings included) fail on the old UI and pass now.
+* `c662a49` safety-review's far-successor checks (successor at MAC 60, no
+  extra Poll-For-Master between tokens) run on the adopted stack: pass with
+  no code change.
+
+### MS/TP interop on audit/v1.10 (bacnet-stack bacserv x4, rs485_hub)
+
+| Variant | 9600 | 19200 | 38400 | 57600 | 76800 | 115200 |
+|---|---|---|---|---|---|---|
+| plain | PASS | PASS | PASS | PASS | PASS | PASS |
+| 16 ms adapter latency | FAIL (1 collision with bacpro) | - | PASS | - | - | PASS |
+| echoing adapter | - | - | PASS | - | - | PASS |
+
+The 9600 / 16 ms failure is the converter-latency limit recorded in the
+contest above: a Reply To Poll For Master leaves 16 ms + 4.2 ms turnaround
+after the poll, past bacnet-stack's 35 ms DEFAULT_Tusage_timeout
+(src/bacnet/datalink/mstpdef.h:164) once frame time is added. Phase 2
+timing item. Collisions in the plain runs were between bacnet-stack nodes.
+
 ### Windows and Linux CI on audit/v1.10
 
 | Run | Commit | Result |
@@ -208,6 +267,10 @@ floor); counted against Phase 4.
 | Linux 49797933609, 49799804365 | fd18536, d6b0985 | pass |
 | Windows 49797929887 | fd18536 | every firewall check passed; failed on netsh's exit code (fixed d6b0985) |
 | Windows 49799800619 | d6b0985 | test_modbus 60/1: the probe-order race (fixed dc28988) |
+| Windows 49807358125 | dc28988 | pass |
+| Linux 49807362368 | dc28988 | test_offline_poll_load: burst of batches (fixed 9b712f1) |
+| Linux 49847780495 | 9b712f1 | pass |
+| Windows 49847774066 | 9b712f1 | test_offline_poll_load: 31 requests (rp 2, rpm 29), limit 20; timeline added in 2aa0cfa |
 
 ## Findings not yet fixed
 
@@ -237,9 +300,22 @@ floor); counted against Phase 4.
   guard cannot see. Its sockets are bound to loopback in the tests, so the
   risk is low; noted for SITE_TEST / CI.
 
+* MstpTransport clamps max_master up to its own MAC instead of refusing;
+  only the API refuses. Make the transport refuse too.
+* Clause citations carried in from the branches are not verified: J.5.2.3,
+  20.1.2.x, 20.1.6 (test_mstp_rpm_reject, probably wrong), "Annex G" CRC
+  vectors (bacnet-stack test/bacnet/datalink/crc attributes them to
+  "Annex G 2.0"). Sweep in Phase 2; mark "clause not verified".
+* /api/modbus/sim/start accepts any bind host from the request.
+* pyflakes: server.py unused `started`; the `serial` availability import.
+* test_rs485_pty.py (friendly-bohr) is not in the runner yet: its Modbus
+  RTU sections need the RTU port.
+
 ## In progress
 
-* Phase 1a: branch reconciliation (vigilant, friendly-bohr items below).
+* Phase 1a: friendly-bohr Modbus RTU (RtuTransport echo/link-lost/reopen,
+  line finder, /api/modbus/detect, UI), then BBMD unregister and
+  auto-register, clean shutdown, remaining UI fixes and suites.
 
 ## Next
 
@@ -251,11 +327,12 @@ floor); counted against Phase 4.
   leftovers (CHANGELOG, README, screenshots, requirements-dev).
 * safety-review: Modbus sweep with the pace setting; MS/TP items checked
   against the adopted stack; UI copy (Phase 5).
-* friendly-bohr: MS/TP stack, RS-485 adapters, line finder, BBMD
-  unregister/auto-register, clean shutdown, tools.
+* friendly-bohr: Modbus RTU line finder, BBMD unregister/auto-register,
+  device ID filter validation, clean shutdown, 248c89b suites, spec version
+  resource. (MS/TP stack, RS-485 adapters and tools: done.)
 * 3c open risks: Modbus gateway sweep, RTU echo, Binary Input state texts,
   Integer / Positive Integer / Large Analog commanding.
-* BRANCH_RECONCILIATION.md.
+* BRANCH_RECONCILIATION.md: friendly-bohr rows still Pending.
 
 ## Decisions
 
