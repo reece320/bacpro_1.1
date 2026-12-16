@@ -852,7 +852,7 @@ class MstpClient:
         a bus that cannot carry the big response.
         """
         from .client import (MSTP_SEGS_APDU, BacnetError, BacnetTimeout,
-                             encode_rpm, parse_rpm_ack)
+                             apdu_failure, encode_rpm, parse_rpm_ack)
 
         last_error = None
         for _ in range(retries + 1):
