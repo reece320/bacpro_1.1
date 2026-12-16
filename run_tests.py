@@ -14,7 +14,8 @@ import sys
 import time
 
 ROOT = os.path.dirname(os.path.abspath(__file__))
-LEGACY = ["test_protocol", "test_mstp", "test_adapters", "test_bbmd", "test_modbus", "test_modbus_api",
+LEGACY = ["test_protocol", "test_mstp", "test_adapters", "test_rs485_pty", "test_bbmd",
+          "test_modbus", "test_modbus_api",
           "test_discovery", "test_inventory", "test_routing", "test_routing_field",
           "test_points", "test_ui"]
 

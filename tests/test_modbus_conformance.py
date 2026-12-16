@@ -214,15 +214,23 @@ def test_rtu_connect_through_the_api(api, monkeypatch):
     opened = []
 
     class Dummy:
+        # Configured, then opened (so RTS can be set before open): record
+        # the settings in force when open() is called.
         def __init__(self, **kw):
-            self.kw, self.closed = kw, False
+            self.__dict__.update(settings=dict(kw), kw=None, closed=False)
             opened.append(self)
+
+        def __setattr__(self, name, value):
+            self.settings[name] = value
+
+        def open(self):
+            self.__dict__["kw"] = dict(self.settings)
 
         def reset_input_buffer(self):
             pass
 
         def close(self):
-            self.closed = True
+            self.__dict__["closed"] = True
 
     monkeypatch.setattr(serial, "Serial", Dummy)
     res = api.post("/api/modbus/connect", json={

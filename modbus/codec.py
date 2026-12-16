@@ -60,6 +60,10 @@ class ModbusError(Exception):
         self.exception_code = exception_code
 
 
+class LinkLostError(ModbusError):
+    """The serial converter failed (unplugged, driver fault): not worth a retry."""
+
+
 class ModbusException(ModbusError):
     """The slave answered with a Modbus exception response."""
 

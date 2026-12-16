@@ -406,54 +406,85 @@ class ModbusRtuSlave(SlaveCore):
         self._thread.start()
 
     @staticmethod
-    def _request_length(head: bytes):
+    def _request_length(buf) -> int | None:
         """Total RTU request length from its first octets, or None if unknown.
 
-        FC 1-6: unit, function, 4 octets, CRC = 8.  FC 15/16: 7 + byte count
-        + CRC.  FC 43: unit, function, MEI, code, object id, CRC = 7.  (Every
-        frame used to be read as at least 8 octets, so an FC 43 request swallowed
-        the first octet of the next frame.)
+        FC 1-6 and 8: unit, function, 4 octets, CRC = 8.  FC 15/16: 7 + byte
+        count + CRC.  FC 43: unit, function, MEI, code, object id, CRC = 7.
+        (Every frame used to be read as at least 8 octets, so an FC 43 request
+        swallowed the first octet of the next frame.)
         """
-        function = head[1]
+        if len(buf) < 2:
+            return None
+        function = buf[1]
+        if function in (1, 2, 3, 4, 5, 6, 8):
+            return 8
         if function in (mc.FC_WRITE_MULTIPLE_COILS, mc.FC_WRITE_MULTIPLE_REGISTERS):
-            return 9 + head[6] if len(head) >= 7 else None
+            return None if len(buf) < 7 else 9 + buf[6]
         if function == mc.FC_READ_DEVICE_IDENTIFICATION:
             return 7
-        if 1 <= function <= 6:
-            return 8
+        if function in (0x07, 0x0B, 0x0C, 0x11):
+            return 4
+        if function == 0x16:
+            return 10
+        if function == 0x17:
+            return None if len(buf) < 11 else 13 + buf[10]
         return None
 
+    def _answer(self, frame: bytes) -> bool:
+        try:
+            unit, pdu = mc.parse_rtu(frame)
+        except mc.ModbusError:
+            return False
+        response = self.handle_pdu(unit, pdu)
+        if response and unit != 0:          # MB-SL 2.1: no reply to broadcast
+            self.serial.write(mc.append_crc(bytes([unit]) + response))
+        return True
+
     def _loop(self):
-        buffer = b""
+        """Frame requests the way a real slave does (friendly-bohr 3a7cc85).
+
+        A request is complete when its function code says so; anything that
+        does not check out (another speed or parity, line noise, another
+        slave's reply) is dropped on the 3.5-character silence that ends every
+        RTU frame, so the slave is back in step for the next request.
+        """
+        baud = int(getattr(self.serial, "baudrate", 0) or 9600)
+        gap = max(0.002, 3.5 * 11.0 / baud)
+        try:
+            self.serial.timeout = gap
+        except Exception:  # noqa: BLE001
+            pass
+        buf = bytearray()
+        last = None
         while self._running:
-            chunk = self.serial.read(256 if not buffer else 1)
-            if chunk:
-                buffer += chunk
-            elif not buffer:
+            try:
+                waiting = self.serial.in_waiting
+                chunk = self.serial.read(waiting or 1)
+            except Exception:  # noqa: BLE001 - port closed under us
+                if not self._running:
+                    return
+                time.sleep(0.05)
                 continue
-            while len(buffer) >= 2:
-                need = self._request_length(buffer)
-                if need is None:
-                    if len(buffer) < 7 and buffer[1] in (mc.FC_WRITE_MULTIPLE_COILS,
-                                                         mc.FC_WRITE_MULTIPLE_REGISTERS):
+            now = time.monotonic()
+            if chunk:
+                buf.extend(chunk)
+                last = now
+            while buf:
+                length = self._request_length(buf)
+                if length is None or len(buf) < length:
+                    break
+                if not self._answer(bytes(buf[:length])):
+                    break               # not a request after all: wait for silence
+                del buf[:length]
+            if buf and last is not None and now - last >= gap:
+                # The frame ended.  Noise ahead of a good request (a slave
+                # catching the tail of a garbled burst) is skipped over.
+                for start in range(1, len(buf)):
+                    tail = bytes(buf[start:])
+                    if self._request_length(tail) == len(tail) and self._answer(tail):
                         break
-                    if chunk:
-                        break        # unknown function: wait for the line to go quiet
-                    frame, buffer = buffer, b""
-                elif len(buffer) < need:
-                    if not chunk:
-                        buffer = b""  # t3.5 of silence mid-frame: discard it
-                    break
-                else:
-                    frame, buffer = buffer[:need], buffer[need:]
-                try:
-                    unit, pdu = mc.parse_rtu(frame)
-                except mc.ModbusError:
-                    buffer = b""     # lost sync: drop to the next silent gap
-                    break
-                response = self.handle_pdu(unit, pdu)
-                if response and unit != 0:   # MB-SL 2.1: no reply to broadcast
-                    self.serial.write(mc.append_crc(bytes([unit]) + response))
+                buf.clear()
 
     def stop(self):
         self._running = False

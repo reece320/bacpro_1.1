@@ -5,8 +5,8 @@ registered with :func:`register`, which the server calls once at import time.
 """
 from __future__ import annotations
 
+import importlib.util
 import time
-import traceback
 
 from flask import jsonify, request
 
@@ -141,6 +141,46 @@ def _unit_arg(body):
     return _check_unit(raw, STATE.get("kind") == "tcp")
 
 
+def _direction(body) -> str:
+    """How the converter's transmitter is switched (bacnet.rs485.DIRECTIONS)."""
+    from bacnet import rs485
+    value = str(body.get("direction", "auto") or "auto").strip().lower()
+    if value not in rs485.DIRECTIONS:
+        raise BadRequest(f"direction must be one of {', '.join(rs485.DIRECTIONS)}")
+    return value
+
+
+MAX_DETECT_UNITS = 10
+
+
+def _unit_list(raw) -> list[int]:
+    """'1', '1,5', '1-3' -> unit ids, each 1-247.  Refused, never dropped:
+    a unit the operator typed and bacpro silently ignored would read as
+    'no answer from that unit'."""
+    text = ",".join(str(x) for x in raw) if isinstance(raw, list) else str(raw)
+    units: list[int] = []
+    for part in text.replace(" ", "").split(","):
+        if not part:
+            continue
+        if "-" in part[1:]:
+            lo, hi = part.split("-", 1)
+            lo = _strict_int(lo, "unit id", 1, 247)
+            hi = _strict_int(hi, "unit id", 1, 247)
+            if hi < lo:
+                raise BadRequest(f"unit range {part} runs backwards")
+            if hi - lo + 1 > MAX_DETECT_UNITS:
+                raise BadRequest(f"give at most {MAX_DETECT_UNITS} unit ids to look for")
+            units.extend(range(lo, hi + 1))
+        else:
+            units.append(_check_unit(part, tcp=False))
+    units = list(dict.fromkeys(units))
+    if not units:
+        raise BadRequest("give the unit id (1-247) of a device on the line")
+    if len(units) > MAX_DETECT_UNITS:
+        raise BadRequest(f"give at most {MAX_DETECT_UNITS} unit ids to look for")
+    return units
+
+
 def _bad(exc):
     return jsonify({"error": str(exc)}), 400
 
@@ -212,12 +252,15 @@ def register(app, audit=None):
     # ------------------------------------------------------------------
     @app.route("/api/modbus/ports")
     def api_modbus_ports():
-        try:
-            from serial.tools import list_ports
-        except ImportError:
+        if importlib.util.find_spec("serial") is None:
             return jsonify({"ports": [], "error": "pyserial not installed"})
-        ports = [{"device": p.device, "description": p.description or "",
-                  "hwid": p.hwid or ""} for p in list_ports.comports()]
+        from bacnet import rs485
+        ports = [{"device": p["device"], "label": p.get("label") or p["device"],
+                  "description": p.get("description") or "",
+                  "hwid": p.get("hwid") or "", "adapter": p.get("adapter"),
+                  "novus": bool(p.get("novus")), "latency_ms": p.get("latency_ms"),
+                  "in_use_by": rs485.holder(p["device"])}
+                 for p in rs485.list_ports()]
         return jsonify({"ports": ports})
 
     @app.route("/api/modbus/status")
@@ -242,9 +285,10 @@ def register(app, audit=None):
             parity = str(body.get("parity", "N")).upper()[:1] or "N"
             if parity not in ("N", "E", "O"):
                 raise BadRequest("parity must be N, E or O")
+            direction = _direction(body)
         except (BadRequest, TypeError, ValueError) as exc:
             return _bad(exc if isinstance(exc, BadRequest) else
-                        BadRequest(f"timeout must be a number of seconds"))
+                        BadRequest("timeout must be a number of seconds"))
 
         _disconnect()
         transport = None
@@ -260,6 +304,7 @@ def register(app, audit=None):
                     stopbits=stopbits,
                     bytesize=bytesize,
                     timeout=timeout,
+                    direction=direction,
                 )
                 target = (f"{port} @ {transport.baudrate} "
                           f"{transport.bytesize}{transport.parity}{transport.stopbits}")
@@ -288,6 +333,43 @@ def register(app, audit=None):
         _audit({"type": "modbus-connect", "target": target, "unit": unit,
                 "time": time.time()})
         return jsonify(_status_payload())
+
+    @app.route("/api/modbus/detect", methods=["POST"])
+    def api_modbus_detect():
+        """Find the baud rate / parity / stop bits of an RTU line
+        (friendly-bohr 5d09943).  Listens first; transmits only on a line
+        that is silent, and then only Read Holding Registers 0."""
+        from modbus.linefind import find_line_settings
+
+        body = request.get_json(silent=True) or {}
+        port = str(body.get("serial_port", "")).strip()
+        if not port:
+            return jsonify({"error": "serial port is required"}), 400
+        transport = STATE.get("transport")
+        if STATE.get("connected") and getattr(transport, "kind", None) == "rtu" \
+                and getattr(transport, "port", None) == port:
+            return jsonify({"error": "Disconnect first: finding the line settings needs "
+                                     "the port to itself."}), 409
+        try:
+            units = _unit_list(body.get("units", body.get("unit", 1)))
+            try:
+                timeout = float(body.get("timeout", 0.25) or 0.25)
+            except (TypeError, ValueError):
+                raise BadRequest("timeout must be a number of seconds") from None
+            if not 0.05 <= timeout <= 2.0:
+                raise BadRequest("timeout must be 0.05-2 s")
+            direction = _direction(body)
+        except BadRequest as exc:
+            return _bad(exc)
+        try:
+            result = find_line_settings(
+                port, units=units, timeout=timeout, direction=direction,
+                allow_probe=bool(body.get("probe", True)))
+        except Exception as exc:  # noqa: BLE001 - PortOpenError and friends
+            return jsonify({"error": str(exc)}), 502
+        _audit({"type": "modbus-detect", "target": port, "result": result.get("message"),
+                "time": time.time()})
+        return jsonify(result)
 
     @app.route("/api/modbus/disconnect", methods=["POST"])
     def api_modbus_disconnect():
@@ -331,9 +413,12 @@ def register(app, audit=None):
             return jsonify({"error": "range too large"}), 400
 
         started = time.time()
-        results = master.scan(units=range(start, end + 1), function=function,
-                              address=address, count=count, timeout=timeout,
-                              workers=32)
+        try:
+            results = master.scan(units=range(start, end + 1), function=function,
+                                  address=address, count=count, timeout=timeout,
+                                  workers=32)
+        except mc.LinkLostError as exc:
+            return jsonify({"error": str(exc)}), 502
         online = [r for r in results if r.get("online")]
         return jsonify({
             "start": start,

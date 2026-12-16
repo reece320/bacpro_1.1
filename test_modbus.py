@@ -90,7 +90,7 @@ def test_codec():
             check(f"pymodbus match: {name}", oracle == ours,
                   f"pm={oracle.hex()} ours={ours.hex()}")
     else:
-        print("  SKIP  pymodbus not installed")
+        testenv.skip("pymodbus not installed")
 
     # Response parsing
     body = struct.pack(">HHHH", 1, 2, 3, 4)
@@ -253,6 +253,153 @@ def test_rtu():
         master.close()
 
 
+class _EchoingSerial:
+    """A 2-wire RS-485 adapter whose receiver stays on: it hears itself."""
+
+    def __init__(self, inner):
+        self.inner = inner
+
+    def write(self, data):
+        self.inner.rx.extend(data)          # our own octets come back first
+        return self.inner.write(data)
+
+    def __getattr__(self, name):
+        return getattr(self.inner, name)
+
+
+def test_rtu_adapter():
+    """friendly-bohr 3a7cc85: RTU through rs485.open_port, port claims, echo."""
+    section("RTU over a USB RS-485 adapter (open, claims, echo)")
+    from bacnet import rs485
+
+    master_serial, slave_serial = make_rtu_pair()
+    slave = ModbusRtuSlave(slave_serial, units=[1])
+    slave.start()
+    opened = {}
+
+    class Factory:
+        """Stands in for serial.Serial: rs485.open_port configures then opens it."""
+
+        def __init__(self):
+            self.inner = master_serial
+
+        def open(self):
+            opened.update({k: v for k, v in vars(self).items() if k != "inner"})
+
+        def __getattr__(self, name):
+            return getattr(self.__dict__["inner"], name)
+
+    transport = RtuTransport("/dev/ttyRTU0", baudrate=19200, parity="E", stopbits=1,
+                             bytesize=8, timeout=1.0, serial_factory=Factory)
+    try:
+        check("RTU port opened with the requested framing",
+              (opened.get("baudrate"), opened.get("parity"), opened.get("bytesize"),
+               opened.get("stopbits")) == (19200, "E", 8, 1), str(opened))
+        check("RTU transport exposes parity / data / stop bits",
+              (transport.parity, transport.bytesize, transport.stopbits) == ("E", 8, 1))
+        check("RTU describe() includes the framing",
+              transport.describe().get("parity") == "E")
+        check("port claimed for Modbus RTU", rs485.holder("/dev/ttyRTU0") == "Modbus RTU")
+        try:
+            rs485.claim("/dev/ttyRTU0", "MS/TP")
+            check("MS/TP cannot take a port Modbus RTU holds", False)
+        except rs485.PortOpenError:
+            check("MS/TP cannot take a port Modbus RTU holds", True)
+        master = ModbusMaster(transport, unit=1, timeout=1.0)
+        check("RTU read through the adapter", master.read_holding_registers(0, 2) == [100, 107])
+    finally:
+        transport.close()
+    check("closing releases the port", rs485.holder("/dev/ttyRTU0") is None)
+
+    for echo in (False, True):
+        transport = RtuTransport.__new__(RtuTransport)
+        transport._serial = _EchoingSerial(master_serial) if echo else master_serial
+        transport.port, transport.baudrate, transport.timeout = "loop", 9600, 1.0
+        transport._lock = __import__("threading").Lock()
+        transport._frame_gap = 0.004
+        master = ModbusMaster(transport, unit=1, timeout=1.0)
+        label = "echoing adapter" if echo else "plain adapter"
+        check(f"{label}: read holding", master.read_holding_registers(0, 4) == [100, 107, 114, 121])
+        master.write_register(70, 9)            # FC 06: the reply repeats the request
+        check(f"{label}: write single register", master.read_holding_registers(70, 1) == [9])
+        master.write_registers(80, [1, 2, 3])
+        check(f"{label}: write multiple registers",
+              master.read_holding_registers(80, 3) == [1, 2, 3])
+        check(f"{label}: echo learned correctly", transport.echo is echo, transport.echo)
+    slave.stop()
+
+
+def _loop_transport(master_serial, baud=9600, timeout=2.0):
+    transport = RtuTransport.__new__(RtuTransport)   # bypass pyserial
+    transport._serial = master_serial
+    transport.port, transport.baudrate, transport.timeout = "loop", baud, timeout
+    transport.kind = "rtu"
+    transport._lock = __import__("threading").Lock()
+    transport._frame_gap = RtuTransport._gap_for(baud)
+    return transport
+
+
+def test_rtu_speed_and_framing():
+    """friendly-bohr 3a7cc85.  Its broadcast check is reversed here: main
+    refuses unit 0 in the master (f502261), so nothing may be sent."""
+    section("RTU: Device Identification framing, sweep speed, broadcast refused")
+    master_serial, slave_serial = make_rtu_pair()
+    slave = ModbusRtuSlave(slave_serial, units=[1, 5])
+    slave.start()
+    master_serial.timeout = 0.02        # what rs485.open_port gives a real port
+    transport = _loop_transport(master_serial)
+    # The connection's own timeout (2 s) and one retry stay as the user set
+    # them; a sweep must not pay them for every absent unit.
+    master = ModbusMaster(transport, unit=1, timeout=2.0, retries=1)
+    try:
+        ident = master.read_device_identification(1)
+        check("RTU Device Identification (FC 43) reply read whole",
+              bool(ident.get("named")) and "VendorName" in ident["named"], str(ident))
+
+        started = time.perf_counter()
+        results = master.scan(units=range(1, 11), timeout=0.15)
+        elapsed = time.perf_counter() - started
+        online = [r["unit"] for r in results if r["online"]]
+        check("RTU sweep finds units 1 and 5", online == [1, 5], str(online))
+        check("RTU sweep: absent units cost the sweep timeout, not 2 x 2 s",
+              elapsed < 8 * 0.15 + 2.0, f"{elapsed:.2f}s")
+        check("RTU sweep identifies the units",
+              all(r.get("identification") for r in results if r["online"]),
+              str([r.get("identification") for r in results if r["online"]]))
+
+        started = time.perf_counter()
+        single = master.probe(9, timeout=0.15)
+        check("single probe honours its timeout",
+              not single["online"] and time.perf_counter() - started < 0.6,
+              f"{time.perf_counter() - started:.2f}s")
+
+        master.clear_traffic()
+        before = bytes(slave_serial.rx)
+        try:
+            master.write_register(3, 99, unit=0)
+            check("RTU broadcast (unit 0) is refused", False)
+        except mc.ModbusError as exc:
+            check("RTU broadcast (unit 0) is refused", "broadcast" in str(exc), str(exc))
+        time.sleep(0.05)
+        check("nothing was sent for the refused broadcast",
+              master.recent_traffic() == [] and bytes(slave_serial.rx) == before)
+        check("connection still healthy after the refusal",
+              master.read_holding_registers(0, 2) == [100, 107])
+    finally:
+        slave.stop()
+
+    # Reply lengths the receiver must know, or frame on silence.
+    expected = RtuTransport._expected_length
+    device_id = bytes([1, 0x2B, 0x0E, 1, 0x81, 0, 0, 2, 0, 3]) + b"ABC" + bytes([1, 2]) + b"PM"
+    check("FC 43 length walks the object list", expected(device_id) == len(device_id) + 2,
+          expected(device_id))
+    check("FC 43 length unknown until the objects arrive", expected(device_id[:9]) is None)
+    check("FC 17 (report slave id) length from its byte count",
+          expected(bytes([1, 0x11, 4])) == 3 + 4 + 2)
+    check("exception reply is 5 octets", expected(bytes([1, 0x83])) == 5)
+    check("unknown function: framed on silence", expected(bytes([1, 0x64, 9])) is None)
+
+
 # ----------------------------------------------------------------------
 # 5. Live cross-check against a real pymodbus server
 # ----------------------------------------------------------------------
@@ -265,7 +412,7 @@ def test_pymodbus_server():
         from pymodbus.server import StartTcpServer
         import threading
     except Exception as exc:  # noqa: BLE001
-        print(f"  SKIP  pymodbus server unavailable ({exc})")
+        testenv.skip(f"pymodbus server unavailable ({exc})")
         return
 
     # pymodbus addresses are 1-based internally; register 10 is block address 11.
@@ -503,15 +650,67 @@ def test_probe_honours_its_timeout():
         gw.stop()
 
 
+def test_traffic_merge_is_thread_safe():
+    """friendly-bohr 3921439.  A unit sweep folds frames in from 32 probe
+    threads at once; _merge_traffic read, cleared and refilled the log with
+    no lock, so concurrent merges overwrote each other."""
+    section("Traffic log under concurrent merges")
+    master = ModbusMaster(TcpTransport("127.0.0.1", 9, timeout=0.1))
+    base = time.time()
+    batches = [[{"t": base + i * 0.001 + j * 0.0001, "unit": i, "seq": j}
+                for j in range(3)] for i in range(64)]
+    # Switch threads very often so an unguarded read/clear/refill is caught.
+    old_interval = sys.getswitchinterval()
+    sys.setswitchinterval(1e-6)
+    try:
+        lost = _merge_race_round(master, batches)
+    finally:
+        sys.setswitchinterval(old_interval)
+    traffic = master.recent_traffic(500)
+    check("no frames lost when 64 threads merge 192 frames", not lost and
+          len(traffic) == 192, len(traffic))
+    stamps = [e["t"] for e in traffic]
+    check("merged log is in time order", stamps == sorted(stamps))
+    master._merge_traffic([{"t": base + 10 + k} for k in range(300)])
+    traffic = master.recent_traffic(500)
+    check("log is capped at TRAFFIC_MAX, keeping the newest",
+          len(traffic) == ModbusMaster.TRAFFIC_MAX
+          and traffic[-1]["t"] == base + 10 + 299, len(traffic))
+
+
+def _merge_race_round(master, batches):
+    import threading
+    for _ in range(20):
+        master.clear_traffic()
+        gate = threading.Barrier(len(batches))
+
+        def merge(batch):
+            gate.wait()
+            for entry in batch:
+                master._merge_traffic([entry])
+
+        threads = [threading.Thread(target=merge, args=(b,)) for b in batches]
+        for t in threads:
+            t.start()
+        for t in threads:
+            t.join()
+        if len(master.recent_traffic(500)) != 192:
+            return True
+    return False
+
+
 def main():
     started = time.time()
     test_codec()
     test_formats()
     test_tcp()
     test_rtu()
+    test_rtu_adapter()
+    test_rtu_speed_and_framing()
     test_pymodbus_server()
     test_tcp_field_quirks()
     test_probe_honours_its_timeout()
+    test_traffic_merge_is_thread_safe()
     elapsed = time.time() - started
     print(f"\n{PASS} passed, {FAIL} failed  ({elapsed:.1f}s)")
     if FAILURES:
