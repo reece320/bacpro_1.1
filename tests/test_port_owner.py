@@ -40,12 +40,13 @@ def _free_udp() -> int:
     return port
 
 
-def _hold(executable, port):
+def _hold(executable, port, env=None):
     code = ("import socket,time;"
             "s=socket.socket(socket.AF_INET,socket.SOCK_DGRAM);"
             f"s.bind(('0.0.0.0',{port}));"
             "print('ready',flush=True);time.sleep(60)")
-    proc = subprocess.Popen([executable, "-c", code], stdout=subprocess.PIPE, text=True)
+    proc = subprocess.Popen([executable, "-c", code], stdout=subprocess.PIPE, text=True,
+                            env=env)
     line = proc.stdout.readline()
     if "ready" not in line:
         proc.kill()
@@ -69,11 +70,11 @@ def held(server):
     procs, clients = [], []
     real = server.ip_client
 
-    def make(executable=sys.executable):
+    def make(executable=sys.executable, env=None):
         port = _free_udp()
-        holder = _hold(executable, port)
+        holder = _hold(executable, port, env)
         if holder is None:
-            pytest.skip("could not start a stand-in holder process")
+            pytest.fail("could not start a stand-in holder process")
         procs.append(holder)
         client = BacnetClient(port=port, demo_target=False)
         clients.append(client)
@@ -104,14 +105,34 @@ def test_holder_is_named_and_left_alone(server, held):
     assert any(o["pid"] == holder.pid for o in status["client_port_owners"])
 
 
+def _renamed_interpreter(tmp):
+    """A Python interpreter whose process is called "bacproxy".
+
+    POSIX: a symlink.  Windows: a copy of the base python.exe beside its DLLs,
+    with PYTHONHOME pointing at the standard library (a copied exe alone
+    cannot find either; this used to be a skip on Windows).
+    """
+    if os.name != "nt":
+        fake = os.path.join(tmp, "bacproxy")
+        os.symlink(os.path.realpath(sys.executable), fake)
+        return fake, None
+    import glob
+    base = sys.base_prefix
+    fake = os.path.join(tmp, "bacproxy.exe")
+    shutil.copy2(os.path.join(base, "python.exe"), fake)
+    for dll in (glob.glob(os.path.join(base, "python*.dll"))
+                + glob.glob(os.path.join(base, "vcruntime*.dll"))):
+        shutil.copy2(dll, tmp)
+    env = dict(os.environ, PYTHONHOME=base)
+    env.pop("PYTHONPATH", None)
+    return fake, env
+
+
 def test_a_holder_named_like_bacpro_is_still_left_alone(server, held):
-    if os.name == "nt":
-        pytest.skip("a renamed interpreter cannot start on its own on Windows")
     tmp = tempfile.mkdtemp()
-    fake = os.path.join(tmp, "bacproxy")
-    os.symlink(os.path.realpath(sys.executable), fake)
+    fake, env = _renamed_interpreter(tmp)
     try:
-        holder, client = held(fake)
+        holder, client = held(fake, env)
         owners = netinfo.udp_port_owners(client.port)
         assert any(o["name"].lower().startswith("bacpro") for o in owners), owners
         for _ in range(3):
