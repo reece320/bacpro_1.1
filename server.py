@@ -436,14 +436,23 @@ def _parallel_read_many(address, groups, key: str, device=None,
     # concurrent group paying the same reject-and-halve.  On a 3,000-point
     # controller that is the difference between one wasted request and dozens.
     remaining = list(groups)
+    quiet = False
     if probe:
         first = remaining.pop(0)
+        mark = liveness_mark(key)
         try:
             merged.update(read_many(address, first, device=device))
         except Exception as exc:  # noqa: BLE001 - the probe is best-effort
             errors.append(exc)
         if not merged and device_silent(key):
             raise DeviceSilent(key)
+        # The probe heard nothing at all, but the device is not yet "silent"
+        # (that needs two seconds with nothing heard).  Fanning the rest out
+        # in parallel then sent every group, with its retries, to a
+        # controller that had gone offline: ~45 datagrams for 300 points.
+        # Go one group at a time instead, each only while the device is not
+        # silent; a controller that was only busy is still read in full.
+        quiet = not merged and silent_since(key, mark)
     width = _effective_width(key, max((len(p) for _, _, p in remaining[0]),
                                       default=1)) if remaining else 1
     learned = _learned_size(f"{key}|{width}")
@@ -460,12 +469,30 @@ def _parallel_read_many(address, groups, key: str, device=None,
                 return {}
             return read_many(address, group, device=device)
 
-    futures = [BATCH_POOL.submit(work, group) for group in remaining]
-    for future in as_completed(futures):
-        try:
-            merged.update(future.result())
-        except Exception as exc:  # noqa: BLE001 - keep the batches that worked
-            errors.append(exc)
+    if quiet:
+        for index, group in enumerate(remaining):
+            try:
+                got = work(group)
+            except Exception as exc:  # noqa: BLE001 - keep the batches that worked
+                errors.append(exc)
+                continue
+            merged.update(got)
+            if got and index + 1 < len(remaining):
+                # It answers again: the rest can go in parallel as usual.
+                futures = [BATCH_POOL.submit(work, g) for g in remaining[index + 1:]]
+                for future in as_completed(futures):
+                    try:
+                        merged.update(future.result())
+                    except Exception as exc:  # noqa: BLE001
+                        errors.append(exc)
+                break
+    else:
+        futures = [BATCH_POOL.submit(work, group) for group in remaining]
+        for future in as_completed(futures):
+            try:
+                merged.update(future.result())
+            except Exception as exc:  # noqa: BLE001 - keep the batches that worked
+                errors.append(exc)
     if device_silent(key) and (skipped["n"] or not merged):
         raise DeviceSilent(key, merged)
     if not merged and errors:
