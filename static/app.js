@@ -19,6 +19,12 @@
       .replace(/>/g, "&gt;")
       .replace(/"/g, "&quot;")
       .replace(/'/g, "&#39;");
+  // How the RS-485 converter switches its transmitter (bacnet.rs485.DIRECTIONS).
+  const DIRECTION_OPTIONS = [
+    ["auto", "Automatic"],
+    ["rts", "RTS = send"],
+    ["rts-inverted", "RTS low = send"],
+  ];
   const icon = (name, cls) =>
     `<svg class="ico ${cls || ""}"><use href="#i-${name}"></use></svg>`;
 
@@ -3459,6 +3465,7 @@ async function loadDevice(refresh) {
       baudrate: 9600,
       parity: "N",
       stopbits: 1,
+      direction: "auto",
       unit: 1,
       timeout: 2,
       connected: false,
@@ -3514,6 +3521,7 @@ async function loadDevice(refresh) {
     const framing = val("#modParity", modFraming(m)) || "N1";
     m.parity = framing.charAt(0);
     m.stopbits = Number(framing.charAt(1)) || 1;
+    m.direction = val("#modDirection", m.direction) || "auto";
     m.unit = Number(val("#modUnit", m.unit)) || m.unit;
     m.timeout = Number(val("#modTimeout", m.timeout)) || m.timeout;
     m.function = Number(val("#modFunction", m.function));
@@ -3593,12 +3601,30 @@ async function loadDevice(refresh) {
           `<input id="modTimeout" type="number" min="0.2" max="10" step="0.1" value="${esc(m.timeout)}"></label>` +
           "</div></div>"
         : '<div class="sb-field" data-field="instance">' +
-          '<label class="field"><span>Timeout s</span>' +
+          '<div class="field-row">' +
+          '<label class="field grow" title="How the converter switches between sending and ' +
+          'receiving"><span>Direction</span><select id="modDirection">' +
+          DIRECTION_OPTIONS
+            .map(([d, label]) => `<option value="${d}"${d === (m.direction || "auto") ? " selected" : ""}>${label}</option>`)
+            .join("") +
+          "</select></label>" +
+          '<label class="field" style="flex:0 0 92px"><span>Timeout s</span>' +
           `<input id="modTimeout" type="number" min="0.2" max="10" step="0.1" value="${esc(m.timeout)}"></label>` +
-          "</div>") +
+          "</div></div>") +
       '<div class="sb-field" data-field="timeout">' +
       `<button class="btn ${m.connected ? "" : "primary"} block" id="modConnectBtn">` +
       `${m.connected ? icon("close") + " Disconnect" : icon("cable") + " Connect"}</button>` +
+      (!tcp && !m.connected
+        ? `<button class="btn block" id="modFindBtn" style="margin-top:6px"${m.finding ? " disabled" : ""}` +
+          ' title="Listen to the line, then try common baud rates and parities until the unit answers">' +
+          `${icon("search")} ${m.finding ? "Finding line settings\u2026" : "Find line settings"}</button>`
+        : "") +
+      (!tcp && m.findResult
+        ? `<div class="mstp-status"><span class="${m.findResult.found ? "ok" : "bad"}">` +
+          `${esc(m.findResult.message)}</span>` +
+          (m.findResult.note ? `<br><span class="muted">${esc(m.findResult.note)}</span>` : "") +
+          "</div>"
+        : "") +
       "</div>" +
       (m.error ? `<div class="mstp-status"><span class="bad">${esc(m.error)}</span></div>` : "") +
       '<div class="sb-field" data-field="log">' +
@@ -3623,6 +3649,8 @@ async function loadDevice(refresh) {
         else modConnect();
       });
     }
+    const findBtn = $("#modFindBtn", host);
+    if (findBtn) findBtn.addEventListener("click", () => modFindSettings());
     // Respect the field customiser here too.
     const ui = uiState();
     $$(".sb-field", host).forEach((node) => {
@@ -3859,7 +3887,8 @@ async function loadDevice(refresh) {
       .map(
         (p) =>
           `<option value="${esc(p.device)}"${p.device === m.serial_port ? " selected" : ""}>` +
-          `${esc(p.device)}${p.description ? " — " + esc(p.description) : ""}</option>`
+          `${esc(p.label || (p.device + (p.description ? " — " + p.description : "")))}` +
+          `${p.in_use_by && p.in_use_by !== "Modbus RTU" ? " (in use: " + esc(p.in_use_by) + ")" : ""}</option>`
       )
       .join("");
   }
@@ -3981,6 +4010,7 @@ async function loadDevice(refresh) {
             baudrate: m.baudrate,
             parity: m.parity,
             stopbits: m.stopbits || 1,
+            direction: m.direction || "auto",
             unit: m.unit,
             timeout: m.timeout,
           }
@@ -3996,6 +4026,47 @@ async function loadDevice(refresh) {
     } catch (err) {
       m.error = err.message;
       toast(err.message, "error");
+      renderModbusView();
+    }
+  }
+
+  // Find line settings (friendly-bohr 5d09943): the server listens first and
+  // only probes a silent line.
+  async function modFindSettings() {
+    modCapture();
+    const m = mod();
+    if (!m.serial_port) {
+      toast("Choose the serial port of the RS-485 converter first", "error");
+      return;
+    }
+    m.finding = true;
+    m.findResult = null;
+    renderModbusView();
+    toast("Listening to the line, then trying common settings (up to about 15 s)\u2026", "info");
+    try {
+      const data = await postJson("/api/modbus/detect", {
+        serial_port: m.serial_port,
+        units: String(m.unit || 1),
+        direction: m.direction || "auto",
+      });
+      m.findResult = data;
+      if (data.found) {
+        m.baudrate = data.baudrate;
+        m.parity = data.parity;
+        m.stopbits = data.stopbits || 1;
+        // Only a unit that answered bacpro's own probe is taken.  Units
+        // heard from another master's polling belong to that master's
+        // devices: the unit typed here stays as the operator set it.
+        if (data.method === "probed" && data.unit) m.unit = data.unit;
+        toast(data.message, "info");
+      } else {
+        toast(data.message, "error");
+      }
+    } catch (err) {
+      m.findResult = { found: false, message: err.message };
+      toast(err.message, "error");
+    } finally {
+      m.finding = false;
       renderModbusView();
     }
   }
