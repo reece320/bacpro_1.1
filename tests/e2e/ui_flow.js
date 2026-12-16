@@ -50,6 +50,14 @@ async function openDevice(page, inst) {
   await page.waitForSelector("#pointSearch", { timeout: 60000 });
 }
 
+// The point search box is drawn before the point rows arrive, so a step that
+// clicks a row waits for an analog row (AV, else AO) to be drawn first.
+async function analogRow(page) {
+  const sel = 'tr.vrow[data-key^="2:"], tr.vrow[data-key^="1:"]';
+  await page.waitForSelector(sel, { timeout: 30000 }).catch(() => null);
+  return await page.$('tr.vrow[data-key^="2:"]') || await page.$('tr.vrow[data-key^="1:"]');
+}
+
 (async () => {
   const browser = await chromium.launch();
   const context = await browser.newContext({ viewport: { width: 1500, height: 940 },
@@ -153,7 +161,7 @@ async function openDevice(page, inst) {
   console.log("== drawer and Escape ==");
   await openDevice(page, 1001);
   await shot(page, "points");
-  const avRow = await page.$('tr.vrow[data-key^="2:"]') || await page.$('tr.vrow[data-key^="1:"]');
+  const avRow = await analogRow(page);
   check("AHU-1 has a commandable analog point", !!avRow);
   await avRow.click();
   await page.waitForSelector("#drawer:not([hidden]) #cmdValue");
@@ -170,7 +178,9 @@ async function openDevice(page, inst) {
 
   console.log("== command entry survives polling; write and relinquish ==");
   await openDevice(page, 1001);
-  await (await page.$('tr.vrow[data-key^="2:"]') || await page.$('tr.vrow[data-key^="1:"]')).click();
+  const cmdRow = await analogRow(page);
+  check("the analog point is listed again", !!cmdRow);
+  await cmdRow.click();
   await page.waitForSelector("#cmdValue");
   await page.fill("#cmdValue", "42.5");
   await page.dispatchEvent("#cmdValue", "input");
