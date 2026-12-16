@@ -183,6 +183,9 @@ jobs:
           $rule = netsh advfirewall firewall show rule name="bacpro BACnet/IP" | Out-String
           if ($rule -match "47808") { throw "uninstall left the firewall rule behind`n$rule" }
           Write-Host "Installer smoke test passed."
+          # netsh exits 1 for "No rules match" (the expected answer above), and
+          # pwsh would hand that on as the step's result.
+          exit 0
 
       - name: Upload portable exe
         uses: actions/upload-artifact@v4
