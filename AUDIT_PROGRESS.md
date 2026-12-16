@@ -298,6 +298,44 @@ floor); counted against Phase 4.
   111/111.
 * BRANCH_RECONCILIATION.md: friendly-bohr complete.
 
+### 3c decisions
+
+* **`_send_plan` on a PC that also runs a BMS server.** Decided: while
+  another program is bound to bacpro's BACnet port, no request leaves from
+  bacpro's 47808 receiver (`ba46e72`). Its replies go to the program bound
+  to <IP>:47808, which may match bacpro's invoke ID to a request of its
+  own. Requests lead with bacpro's own per-adapter socket (main, 23361b3);
+  where bacpro holds 47808 alone the receiver rung stays.
+* **The 250 ms adaptive-timeout floor.** Kept for speed on healthy
+  controllers, but it exposed an accuracy defect: a controller trained to
+  the floor that slowed down was shown as not answering for ever, because
+  no wait was ever as long as its reply. Fixed by backing the timeout off
+  on each timeout, up to the unknown-device 1.5 s (`e6a5682`). Measured
+  with the simulator (300 points, trained to the floor, then slowed):
+  overlapping latency 0.05-0.4 s read fresh at once; 0.8 s was stale for
+  ever before, fresh on the second poll after. A busy controller (0.2 s
+  per RPM, one at a time) recovers after about 18 s (never before): the
+  remaining cost is the source ladder re-sending each request from every
+  socket when the pinned rung times out, which adds load to a controller
+  that is already slow. The pinned-rung-then-ladder rule is deliberate
+  (tests/test_pinned_route_timeout.py: a stale pin must still find another
+  route within the caller's timeout), so this is left for the Phase 4
+  load work rather than changed here.
+* **TEST_REPORT section 4.** 1 (Modbus sweep through a gateway): exception
+  classification now covered end to end (`2893111`); the concurrency part
+  is the sweep rework. 10 (RTU echo): fixed with the friendly-bohr RTU port
+  (`f6fe15b`, tests/test_modbus_rtu_echo.py, including "an echoed write is
+  never taken for the reply"). 12 (Binary Input state texts): fixed, the
+  drawer shows "Active (Proven)" from the controller's Active_Text
+  (/api/binary_texts; browser test). 13 (Integer / Positive Integer / Large
+  Analog commanding): section 5 feature.
+* **The 10,000-object load (15.9 s in TEST_REPORT).** Measured again on
+  loopback: first load 0.89 s (590 RPMs, the same count), second 0.40 s,
+  poll 0.37 s (209 RPMs), all 10,000 values. The 15.9 s was the simulator
+  answering each RPM in 29 ms by searching its point list, fixed in
+  `d6bb791`. On site the controller's own RPM time decides; Phase 4 runs
+  the load at 40 and 200 ms of latency.
+
 ### MS/TP interop on audit/v1.10 (bacnet-stack bacserv x4, rs485_hub)
 
 | Variant | 9600 | 19200 | 38400 | 57600 | 76800 | 115200 |
