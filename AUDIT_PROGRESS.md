@@ -112,20 +112,64 @@ Suite after 6677ec6: legacy 775/775 (11 scripts), pytest 332/332, no skips.
 test_routing.py 20.3 s -> 26.3 s (silent routed devices now get the 2.5 s
 floor); counted against Phase 4.
 
+* `f502261` Modbus unit 0 (broadcast) refused in the master itself.
+* `1a5d2d5` network load setting (gentle / balanced / fast) for every
+  BACnet/IP request (safety-review, built on the per-device limits).
+* `e0dd53f` polling never keeps a slow device more than ~20% busy (sweep_ms).
+* `95dcaf9` one Who-Is broadcast per adapter, not four.
+* `9be8083` **N5** CSV: BOM, CRLF, every cell quoted, formula guard (csv.js).
+* `575a04e` **N2** RPM reject over MS/TP is a BacnetError, not a NameError.
+* `1c7f162` **N3** "Scan again" works; ESLint no-undef test over app.js.
+* `5617b90` **N4** device text never becomes markup. Hostile BACnet device
+  (every string plus Max_APDU and other numeric properties as payloads) and
+  hostile pymodbus FC43 strings, walked through every screen in Chromium.
+  Before: the summary table ran the Max APDU payload. All 101 innerHTML
+  sinks audited; 8 more sites escaped; esc() now escapes single quotes.
+* `d1c6e1e` **N1** CharacterString decoded in its own character set (UTF-8,
+  DBCS with code page, JIS X 0208, UCS-4, UCS-2, ISO 8859-1); never raises.
+  Evidence: bacpypes3 encodings, tshark decodes, Python codecs.
+* `b898d4b` **N7** vendor names from the ASHRAE list (1708 IDs, via
+  Wireshark's auto-updated copy; bacnet.org unreachable here). Checked
+  against tshark's own older snapshot.
+* `286920b` the guard also covers the app the browser tests start
+  (tests/guarded_run.py + BACPRO_GUARD_LOG). Before this the e2e app
+  broadcast unguarded; only the namespace kept it in.
+* `7740f3a` testenv.pytest_skip: pytest tests skip cleanly when a tool is
+  missing, and fail under BACPRO_REQUIRE_ORACLES=1.
+* `be8fa2d` **N6** Windows: full suite on every PR as one command, then exe
+  and installer built and both started; no PowerShell step can hide a
+  failure. Dispatched on audit/v1.10: see Findings for the result.
+
+## Findings not yet fixed
+
+* Modbus TCP scan keeps only the first FC43 chunk when the slave sets More
+  Follows (read_device_identification itself follows it). Accuracy gap, not
+  a wrong value; fix with the sweep rework.
+* Modbus sweep: main opens 20 connections and sends 72 requests where
+  safety-review expects 2 and 18. Redesign planned (few persistent lanes,
+  pace-driven width, pipelined burst only for native TCP).
+* Pre-existing lint (Phase 7): client.py unused `os`, errors re-exports,
+  server.py unused `started`, test_points lines 10/499, test_robustness
+  unused `struct`, constants.py re-exports; 24 ESLint unused-var warnings.
+* bacpypes3 on Windows uses the Proactor loop (WSASendTo), which the socket
+  guard cannot see. Its sockets are bound to loopback in the tests, so the
+  risk is low; noted for SITE_TEST / CI.
+
 ## In progress
 
-* Phase 1a: branch reconciliation.
+* Phase 1a: branch reconciliation (vigilant, friendly-bohr items below).
 
 ## Next
 
 * vigilant: 041569a port holder (test_port.py), 12ef110 devices that ignore
   RPM, da67320 CSP/command log/keyboard rows/firewall rule, 4d66549
   CHANGELOG/VERSION/README images, Modbus field quirks.
-* safety-review: network-load setting wired to `ip_client.pace` and Modbus
-  sweeps, sweep_ms adaptive polling, CSV formula escaping (N5), one Who-Is
-  broadcast per adapter.
+* safety-review: Modbus sweep with the pace setting; MS/TP items checked
+  against the adopted stack; UI copy (Phase 5).
 * friendly-bohr: MS/TP stack, RS-485 adapters, line finder, BBMD
   unregister/auto-register, clean shutdown, tools.
+* 3c open risks: Modbus gateway sweep, RTU echo, Binary Input state texts,
+  Integer / Positive Integer / Large Analog commanding.
 * BRANCH_RECONCILIATION.md.
 
 ## Decisions
