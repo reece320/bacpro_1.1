@@ -91,7 +91,9 @@ jobs:
               if ($r.StatusCode -eq 200) { $ok = $true; break }
             } catch { }
           }
-          Stop-Process -Id $p.Id -Force -ErrorAction SilentlyContinue
+          # One-file build: the bootloader runs bacpro in a child process of
+          # the same exe.  Stop the whole tree, as closing the window does.
+          taskkill /PID $p.Id /T /F | Out-Null
           if (-not $ok) { throw "bacpro.exe did not serve /api/status" }
           Write-Host "Executable smoke test passed."
 
@@ -125,12 +127,28 @@ jobs:
               if ($r.StatusCode -eq 200) { $ok = $true; break }
             } catch { }
           }
-          Stop-Process -Id $p.Id -Force -ErrorAction SilentlyContinue
+          # Stop the whole tree (the one-file bootloader and its child), as
+          # an operator closing bacpro would, and wait until none is left: a
+          # surviving child keeps bacpro.exe mapped and the uninstaller cannot
+          # delete it.
+          taskkill /PID $p.Id /T /F | Out-Null
+          foreach ($i in 1..40) {
+            $left = Get-Process -ErrorAction SilentlyContinue |
+              Where-Object { $_.Path -eq $exe }
+            if (-not $left) { break }
+            Start-Sleep -Milliseconds 250
+          }
+          if ($left) { throw "bacpro.exe still running after taskkill /T" }
           if (-not $ok) { throw "the installed bacpro.exe did not serve /api/status" }
           $uninst = Join-Path $dir "unins000.exe"
           $u = Start-Process -FilePath $uninst -Wait -PassThru -ArgumentList "/VERYSILENT","/SUPPRESSMSGBOXES","/NORESTART"
           if ($u.ExitCode -ne 0) { throw "uninstaller exited with $($u.ExitCode)" }
-          Start-Sleep -Seconds 2
+          # The uninstaller finishes from a temporary copy of itself, so give
+          # it time to remove the files rather than check at once.
+          foreach ($i in 1..60) {
+            if (-not (Test-Path $exe)) { break }
+            Start-Sleep -Milliseconds 500
+          }
           if (Test-Path $exe) { throw "uninstall left bacpro.exe behind" }
           Write-Host "Installer smoke test passed."
 
