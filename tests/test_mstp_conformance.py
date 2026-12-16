@@ -166,6 +166,43 @@ def test_oversize_frame_skipped_whole():
     assert _decode(stream)[-1] == ("frame", (FRAME_TOKEN, 2, 1, b""))
 
 
+def _long_frame(length: int, data: bytes) -> bytes:
+    header = bytes([FRAME_DATA_EXPECTING_REPLY, 0x02, 0x01, length >> 8, length & 0xFF])
+    crc = mstp.crc_data(data)
+    return (b"\x55\xff" + header + bytes([mstp.crc_header(header)]) + data
+            + bytes([crc & 0xFF, crc >> 8]))
+
+
+def test_standard_frame_longer_than_501_octets_is_refused_even_with_a_good_crc():
+    """A standard (non-COBS) frame carries at most 501 data octets; a longer
+    one is not delivered, whatever its CRC."""
+    frame = _long_frame(512, bytes(512))
+    events = _decode(frame + build_frame(FRAME_TOKEN, 2, 1))
+    assert events == [("invalid", "frame too long"),
+                      ("frame", (FRAME_TOKEN, 2, 1, b""))], events
+
+
+def test_frame_too_long_to_receive_is_skipped_not_searched_for_frames():
+    """A header announcing more data than we can hold: the data octets are
+    skipped (bacnet-stack's SKIP_DATA state), so a token-shaped run of octets
+    inside them is never mistaken for a real Token."""
+    fake = build_frame(FRAME_TOKEN, 9, 8)
+    data = bytes(100) + fake + bytes(3000 - 100 - len(fake))
+    events = _decode(_long_frame(3000, data) + build_frame(FRAME_TOKEN, 2, 1))
+    assert events == [("invalid", "frame too long"),
+                      ("frame", (FRAME_TOKEN, 2, 1, b""))], events
+
+
+def test_skipping_a_long_frame_still_stops_at_frame_abort():
+    receiver = FrameReceiver()
+    header = bytes([FRAME_DATA_EXPECTING_REPLY, 0x02, 0x01, 0x0B, 0xB8])
+    receiver.feed(b"\x55\xff" + header + bytes([mstp.crc_header(header)]) + bytes(10), 0.0)
+    assert receiver.busy
+    assert receiver.poll(mstp.T_FRAME_ABORT + 0.05) == [("invalid", "frame abort")]
+    events = receiver.feed(build_frame(FRAME_TOKEN, 2, 1), mstp.T_FRAME_ABORT + 0.06)
+    assert [(k, v.frame_type) for k, v in events if k == "frame"] == [("frame", FRAME_TOKEN)]
+
+
 def test_build_frame_refuses_more_than_501_octets():
     build_frame(FRAME_DATA_NOT_EXPECTING_REPLY, 2, 1, bytes(501))
     with pytest.raises(mstp.MstpError):

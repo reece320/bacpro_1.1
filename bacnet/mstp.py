@@ -250,7 +250,7 @@ class FrameReceiver:
     keeps an echoing adapter from looking like a token user.
     """
 
-    IDLE, PREAMBLE, HEADER, DATA = range(4)
+    IDLE, PREAMBLE, HEADER, DATA, SKIP = range(5)
 
     def __init__(self, this_station: Optional[int] = None,
                  frame_abort: float = T_FRAME_ABORT,
@@ -263,6 +263,7 @@ class FrameReceiver:
         self._header = bytearray()
         self._data = bytearray()
         self._length = 0
+        self._skip = 0              # octets of a too-long frame still to skip
         self._pending = 0           # octets of this frame not yet attributed
         self._own = None            # True / False once the source octet is in
         self.last_octet: Optional[float] = None
@@ -311,7 +312,7 @@ class FrameReceiver:
         events = []
         if self.state != self.IDLE and self.last_octet is not None \
                 and now - self.last_octet > self.frame_abort:
-            if self.state in (self.HEADER, self.DATA):
+            if self.state in (self.HEADER, self.DATA, self.SKIP):
                 self.aborts += 1
                 events.append(("invalid", "frame abort"))
             self.reset()
@@ -368,13 +369,22 @@ class FrameReceiver:
                     self._length = (self._header[3] << 8) | self._header[4]
                     if self._length == 0:
                         events.append(("frame", self._finish(b"", now)))
-                    elif self._length > self.max_length:
+                    elif self._length > self._limit(self._header[0]):
+                        # FrameTooLong: skip the data and its CRC whole, so
+                        # nothing inside them is read as a frame (as
+                        # bacnet-stack's SKIP_DATA state does).
                         self.too_long += 1
-                        events.append(("invalid", "frame too long"))
-                        self.reset()
+                        self.state = self.SKIP
+                        self._skip = self._length + 2
                     else:
                         self.state = self.DATA
                         self._data = bytearray()
+            elif state == self.SKIP:
+                self._count()
+                self._skip -= 1
+                if self._skip <= 0:
+                    events.append(("invalid", "frame too long"))
+                    self.reset()
             else:   # DATA (data octets followed by two CRC octets)
                 self._raw.append(byte)
                 self._data.append(byte)
@@ -397,6 +407,13 @@ class FrameReceiver:
         if chunk:
             self.last_octet = now
         return events
+
+    def _limit(self, frame_type: int) -> int:
+        """The most data octets a frame of *frame_type* may carry: 501 for a
+        standard frame, the receive buffer for an extended (COBS) one."""
+        if COBS_FIRST_TYPE <= frame_type <= COBS_LAST_TYPE:
+            return self.max_length
+        return min(MAX_DATA_LENGTH, self.max_length)
 
     def _finish(self, data: bytes, now: float) -> Frame:
         header = self._header
