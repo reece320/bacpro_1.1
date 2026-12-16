@@ -1977,7 +1977,7 @@ async function loadDevice(refresh) {
       }
       if (event.target.closest("#livePill")) {
         state.live = !state.live;
-        $("#statusPoll").textContent = state.live ? "Live polling 4 s" : "Live polling paused";
+        showPollInterval();
         renderPoints(panel, points);
       }
     });
@@ -4400,6 +4400,7 @@ async function loadDevice(refresh) {
       state.settings = null;
     }
     applyDensity();
+    showPollInterval();
     if (state.view === "settings") renderMain();
   }
 
@@ -4724,6 +4725,7 @@ async function loadDevice(refresh) {
       // device must be re-walked for the change to show.
       state.data = null;
       applyDensity();
+      showPollInterval();
       toast("Settings saved", "ok");
       renderSettingsView();
       if (state.view === "devices" && state.selected) loadDevice(true);
@@ -4750,6 +4752,7 @@ async function loadDevice(refresh) {
       state.settings = await postJson("/api/settings/reset", {});
       state.data = null;
       applyDensity();
+      showPollInterval();
       toast("Settings reset to defaults", "ok");
       renderSettingsView();
     } catch (err) {
@@ -5354,6 +5357,30 @@ async function loadDevice(refresh) {
     return true;
   }
 
+  // The interval the live poll really runs at: the Refresh interval setting,
+  // plus a second per 250 objects, and at least four sweep-times.
+  function pollDelayMs() {
+    const count = (state.data && state.data.objects)
+      ? state.data.objects.length : 0;
+    const base = (state.settings && state.settings.poll_ms) || POLL_MS;
+    const bySize = base + Math.floor(count / 250) * 1000;
+    // Duty-cycle cap: wait at least four sweep-times between sweeps, so a
+    // slow device (an MS/TP trunk behind a router, an old controller) is
+    // never kept more than ~20% busy by polling, whatever the interval.
+    const sweep = (state.data && state.data.stats && state.data.stats.sweep_ms) || 0;
+    return Math.min(60000, Math.max(bySize, sweep * 4));
+  }
+
+  // The status bar said "Live polling 4 s" whatever the setting and the
+  // poll really used (friendly-bohr 6741c55).
+  function showPollInterval(delay) {
+    const bar = $("#statusPoll");
+    if (!bar) return;
+    const ms = delay == null ? pollDelayMs() : delay;
+    const secs = Math.round(ms / 100) / 10;
+    bar.textContent = state.live ? `Live polling ${secs} s` : "Live polling paused";
+  }
+
   function boot() {
     tickClock();
     setInterval(tickClock, 1000);
@@ -5404,15 +5431,9 @@ async function loadDevice(refresh) {
     // that every four seconds keeps the device too busy to answer the
     // operator's writes.  The delay grows with the object count.
     const pollDelay = () => {
-      const count = (state.data && state.data.objects)
-        ? state.data.objects.length : 0;
-      const base = (state.settings && state.settings.poll_ms) || POLL_MS;
-      const bySize = base + Math.floor(count / 250) * 1000;
-      // Duty-cycle cap: wait at least four sweep-times between sweeps, so a
-      // slow device (an MS/TP trunk behind a router, an old controller) is
-      // never kept more than ~20% busy by polling, whatever the interval.
-      const sweep = (state.data && state.data.stats && state.data.stats.sweep_ms) || 0;
-      return Math.min(60000, Math.max(bySize, sweep * 4));
+      const delay = pollDelayMs();
+      showPollInterval(delay);
+      return delay;
     };
     const poll = () => {
       // Never stack polls.  A device with thousands of objects can take longer
