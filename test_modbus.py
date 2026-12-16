@@ -302,7 +302,7 @@ class _RawGateway:
     """
 
     def __init__(self, unit=7, max_clients=None, close_after=None, late_first=0.0,
-                 reset=False, delay=0.0):
+                 reset=False, delay=0.0, silent_fc43=0.0):
         import socket
         import threading
         self.unit = unit
@@ -311,6 +311,10 @@ class _RawGateway:
         self.late_first = late_first
         self.reset = reset          # refuse with a TCP reset (what Windows reports)
         self.delay = delay          # per-reply processing time
+        # A serial gateway whose slave does not answer FC 43: the gateway waits
+        # out its own serial timeout, then reports 0x0B, before it forwards
+        # the next request in the pipeline.
+        self.silent_fc43 = silent_fc43
         self.active = 0
         self.lock = threading.Lock()
         self.sock = socket.socket()
@@ -358,6 +362,9 @@ class _RawGateway:
                     body += chunk
                 if unit != self.unit:
                     pdu = bytes([body[0] | 0x80, 0x0B])
+                elif body[0] == 0x2B and self.silent_fc43:
+                    time.sleep(self.silent_fc43)
+                    pdu = bytes([0x2B | 0x80, 0x0B])
                 elif body[0] == 3:
                     addr, count = struct.unpack(">HH", body[1:5])
                     regs = b"".join(struct.pack(">H", addr + i) for i in range(count))
@@ -456,6 +463,23 @@ def test_tcp_field_quirks():
         found = [r["unit"] for r in master.scan(units=range(8, 11), timeout=0.8)
                  if r["online"]]
         check("a unit slower than 250 ms is still found", found == [9], found)
+    finally:
+        master.close()
+        gw.stop()
+
+    # The probe read goes first in the pipeline.  Behind a serial gateway the
+    # requests are answered one after another, so a slave that stays silent
+    # to Read Device Identification (FC 43 is optional) used to hold the
+    # probe back by the gateway's whole serial timeout, and a unit answering
+    # FC 3 in milliseconds read as absent.
+    gw = _RawGateway(unit=9, silent_fc43=1.0)
+    master = ModbusMaster(TcpTransport("127.0.0.1", gw.port, timeout=1.0),
+                          unit=1, timeout=1.0, retries=0)
+    try:
+        found = [r["unit"] for r in master.scan(units=range(8, 11), timeout=0.8)
+                 if r["online"]]
+        check("a unit whose slave ignores FC 43 behind a serial gateway is found",
+              found == [9], found)
     finally:
         master.close()
         gw.stop()

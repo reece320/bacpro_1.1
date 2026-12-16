@@ -530,10 +530,18 @@ class ModbusMaster:
 
     def _probe_pdus(self, probe=None) -> list[tuple[str, bytes]]:
         """The burst sent to each unit.  The operator's probe register, when
-        one is given, goes first in place of holding register 0."""
+        one is given, goes first in place of holding register 0.
+
+        First, because a serial gateway answers a pipeline one request at a
+        time: Read Device Identification (optional, and a slave may leave it
+        unanswered) ahead of it could cost the gateway's whole serial timeout
+        before the probe was even forwarded, and a unit that answers FC 3 at
+        once read as absent.  The identity request still follows, so a unit that
+        answers it in time is still named.
+        """
         function, address, count = probe or self.DEFAULT_PROBE
-        pdus = [("identity", mc.build_device_id_request(1, 0)),
-                ("probe", mc.build_read_request(function, address, count))]
+        pdus = [("probe", mc.build_read_request(function, address, count)),
+                ("identity", mc.build_device_id_request(1, 0))]
         if (function, address) != (mc.FC_READ_INPUT_REGISTERS, 0):
             pdus.append(("input", mc.build_read_request(mc.FC_READ_INPUT_REGISTERS, 0, 2)))
         if (function, address) != (mc.FC_READ_COILS, 0):
