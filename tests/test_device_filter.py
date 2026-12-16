@@ -1,5 +1,5 @@
 """A Device ID filter is refused, naming the part, when any part of it
-cannot be used (friendly-bohr 248c89b test_api.py
+cannot be used (friendly-bohr 6741c55 test_api.py
 test_device_id_filter_is_validated).
 
 parse_instance_ranges skips what it cannot read and clamps what is out of

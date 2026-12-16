@@ -44,7 +44,7 @@ def test_nothing_else_writes_a_version():
 def test_the_console_rail_takes_the_version_from_the_service():
     """The rail under the navigation said "v1.9.0" in index.html: a copy
     that a release bumping VERSION would leave behind (friendly-bohr
-    248c89b test_versions checked the copy against APP_VERSION; here the
+    bb27292 test_versions checked the copy against APP_VERSION; here the
     copy is removed instead).  app.js fills it from /api/status."""
     html = open(os.path.join(ROOT, "static", "index.html"), encoding="utf-8").read()
     rail = re.search(r'<div class="rail-foot"[^>]*>(.*?)</div>', html, re.S)

@@ -805,7 +805,7 @@ RESERVED_PRIORITY = 6
 
 def instance_ranges_error(raw: str) -> Optional[str]:
     """Why a Device ID filter cannot be used as typed, or None if it can
-    (friendly-bohr 248c89b).
+    (friendly-bohr 6741c55).
 
     parse_instance_ranges below skips what it cannot read and clamps what is
     out of range, which is right for a saved setting but wrong for a scan:
@@ -2759,7 +2759,7 @@ AUTO_FOREIGN_RETRY = 60.0
 
 def _auto_foreign(saved: Optional[dict] = None) -> Optional[str]:
     """Settings, Routing & BBMD, "Register as a foreign device automatically"
-    (friendly-bohr 248c89b).
+    (friendly-bohr 6741c55).
 
     Before a broadcast BACnet/IP scan, register with the saved BBMD so it
     distributes the scan's Who-Is on its own subnet too.  Nothing happens

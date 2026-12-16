@@ -1,5 +1,5 @@
 """Settings, Routing & BBMD, "Register as a foreign device automatically"
-(friendly-bohr 248c89b test_api.py test_auto_foreign_registration, adapted).
+(friendly-bohr 6741c55 test_api.py test_auto_foreign_registration, adapted).
 
 The toggle was saved (settings.py route_foreign) and shown in Settings, but
 nothing on the server read it: switching it on did nothing.  Now a
