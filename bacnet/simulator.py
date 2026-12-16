@@ -379,7 +379,12 @@ class BacnetSimulator:
         if self._running:
             return
         self.sock = socket.socket(socket.AF_INET, socket.SOCK_DGRAM)
-        self.sock.setsockopt(socket.SOL_SOCKET, socket.SO_REUSEADDR, 1)
+        if self.port:
+            # A fixed port keeps SO_REUSEADDR, as before.  Port 0 must not:
+            # on UDP the flag lets the OS choose a port another SO_REUSEADDR
+            # socket already holds, and each unicast then reaches only one
+            # of the two (tests/test_simulator_ports.py).
+            self.sock.setsockopt(socket.SOL_SOCKET, socket.SO_REUSEADDR, 1)
         self.sock.setsockopt(socket.SOL_SOCKET, socket.SO_BROADCAST, 1)
         self.sock.bind((self.host, self.port))
         self.port = self.sock.getsockname()[1]
