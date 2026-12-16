@@ -1801,6 +1801,7 @@ class BacnetClient:
                          or o[1]["error"] is not None), None)
 
         attempts_left = max(0, retries) + 1
+        carry = False
         try:
             while attempts_left > 0:
                 attempts_left -= 1
@@ -1817,7 +1818,14 @@ class BacnetClient:
                 # keeps listening: its late reply is as good as any other, and a
                 # device that takes 1.2 s of a 2 s timeout is not written off just
                 # because its first rung was only given 1 s.
-                deadline = time.time() + timeout
+                #
+                # A pinned rung that went quiet does not start the clock again:
+                # the ladder walked after it shares the same deadline.  It used
+                # to get a fresh full timeout, so a read asked to take 1.5 s
+                # took 3.0 s, and every budget above (the scan's device
+                # summary, a poll) ran out on a device that was answering.
+                if not carry:
+                    deadline = time.time() + timeout
                 first = len(outstanding)
                 winner = None
                 requeue = False
@@ -1853,11 +1861,19 @@ class BacnetClient:
                                         strategy, started))
 
                     remaining = max(0.0, deadline - time.time())
-                    if (pinned and index == 0) or index == len(plan) - 1:
+                    if pinned and index == 0:
+                        # The proven rung.  A write keeps the whole timeout (it
+                        # is never re-sent elsewhere).  A read leaves a third
+                        # for the ladder; its request stays outstanding, so a
+                        # late reply on this rung is still taken.
+                        wait = remaining if write else remaining * 2 / 3
+                    elif index == len(plan) - 1:
                         wait = remaining
                     else:
                         rungs_left = max(1, len(plan) - index)
                         wait = max(0.25, remaining / rungs_left)
+                        if carry:
+                            wait = min(wait, remaining)
                     if self._wait_reply(answered, [o[1] for o in outstanding],
                                         wait, timeout):
                         winner = settled()
@@ -1907,10 +1923,12 @@ class BacnetClient:
                                          (time.time() - started) * 1000)
                 if write:
                     break
+                carry = False
                 if requeue:
                     plan, pinned = self._send_plan(address, device)
                     if plan:
                         attempts_left += 1      # a stale pin is not an attempt
+                        carry = True            # ...nor a new timeout
         finally:
             with self._pending_lock:
                 for invoke, *_rest in outstanding:
