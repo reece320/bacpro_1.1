@@ -81,8 +81,15 @@ const check = (id, ok, detail) =>
     await clean("summary table");
     const shownAsText = await page.evaluate(() =>
       document.body.innerText.includes('Device<img src=x data-xss=1') &&
-      document.body.innerText.includes("max_apdu<img"));
+      document.body.innerText.includes("Model<img"));
     check("payload text visible", shownAsText,
+      (await page.evaluate(() => document.body.innerText)).slice(0, 600));
+    // Max_APDU answered with a CharacterString is not a number: the console
+    // shows it as unknown, not as the device's text (vigilant's typed fields).
+    const numberAsText = await page.evaluate(() =>
+      document.body.innerText.includes("max_apdu<img") ||
+      document.body.innerText.includes("database_revision<img"));
+    check("string in a numeric property not shown", !numberAsText,
       (await page.evaluate(() => document.body.innerText)).slice(0, 600));
 
     await node.click();

@@ -5,7 +5,9 @@ firmware, location, state texts, Active_Text / Inactive_Text, Modbus FC43
 identification -- ends up on screen.  So do numeric properties, and a
 controller is free to answer Max_APDU_Length_Accepted, Protocol_Version or
 Database_Revision with a CharacterString instead of an Unsigned.  Version 1.9.0
-put ``device.max_apdu`` into the summary table without escaping it.
+put ``device.max_apdu`` into the summary table without escaping it.  Since
+1.10 such a field is unknown (the server types it), so the payload must not
+appear at all; the escaping stays as a second line.
 
 This test stands up a hostile BACnet/IP device (a subclass of the built-in
 simulator whose every string, and several numeric properties, are script
@@ -218,7 +220,8 @@ def test_device_strings_never_become_markup(results, screen):
 def test_payloads_were_actually_shown(results):
     """The check above is empty if the hostile text never reached the page:
     the payload text itself must be visible, as text."""
-    for name in ("payload text visible", "modbus identification shown"):
+    for name in ("payload text visible", "string in a numeric property not shown",
+                 "modbus identification shown"):
         row = next((r for r in results if r["id"] == name), None)
         assert row is not None, [r for r in results if not r["ok"]]
         assert row["ok"], row

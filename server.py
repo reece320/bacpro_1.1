@@ -1719,6 +1719,29 @@ def _scan_slot(key: str) -> threading.Semaphore:
         return sem
 
 
+# Device properties the standard types as Unsigned (or Unsigned16) and as
+# CharacterString.  A controller that answers one of them with another type --
+# a CharacterString Max_APDU, a REAL Firmware_Revision, an OctetString name --
+# has not told us the value, so the field is shown as unknown rather than as
+# text that looks like the number, or bytes the page cannot show (vigilant
+# 1.8.8; the text side is new here).
+SUMMARY_NUMBERS = ("vendor_id", "protocol_version", "protocol_revision",
+                   "max_apdu", "database_revision", "system_status", "segmentation")
+SUMMARY_TEXTS = ("name", "model", "firmware", "software", "location", "vendor_name")
+
+
+def _typed_summary(values: dict) -> dict:
+    typed = dict(values)
+    for key in SUMMARY_NUMBERS:
+        value = typed.get(key)
+        if value is not None and (isinstance(value, bool) or not isinstance(value, int)):
+            typed[key] = None
+    for key in SUMMARY_TEXTS:
+        if typed.get(key) is not None and not isinstance(typed[key], str):
+            typed[key] = None
+    return typed
+
+
 def read_device_summary(address, iam: dict) -> dict:
     inst = iam["device_instance"]
     props = {
@@ -1757,7 +1780,7 @@ def read_device_summary(address, iam: dict) -> dict:
                               device=inst, budget=SUMMARY_BUDGET)
     except Exception:  # noqa: BLE001 - timeout or protocol failure
         read = {}
-    values = {key: read.get(prop) for key, prop in props.items()}
+    values = _typed_summary({key: read.get(prop) for key, prop in props.items()})
     readable = any(value is not None for value in values.values())
     _note_max_apdu(dev, values.get("max_apdu"))
 
