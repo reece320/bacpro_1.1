@@ -1558,10 +1558,11 @@ unaffected; a web page open in the same browser cannot drive a scan or a write.
 | GET | `/api/priority` | Read a point's 16-slot priority array |
 | POST | `/api/write` | WriteProperty with priority / relinquish |
 | GET | `/api/audit` | Command log |
-| GET | `/api/mstp/ports` | Enumerate serial ports |
-| POST | `/api/mstp/connect` | Open the RS-485 link |
+| GET | `/api/mstp/ports` | Enumerate serial ports, with the converter each one is (`refresh=1` re-reads USB driver problems) |
+| POST | `/api/mstp/connect` | Open the RS-485 link (`port`, `baud` or `auto`, `mac` or `auto`, `max_master`, `max_info_frames`, `direction`, `join_wait`) |
+| POST | `/api/mstp/check` | Test adapter: identify the converter, check its driver and settings, listen to the line (`port`, `baud`, `direction`, `transmit`) |
 | POST | `/api/mstp/disconnect` | Close the link |
-| GET | `/api/mstp/status` | MS/TP statistics |
+| GET | `/api/mstp/status` | MS/TP link state, stations heard and statistics |
 | POST | `/api/simulator/start` \| `/stop` | Demo network control |
 | GET | `/api/bbmd/status` | Foreign-device state + simulator BDT/FDT |
 | POST | `/api/bbmd/register` \| `/unregister` | Register as a foreign device |

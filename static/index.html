@@ -172,16 +172,24 @@
 
         <div class="transport-panel" id="panelMstp" hidden>
           <div class="sb-field" data-field="serial">
-            <label class="field">
-              <span>Serial port</span>
-              <select id="serialPort"><option value="">Detecting…</option></select>
-            </label>
+            <div class="field-row port-row">
+              <label class="field grow">
+                <span>Serial port</span>
+                <select id="serialPort"><option value="">Detecting…</option></select>
+              </label>
+              <button class="btn icon-btn" id="portRefresh" type="button"
+                      title="Rescan serial ports (after plugging in the USB-i485)">
+                <svg class="ico"><use href="#i-refresh"></use></svg>
+              </button>
+            </div>
+            <div class="port-hint" id="portHint" hidden></div>
           </div>
           <div class="sb-field" data-field="baud">
             <div class="field-row">
               <label class="field">
                 <span>Baud</span>
                 <select id="baudSelect">
+                  <option value="auto">Auto-detect</option>
                   <option>9600</option><option>19200</option>
                   <option selected>38400</option><option>57600</option>
                   <option>76800</option><option>115200</option>
@@ -189,15 +197,33 @@
               </label>
               <label class="field">
                 <span>Our MAC</span>
-                <input id="macInput" type="number" min="0" max="127" value="1">
+                <input id="macInput" type="text" inputmode="numeric" value="auto"
+                       placeholder="auto" title="auto: listen to the trunk and take the free address it will poll soonest, or 0-127">
               </label>
             </div>
           </div>
           <div class="sb-field" data-field="maxmaster">
-            <label class="field">
-              <span>Max Master</span>
-              <input id="maxMasterInput" type="number" min="1" max="127" value="127">
-            </label>
+            <div class="field-row">
+              <label class="field">
+                <span>Max Master</span>
+                <input id="maxMasterInput" type="number" min="0" max="127" value="127">
+              </label>
+              <label class="field" title="How the converter switches between sending and receiving. Almost every converter (NOVUS USB-i485, Carrier USB Link) is Automatic.">
+                <span>Direction</span>
+                <select id="directionSelect">
+                  <option value="auto" selected>Automatic</option>
+                  <option value="rts">RTS = send</option>
+                  <option value="rts-inverted">RTS low = send</option>
+                </select>
+              </label>
+            </div>
+          </div>
+          <div class="sb-field" data-field="adaptertest">
+            <button class="btn block" id="adapterTest" type="button"
+                    title="Identify the converter, check its driver and settings, and listen to the line">
+              <svg class="ico"><use href="#i-check"></use></svg> Test adapter
+            </button>
+            <div class="mstp-status adapter-report" id="adapterReport" hidden></div>
           </div>
           <div class="sb-field" data-field="mstpbtn">
             <button class="btn primary block" id="mstpBtn">
