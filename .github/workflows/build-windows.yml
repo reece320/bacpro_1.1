@@ -111,6 +111,11 @@ jobs:
           $want = (Get-Content VERSION -Raw).Trim()
           $got = ($r.Content | ConvertFrom-Json).version
           if ($got -ne $want) { throw "bacpro.exe reports version '$got', VERSION says '$want'" }
+          # Explorer's Properties > Details come from the exe's version resource.
+          $fv = (Get-Item $exe).VersionInfo
+          if ($fv.ProductVersion -ne $want -or $fv.FileVersion -ne $want) {
+            throw "bacpro.exe file properties say '$($fv.FileVersion)' / '$($fv.ProductVersion)', VERSION says '$want'"
+          }
           if ($rule -notmatch [regex]::Escape($exe)) { throw "the firewall rule does not name $exe`n$rule" }
           if ($rule -notmatch "47808") { throw "the firewall rule is not for UDP 47808`n$rule" }
           Write-Host "Executable smoke test passed (firewall rule names $exe)."
