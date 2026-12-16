@@ -736,15 +736,53 @@ class BacnetSimulator:
         """
         return [d for d in self.devices.values() if not d.get("net")]
 
+    def _point_index(self, points: list) -> dict:
+        """(type, instance) -> point for one device's point list
+        (friendly-bohr 248c89b).
+
+        A linear scan per property made reading a 20,000-point controller
+        quadratic: the time went into the simulator, not bacpro.  Point
+        lists are only appended to or replaced whole, so the index is
+        rebuilt when the list object or its length changes.  The first of
+        two points with one identifier wins, as with the scan.
+        """
+        cache = self.__dict__.setdefault("_indexes", {})
+        entry = cache.get(id(points))
+        if entry is None or entry[1] is not points or entry[0] != len(points):
+            index = {}
+            for point in points:
+                index.setdefault((point["type"], point["instance"]), point)
+            entry = cache[id(points)] = (len(points), points, index)
+        return entry[2]
+
+    def _find_point(self, devices, obj_type: int, obj_instance: int):
+        """(point, device) for the first device holding the object, else (None, None)."""
+        for candidate_device in devices:
+            point = self._point_index(candidate_device["points"]).get((obj_type, obj_instance))
+            if point is not None:
+                return point, candidate_device
+        return None, None
+
+    def _object_list(self, device: dict) -> list:
+        """The Device's Object_List, built once per point list: reading a
+        20,000-entry list element by element rebuilt it 20,000 times."""
+        points = device["points"]
+        inst = device["instance"]
+        cache = self.__dict__.setdefault("_object_lists", {})
+        entry = cache.get((id(points), inst))
+        if entry is None or entry[1] is not points or entry[0] != len(points):
+            items = [(8, inst)] + [(p["type"], p["instance"]) for p in points]
+            entry = cache[(id(points), inst)] = (len(points), points, items)
+        return entry[2]
+
     def _lookup(self, obj_type: int, obj_instance: int, prop_id: int, index,
                 device=None):
         """Resolve one property to ``(value, kind)``; ``(None, None)`` if unknown."""
         if obj_type != 8:
             candidates = ([device] if device is not None else self._local_devices())
-            for candidate_device in candidates:
-                for candidate in candidate_device["points"]:
-                    if candidate["type"] == obj_type and candidate["instance"] == obj_instance:
-                        return self._point_property(candidate, prop_id, index)
+            point, _ = self._find_point(candidates, obj_type, obj_instance)
+            if point is not None:
+                return self._point_property(point, prop_id, index)
             return None, None
         if device is not None:
             found = device if device["instance"] == obj_instance else None
@@ -762,8 +800,7 @@ class BacnetSimulator:
                 return device["instance"] == obj_instance
             return any(d["instance"] == obj_instance for d in self._local_devices())
         candidates = [device] if device is not None else self._local_devices()
-        return any(p["type"] == obj_type and p["instance"] == obj_instance
-                   for d in candidates for p in d["points"])
+        return self._find_point(candidates, obj_type, obj_instance)[0] is not None
 
     def _missing(self, obj_type: int, obj_instance: int, device=None) -> tuple:
         """(error-class, error-code) for a failed lookup, per 135 15.5.1.3.1:
@@ -914,7 +951,7 @@ class BacnetSimulator:
         if prop == P_DATABASE_REVISION:
             return 1, "unsigned"
         if prop == P_OBJECT_LIST:
-            items = [(8, inst)] + [(p["type"], p["instance"]) for p in device["points"]]
+            items = self._object_list(device)
             if index is None:
                 if self.refuse_whole_array:
                     return None, None
@@ -1122,19 +1159,9 @@ class BacnetSimulator:
         device = self._target_device(route)
         if device is None and not self._routed(route):
             # Local write: the object identifier selects the device.
-            for candidate_device in self._local_devices():
-                for candidate in candidate_device["points"]:
-                    if (candidate["type"] == obj_type
-                            and candidate["instance"] == obj_instance):
-                        point, device = candidate, candidate_device
-                        break
-                if point is not None:
-                    break
+            point, device = self._find_point(self._local_devices(), obj_type, obj_instance)
         elif device is not None:
-            for candidate in device["points"]:
-                if candidate["type"] == obj_type and candidate["instance"] == obj_instance:
-                    point = candidate
-                    break
+            point, _ = self._find_point([device], obj_type, obj_instance)
 
         if point is None or device is None:
             # object / unknown-object
