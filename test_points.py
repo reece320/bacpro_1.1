@@ -1030,6 +1030,77 @@ def test_one_lost_rpm_does_not_demote():
         sim.stop()
 
 
+def test_retry_unreadable_endpoint():
+    print("== Retry unreadable (/api/devices/recheck) ==")
+    # vigilant-pasteur 12256f8: re-read only the controllers that missed the
+    # scan's summary, instead of a whole new Who-Is sweep.
+    sim = BacnetSimulator(port=47880)
+    sim.start()
+    time.sleep(0.3)
+    server.ip_client.demo_target = False
+    client = server.app.test_client()
+    try:
+        params = server._scan_params({"targets": "127.0.0.1:47880", "timeout": 1})
+        params["report_missing"] = False
+        job = server.start_scan(params)
+        deadline = time.time() + 30
+        while job["finished"] is None and time.time() < deadline:
+            time.sleep(0.05)
+        row = next(r for r in job["rows"].values() if r["instance"] == 2002)
+        # Pretend the scan had missed it, as a busy trunk would.
+        row.update(status="unreadable", detail="missed", name="Device-2002")
+        server._recount(job)
+        res = client.post("/api/devices/recheck",
+                          json={"devices": [server.json_safe(row)]})
+        data = res.get_json() or {}
+        check("recheck answers", res.status_code == 200, res.status_code)
+        if res.status_code != 200:
+            return
+        check("the controller is read again",
+              data["recovered"] == 1 and data["devices"][0]["status"] == "identified",
+              data)
+        check("its real name comes back",
+              data["devices"][0]["name"] == "VAV-2-14", data["devices"][0]["name"])
+        check("the scan's row is updated too", row["status"] == "identified",
+              row["status"])
+        check("the scan's counts follow", job["counts"]["unreadable"] == 0,
+              job["counts"])
+        bad = client.post("/api/devices/recheck", json={})
+        check("an empty request is rejected", bad.status_code == 400, bad.status_code)
+        junk = client.post("/api/devices/recheck",
+                           json={"devices": [{"instance": "x"}, "nope", None]})
+        check("rows it cannot read are skipped, not a crash",
+              junk.status_code == 200 and (junk.get_json() or {}).get("asked") == 0,
+              (junk.status_code, junk.get_json()))
+    finally:
+        sim.stop()
+
+
+def test_unreadable_explanations():
+    print("== unreadable explanations ==")
+    # vigilant-pasteur 12ef110 / 66ae41c: on a PC where a BMS server shares
+    # UDP 47808, say so -- but offline first, the far more common cause.
+    real = getattr(server, "_port_sharers", None)
+    addr = ("192.0.2.77", 47808)
+    try:
+        server._port_sharers = lambda: [{"name": "WebCTRL.exe", "pid": 1}]
+        text = server._unreachable_detail(addr, 4242)
+        check("with a BMS server on this PC, 'offline' is named first",
+              "offline" in text and text.index("offline") < text.index("47808"), text)
+        check("and the BMS server is named", "WebCTRL.exe" in text, text)
+        server._port_sharers = lambda: []
+        text = server._unreachable_detail(addr, 4242)
+        check("without one, the port explanation is not given",
+              "WebCTRL" not in text and "owns" not in text, text)
+    except Exception as exc:  # noqa: BLE001
+        check("explanations can be built", False, repr(exc))
+    finally:
+        if real is None:
+            server.__dict__.pop("_port_sharers", None)
+        else:
+            server._port_sharers = real
+
+
 def main():
     test_all_nine_types()
     test_writes_to_every_commandable_type()
@@ -1055,6 +1126,8 @@ def main():
     test_device_that_ignores_rpm()
     test_ignores_rpm_opened_without_scan()
     test_one_lost_rpm_does_not_demote()
+    test_retry_unreadable_endpoint()
+    test_unreadable_explanations()
     print(f"\n{PASS} passed, {FAIL} failed")
     return 1 if FAIL else 0
 

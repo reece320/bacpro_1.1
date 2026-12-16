@@ -233,6 +233,27 @@ def start_port_watch(interval: float = 3.0) -> None:
     thread.start()
 
 
+def _port_sharers() -> list:
+    """Other programs bound to bacpro's BACnet port on this PC.
+
+    bacpro can hold 0.0.0.0:47808 while a BMS server holds <IP>:47808: both
+    work, but a controller that always replies to 47808 is answered to the
+    server, not to bacpro.  Cached for 30 s: listing sockets is not free.
+    (vigilant-pasteur 12ef110.)
+    """
+    now = time.time()
+    cached = PORT_STATE.get("sharers")
+    if cached is not None and now - PORT_STATE.get("sharers_at", 0) < 30:
+        return cached
+    try:
+        owners = netinfo.udp_port_owners(ip_client.port)
+    except Exception:  # noqa: BLE001 - best effort
+        owners = []
+    PORT_STATE["sharers"] = owners
+    PORT_STATE["sharers_at"] = now
+    return owners
+
+
 def _port_warning():
     client = ip_client
     if client.local_port == client.port:
@@ -1617,7 +1638,7 @@ def format_value(value, obj_type: int, state_text=None):
     return str(value)
 
 
-def _unreachable_detail(address) -> str:
+def _unreachable_detail(address, device=None) -> str:
     """Explain a failed read using what the transport actually learned.
 
     "Check that UDP 47808 is not blocked" is the wrong advice most of the time.
@@ -1630,7 +1651,19 @@ def _unreachable_detail(address) -> str:
     if kind != "ip":
         return "The MS/TP bus did not answer the read."
     try:
-        return ip_client.explain(addr)
+        sharing = _port_sharers()
+        if (sharing and not ip_client.is_routed(addr, device)
+                and not ip_client.route_for(addr, device).get("via")):
+            names = ", ".join(sorted({o["name"] for o in sharing}))
+            # Offline first: it is by far the more common cause, and naming
+            # the port for every silent controller on a BMS server misleads.
+            return (f"Answered Who-Is but not any read. Most likely the controller "
+                    f"is offline, busy or still booting: check it in {names} or "
+                    f"press Try again. If {names} can read it and bacpro cannot, "
+                    f"the controller probably sends every reply to UDP "
+                    f"{ip_client.port}, which {names} also holds on this PC; read "
+                    f"it from another PC.")
+        return ip_client.explain(addr, device)
     except Exception:  # noqa: BLE001 - never let diagnostics break a scan
         return ("Answered Who-Is but did not answer ReadProperty. Usually a "
                 "firewall dropping unicast UDP 47808, NAT, or a device still "
@@ -1748,7 +1781,7 @@ def read_device_summary(address, iam: dict) -> dict:
         "remote_mac": _hex_mac(iam.get("sadr")),
         "via_router": iam.get("snet") is not None,
         "status": "identified" if readable else "unreadable",
-        "detail": None if readable else _unreachable_detail(address),
+        "detail": None if readable else _unreachable_detail(address, inst),
         "rtt_ms": round(inv.rtt(dev).last * 1000)
         if inv.rtt(dev).last else None,
     }
@@ -2107,7 +2140,7 @@ def _walk_device(address, kind: str, addr: str, inst: int) -> dict:
             # object-list reads below would only add their own timeouts.
             raise RuntimeError(
                 f"Device {inst} answered Who-Is but not ReadProperty, so its "
-                f"object list could not be read. {_unreachable_detail(address)}")
+                f"object list could not be read. {_unreachable_detail(address, inst)}")
     # Read the count first: it is one cheap request and it tells us whether a
     # whole-array read is even worth attempting.  On a small device the indexed
     # path is a single batch anyway; on a large one the whole array turns ~94
@@ -2142,7 +2175,7 @@ def _walk_device(address, kind: str, addr: str, inst: int) -> dict:
     if not isinstance(count, int):
         raise RuntimeError(
             f"Device {inst} answered Who-Is but not ReadProperty, so its object "
-            f"list could not be read. {_unreachable_detail(address)}")
+            f"list could not be read. {_unreachable_detail(address, inst)}")
 
     # Devices routinely expose several thousand objects.  Read the whole
     # list; the only ceiling is a sanity guard against a corrupt count.
@@ -2996,6 +3029,89 @@ def api_scan_cancel():
     return jsonify(scan_payload(job))
 
 
+@app.route("/api/devices/recheck", methods=["POST"])
+def api_devices_recheck():
+    """Re-read the Device object of a few controllers, without a full scan.
+
+    The "Retry unreadable" button on Discovered devices, and the one automatic
+    retry after a scan (vigilant-pasteur 12256f8, 12ef110).  A controller that
+    missed the scan's summary read -- a busy MS/TP trunk, a device that was
+    rebooting -- usually answers a moment later, and asking just those devices
+    takes seconds instead of a whole new Who-Is sweep.  Reads only.
+    """
+    body = request.get_json(silent=True) or {}
+    wanted = body.get("devices") if isinstance(body, dict) else None
+    if not isinstance(wanted, list) or not wanted:
+        return jsonify({"error": "devices is required"}), 400
+    rows = []
+    for item in wanted[:256]:
+        if not isinstance(item, dict):
+            continue
+        try:
+            inst = int(item["instance"])
+        except (KeyError, TypeError, ValueError):
+            continue
+        if not 0 <= inst <= 4194302:
+            continue
+        transport = item.get("transport") or "ip"
+        try:
+            if transport == "mstp":
+                address = int(item.get("mac"))
+            else:
+                address = (str(item["address"]), int(item.get("port") or 47808))
+        except (KeyError, TypeError, ValueError):
+            continue
+        iam = {"device_instance": inst,
+               "address": item.get("address"), "port": item.get("port"),
+               "vendor_id": item.get("vendor_id"),
+               "max_apdu": item.get("max_apdu_from_iam"),
+               "segmentation": item.get("segmentation_from_iam"),
+               "snet": item.get("network"), "sadr": item.get("remote_mac"),
+               "mac": item.get("mac")}
+        rows.append((item, address, iam))
+
+    def work(entry):
+        item, address, iam = entry
+        try:
+            return item, read_device_summary(address, iam), None
+        except Exception as exc:  # noqa: BLE001
+            return item, None, str(exc)
+
+    out = []
+    futures = [SCAN_POOL.submit(work, entry) for entry in rows]
+    for future in as_completed(futures):
+        item, summary, error = future.result()
+        row = dict(item)
+        if summary:
+            row.update(summary)
+            row["status"] = summary.get("status", "identified")
+            row["detail"] = summary.get("detail")
+            if row.get("drift") == "missing":
+                row["drift"] = None
+        else:
+            # The same classification as the scan's own summary pass.
+            row["status"] = "refused" if error and (
+                "reject" in error.lower() or "abort" in error.lower()
+                or "error" in error.lower()) else "unreadable"
+            row["detail"] = error or "The device did not answer the summary read."
+        out.append(row)
+    # Keep the most recent scan in step, so a page reload shows the result.
+    with _SCAN_GUARD:
+        latest = max(SCANS.values(), key=lambda job: job["started"], default=None)
+    if latest is not None:
+        for row in out:
+            for existing in latest["rows"].values():
+                if (existing.get("instance") == row.get("instance")
+                        and existing.get("address") == row.get("address")
+                        and existing.get("port") == row.get("port")):
+                    existing.update({k: v for k, v in row.items() if k != "key"})
+        _recount(latest)
+    inv.save()
+    out.sort(key=lambda r: r.get("instance") or 0)
+    ok = sum(1 for r in out if r.get("status") == "identified")
+    return jsonify({"devices": json_safe(out), "recovered": ok, "asked": len(out)})
+
+
 @app.route("/api/inventory")
 def api_inventory():
     """The persisted identity registry, with address history per device."""
@@ -3412,7 +3528,7 @@ def api_diagnose():
         report = ip_client.diagnose(address, instance)
     except Exception as exc:  # noqa: BLE001
         return jsonify({"error": str(exc)}), 502
-    report["detail"] = _unreachable_detail(address)
+    report["detail"] = _unreachable_detail(address, instance or None)
     return jsonify(report)
 
 
