@@ -150,8 +150,8 @@ Vigilant checks rejected in the spec run (main's version kept):
 | Modbus sweep: one probe per unit on a few persistent connections | Pending | sweep rework (Findings in AUDIT_PROGRESS) |
 | server.py binds loopback; non-loopback peers refused | Ported | `8b3f480` |
 | CSV formula guard | Ported | `9be8083` (N5) |
-| MS/TP: listen before joining, duplicate MAC, token rules, Reply-Postponed, one Poll-For-Master per pass, echo | Pending | checked against the adopted MS/TP stack (friendly-bohr base); safety-review's frame codec fails the Annex G token vector (D-28) |
-| MS/TP Who-Is range encoding | Pending | to be checked against bacpypes3 with the MS/TP adoption |
+| MS/TP: listen before joining, duplicate MAC, token rules, Reply-Postponed, one Poll-For-Master per pass, echo | Superseded | by friendly-bohr's stack (`f70dbb0`), which has each rule: main's tests/test_mstp_conformance.py (token never generated on a busy trunk, lost-token regeneration, reply-timeout release, Reply Postponed, echo) and friendly-bohr's test_mstp.py (MAC clash, listen before joining) pass on it; safety-review's far-successor and one-poll-per-pass checks ported as tests/test_mstp_far_successor.py and pass. safety-review's own frame codec was not taken: its length field counts the data CRC ("length = data + 2") and it sends a data CRC on a zero-length frame, so its Token from 5 to 0x10 is `55 FF 00 10 05 00 02 73 00 00` where bacnet-stack's unit test (test/bacnet/datalink/crc: header 00 10 05 00 00, CRC 0x8C) and main's test give `55 FF 00 10 05 00 00 8C` |
+| MS/TP Who-Is range encoding | Already in main / checked | `f70dbb0`: test_ranged_who_is_uses_unsigned_limits decodes the limits with bacpypes3 (1000-2000) |
 | Server MS/TP read/write device kwarg | Already in main | |
 | Settings copy | Deferred | Phase 5 |
 
@@ -160,9 +160,9 @@ Vigilant checks rejected in the spec run (main's version kept):
 | Commit | Item | Status | Where / reason |
 |---|---|---|---|
 | 248c89b | Test network guard | Ported | `078d4ed`, `286920b` |
-| 7626353, 3a7cc85, 399ee38 | MS/TP data link, listen before joining, MAC clash, Auto MAC | Pending | chosen as the MS/TP base by the contest (AUDIT_PROGRESS: RS-485 hub and bacnet-stack interop at 9600-115200); must pass main's test_mstp_conformance.py and test_mstp.py |
-| 4133f04, 5d09943 | RS-485 converter identification (NOVUS USB-i485, Carrier/ALC USB Link), Test adapter, RTS, drivers | Pending | |
-| 3a7cc85 | Routed MS/TP devices; Modbus RTU fixes; interop harness | Pending | |
+| 7626353, 3a7cc85, 399ee38 | MS/TP data link, listen before joining, MAC clash, Auto MAC, auto baud | Ported | `f70dbb0` (stack and server), `5d0304c` (console); chosen over main's by the RS-485 hub / bacnet-stack run (numbers in the commit); main's MS/TP tests pass on it, rewritten only where they used removed internals. Kept from main: one send per write and "may have applied" wording, the shared confirmed-request header, MstpError for an oversize frame. Fixed on top: a too-long frame is skipped whole (`3197e35`) |
+| 4133f04, 5d09943 | RS-485 converter identification (NOVUS USB-i485, Carrier/ALC USB Link), Test adapter, RTS, drivers | Ported (MS/TP side) | `f70dbb0`, `5d0304c`; test_adapters.py 85/85. The Modbus RTU side comes with the RTU port |
+| 3a7cc85 | Routed MS/TP devices; Modbus RTU fixes; interop harness | Ported (MS/TP, harness) / Pending (Modbus RTU) | routed MS/TP and tools/rs485_hub.py, tools/interop_mstp.py in `f70dbb0`; test_mstp.py's routed section passes |
 | 5d09943 | Modbus RTU reconnect, Find line settings | Pending | |
 | bbe4b0e | Error-code names to ASHRAE numbering | Already in main | names match bacpypes3 (tests/test_bacnet_audit.py) |
 | bb27292 | BBMD unregister and renewal reporting, Scan again, routed SegmentACK | Pending (Scan again and SegmentACK already in main: N3 `1c7f162`, `_send_segment_ack`) | |
