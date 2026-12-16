@@ -135,6 +135,69 @@ def _log(data):
         return ""
 
 
+def _diagnose(port, data, browser=None, seconds=6.0):
+    """What kept a launch alive: the launcher's own browser lines, the URLs
+    the stand-in default browser recorded, and every process that talks to
+    *port* or names it on its command line (sampled for *seconds*, since a
+    page's requests come and go).  For a failure message only."""
+    lines = [ln for ln in _log(data).splitlines()
+             if any(w in ln for w in ("browser", "window", "Chromium", "listening",
+                                      "shutting down", "no page"))]
+    out = ["launcher: " + " | ".join(ln[24:] for ln in lines[:12])]
+    if browser:
+        out.append(f"recorded default-browser URLs: {_default_browser_urls(browser)}")
+    try:
+        import psutil
+    except ImportError:
+        return "\n".join(out + ["(psutil missing: no process list)"])
+
+    def describe(pid):
+        try:
+            p = psutil.Process(pid)
+            chain = []
+            for q in [p] + p.parents()[:3]:
+                try:
+                    chain.append(f"{q.pid}:{q.name()} {' '.join(q.cmdline())[:160]}")
+                except psutil.Error:
+                    chain.append(f"{q.pid}:?")
+            return " <- ".join(chain)
+        except psutil.Error as exc:
+            return f"{pid}: {exc!r}"
+
+    seen = {}
+    deadline = time.time() + seconds
+    while time.time() < deadline:
+        try:
+            for c in psutil.net_connections(kind="tcp"):
+                if c.raddr and c.raddr[1] == port and c.pid and c.pid not in seen:
+                    seen[c.pid] = describe(c.pid)
+        except psutil.Error as exc:
+            out.append(f"net_connections: {exc!r}")
+            break
+        time.sleep(0.05)
+    out.append("clients of the port: " + ("; ".join(seen.values()) or "none seen"))
+    named = []
+    for p in psutil.process_iter(["pid", "name", "cmdline"]):
+        cmd = " ".join(p.info.get("cmdline") or [])
+        if f":{port}" in cmd and p.pid != os.getpid():
+            named.append(describe(p.pid))
+    out.append("processes naming the port: " + ("; ".join(named) or "none"))
+    browsers = ("msedge", "chrome", "firefox", "iexplore", "brave", "chromium")
+    tops = []
+    for p in psutil.process_iter(["pid", "name", "ppid"]):
+        name = (p.info.get("name") or "").lower()
+        if not name.startswith(browsers):
+            continue
+        try:
+            parent = (psutil.Process(p.info["ppid"]).name() or "").lower()
+        except psutil.Error:
+            parent = ""
+        if not parent.startswith(browsers):        # the browser's own root
+            tops.append(describe(p.pid))
+    out.append("browser processes (roots): " + ("; ".join(tops[:4]) or "none"))
+    return "\n".join(out)
+
+
 def _post(base, path, body):
     req = urllib.request.Request(base + path, data=json.dumps(body).encode(),
                                  headers={"Content-Type": "application/json"})
@@ -293,7 +356,8 @@ def test_idle_timeout_ends_a_launch_no_page_reaches():
         try:
             code = proc.wait(40)
         except subprocess.TimeoutExpired:
-            pytest.fail("the launch did not end: " + _log(data)[-900:])
+            pytest.fail("the launch did not end:\n" + _diagnose(port, data, browser)
+                        + "\n" + _log(data)[-600:])
         assert code == 0, (code, _log(data)[-600:])
         assert "no page connected" in _log(data), _log(data)[-600:]
         # With no Chromium found the console URL went to the default browser
@@ -324,7 +388,8 @@ def test_a_page_that_keeps_beating_keeps_the_launch_alive():
         try:
             code = proc.wait(20)
         except subprocess.TimeoutExpired:
-            pytest.fail("the launch outlived its page: " + _log(data)[-900:])
+            pytest.fail("the launch outlived its page:\n" + _diagnose(port, data)
+                        + "\n" + _log(data)[-600:])
         assert code == 0, (code, _log(data)[-600:])
         assert "shutting down (page closed)" in _log(data), _log(data)[-600:]
         _guard_clean(guard)
