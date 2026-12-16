@@ -198,6 +198,18 @@ SECRET_RE = re.compile(r"(password|passwd|secret|api[_-]?key|token)\s*[:=]\s*['\
                        re.I)
 
 
+# Matches of SECRET_RE that are not credentials: the names of MS/TP frame
+# types and master-node states in bacnet/mstp.py ("Token", "use-token", ...).
+# Listed one by one, so any other match -- a real token anywhere -- still fails.
+NOT_SECRETS = {
+    ("mstp.py", 'TOKEN: "Token'),
+    ("mstp.py", 'TOKEN = "use-token'),
+    ("mstp.py", 'TOKEN = "done-with-token'),
+    ("mstp.py", 'TOKEN = "pass-token'),
+    ("mstp.py", 'TOKEN = "no-token'),
+}
+
+
 def test_no_hardcoded_credentials():
     """RS-07."""
     hits = []
@@ -207,7 +219,8 @@ def test_no_hardcoded_credentials():
         for name in files:
             if name.endswith((".py", ".js", ".html", ".json", ".spec", ".iss", ".yml")):
                 text = open(os.path.join(base, name), encoding="utf-8", errors="ignore").read()
-                hits += [(name, m.group(0)) for m in SECRET_RE.finditer(text)]
+                hits += [(name, m.group(0)) for m in SECRET_RE.finditer(text)
+                         if (name, m.group(0)) not in NOT_SECRETS]
     assert not hits, hits
 
 

@@ -1,8 +1,14 @@
 """MS/TP conformance tests (ASHRAE 135-2020 clause 9).
 
 Each test pins one rule of the data link that the original implementation
-broke.  Byte vectors come from the standard (Annex G) and the bacnet-stack
-reference unit tests; timing rules from clause 9.5.3 / 9.5.6.
+broke.  Byte vectors come from the bacnet-stack reference unit tests and the
+worked token example quoted below; the clause numbers in this file are not
+verified against the standard (clause not verified).
+
+The data link under test is the one adopted from friendly-bohr (a receive
+state machine fed octet chunks, ``FrameReceiver``).  The tests written for the
+old tuple decoder were rewritten to assert the same behaviour through the new
+receiver: see the commit that adopted the stack.
 """
 import queue
 import threading
@@ -14,8 +20,8 @@ from bacnet import mstp
 from bacnet.mstp import (
     BROADCAST_MAC, FRAME_DATA_EXPECTING_REPLY, FRAME_DATA_NOT_EXPECTING_REPLY,
     FRAME_POLL_FOR_MASTER, FRAME_REPLY_TO_POLL, FRAME_TOKEN, MstpClient,
-    MstpTimeout, MstpTransport, apdu_to_npdu, build_frame, npdu_to_apdu,
-    parse_frame,
+    Frame, FrameReceiver, MstpTimeout, MstpTransport, apdu_to_npdu,
+    build_frame, npdu_to_apdu,
 )
 from bacnet.mstp_sim import FakeSerial, MstpSlaveSim, make_bus, make_trunk
 
@@ -26,17 +32,26 @@ from bacnet.mstp_sim import FakeSerial, MstpSlaveSim, make_bus, make_trunk
 def _frames(trunk, writer_index=None):
     """Decode the trunk log into ``(time, writer, type, dest, src, data)``."""
     out = []
+    receivers = {}
     for at, writer, chunk in list(trunk.log):
         if writer_index is not None and writer != writer_index:
             continue
-        buffer = chunk
-        while buffer:
-            parsed = parse_frame(buffer)
-            if not parsed:
-                break
-            frame_type, dest, src, data, consumed = parsed
-            out.append((at, writer, frame_type, dest, src, data))
-            buffer = buffer[consumed:]
+        receiver = receivers.setdefault(writer, FrameReceiver())
+        for kind, frame in receiver.feed(chunk, at):
+            if kind == "frame":
+                out.append((at, writer, frame.frame_type, frame.dest, frame.src,
+                            frame.data))
+    return out
+
+
+def _decode(stream: bytes):
+    """Every receive event for *stream*: ``("frame", (type, dest, src, data))``
+    or ``("invalid", reason)``."""
+    out = []
+    for kind, value in FrameReceiver().feed(bytes(stream), 0.0):
+        if kind == "frame":
+            value = (value.frame_type, value.dest, value.src, value.data)
+        out.append((kind, value))
     return out
 
 
@@ -122,15 +137,10 @@ def test_back_to_back_frames_parse_independently():
     stream = (build_frame(FRAME_TOKEN, 2, 1)
               + build_frame(FRAME_DATA_NOT_EXPECTING_REPLY, 1, 2, b"\x01\x00\x10\x08")
               + build_frame(FRAME_POLL_FOR_MASTER, 3, 1))
-    seen = []
-    while stream:
-        parsed = parse_frame(stream)
-        assert parsed is not None
-        seen.append(parsed[:4])
-        stream = stream[parsed[4]:]
-    assert seen == [(FRAME_TOKEN, 2, 1, b""),
-                    (FRAME_DATA_NOT_EXPECTING_REPLY, 1, 2, b"\x01\x00\x10\x08"),
-                    (FRAME_POLL_FOR_MASTER, 3, 1, b"")]
+    assert _decode(stream) == [
+        ("frame", (FRAME_TOKEN, 2, 1, b"")),
+        ("frame", (FRAME_DATA_NOT_EXPECTING_REPLY, 1, 2, b"\x01\x00\x10\x08")),
+        ("frame", (FRAME_POLL_FOR_MASTER, 3, 1, b""))]
 
 
 def test_bad_header_crc_resynchronises():
@@ -138,15 +148,10 @@ def test_bad_header_crc_resynchronises():
     bad = bytearray(build_frame(FRAME_TOKEN, 9, 1))
     bad[7] ^= 0x01
     stream = bytes(bad) + good
-    results = []
-    while stream:
-        parsed = parse_frame(stream)
-        if parsed is None:
-            break
-        results.append(parsed[0])
-        stream = stream[parsed[4]:]
-    assert results[0] == "bad-crc"
-    assert results[-1] == FRAME_TOKEN
+    events = _decode(stream)
+    assert events[0] == ("invalid", "header CRC")
+    assert events[-1] == ("frame", (FRAME_TOKEN, 2, 1, b""))
+    assert [e for e in events if e[0] == "frame"] == [("frame", (FRAME_TOKEN, 2, 1, b""))]
 
 
 def test_oversize_frame_skipped_whole():
@@ -154,9 +159,11 @@ def test_oversize_frame_skipped_whole():
     oversize = b"\x55\xff" + header + bytes([mstp.crc_header(header)])
     oversize += bytes(512) + b"\x00\x00"
     stream = oversize + build_frame(FRAME_TOKEN, 2, 1)
-    first = parse_frame(stream)
-    assert first[0] == "bad-length" and first[4] == len(oversize)
-    assert parse_frame(stream[first[4]:])[0] == FRAME_TOKEN
+    receiver = FrameReceiver()
+    events = [(kind, value) for kind, value in receiver.feed(oversize, 0.0)]
+    assert [kind for kind, _ in events] == ["invalid"], events
+    assert not receiver.busy, "the whole oversize frame was consumed"
+    assert _decode(stream)[-1] == ("frame", (FRAME_TOKEN, 2, 1, b""))
 
 
 def test_build_frame_refuses_more_than_501_octets():
@@ -166,15 +173,17 @@ def test_build_frame_refuses_more_than_501_octets():
 
 
 def test_frame_abort_discards_half_frame():
-    transport = MstpTransport(_Capture(), mac=1)
+    receiver = FrameReceiver()
     frame = build_frame(FRAME_DATA_NOT_EXPECTING_REPLY, 1, 2, b"\x01\x00\x10\x08")
-    transport._buffer = frame[:9]
-    transport._rx_at = time.monotonic() - (mstp.T_FRAME_ABORT + 0.05)
-    assert transport._next_frame() is None
-    assert not transport._buffer.startswith(b"\x55\xff")
-    transport._buffer += build_frame(FRAME_TOKEN, 1, 2)
-    transport._rx_at = time.monotonic()
-    assert transport._next_frame()[0] == FRAME_TOKEN
+    assert receiver.feed(frame[:9], 0.0) == []
+    assert receiver.busy
+    # Silence longer than Tframe_abort: the half frame is dropped ...
+    assert receiver.poll(mstp.T_FRAME_ABORT + 0.05) == [("invalid", "frame abort")]
+    assert not receiver.busy
+    # ... and the next frame is read on its own, not glued to the old one.
+    events = receiver.feed(build_frame(FRAME_TOKEN, 1, 2), mstp.T_FRAME_ABORT + 0.06)
+    assert [(k, v.frame_type, v.dest, v.src) for k, v in events] == [
+        ("frame", FRAME_TOKEN, 1, 2)]
 
 
 # ---------------------------------------------------------------------------
@@ -208,49 +217,69 @@ def test_mstp_client_header_advertises_480_and_no_segmentation():
 def test_ranged_who_is_uses_unsigned_limits():
     transport = MstpTransport(_Capture(), mac=1)
     captured = []
-    transport.request = lambda apdu, dest, **kw: captured.append((apdu, dest)) or b""
+
+    def send(apdu, dest, token_wait=None, **route):
+        captured.append((apdu, dest, route))
+        return time.perf_counter()
+
+    transport.send = send
     transport._running = True
     transport.who_is(1000, 2000, timeout=0)
-    apdu, dest = captured[0]
+    apdu, dest, route = captured[0]
     assert dest == BROADCAST_MAC
     assert apdu == bytes.fromhex("1008" "0A03E8" "1A07D0")
+    # Independent oracle: bacpypes3 decodes the same limits.
+    bacpypes3 = pytest.importorskip("bacpypes3.apdu")
+    pdu = bacpypes3.UnconfirmedRequestPDU()
+    pdu.apduType = 1
+    pdu.apduService = 8
+    pdu.pduData = bytearray(apdu[2:])
+    decoded = bacpypes3.WhoIsRequest.decode(pdu)
+    assert (decoded.deviceInstanceRangeLowLimit,
+            decoded.deviceInstanceRangeHighLimit) == (1000, 2000)
 
 
 # ---------------------------------------------------------------------------
 # Master node behaviour (clause 9.5.6)
 # ---------------------------------------------------------------------------
+def _heard(transport, raw: bytes):
+    """Hand *raw* octets to the transport as if read from its serial port."""
+    transport._on_rx(raw, transport._clock())
+
+
 def test_frames_for_other_nodes_are_not_answered():
     port = _Capture()
-    transport = MstpTransport(port, mac=1)
+    transport = MstpTransport(port, mac=1, listen_time=0)
     request = apdu_to_npdu(bytes([0x00, 0x03, 0x07, 0x0C]) + b"\x0c\x00\x00\x00\x01\x19\x55", True)
-    transport._idle_frame((FRAME_DATA_EXPECTING_REPLY, 5, 9, request))
-    transport._idle_frame((FRAME_POLL_FOR_MASTER, 5, 9, b""))
-    transport._idle_frame((FRAME_TOKEN, 5, 9, b""))
+    _heard(transport, build_frame(FRAME_DATA_EXPECTING_REPLY, 5, 9, request))
+    _heard(transport, build_frame(FRAME_POLL_FOR_MASTER, 5, 9))
+    _heard(transport, build_frame(FRAME_TOKEN, 5, 9))
     assert port.written == []
 
 
 def test_confirmed_request_to_us_is_rejected_at_once():
     port = _Capture()
-    transport = MstpTransport(port, mac=1)
+    transport = MstpTransport(port, mac=1, listen_time=0)
     request = apdu_to_npdu(bytes([0x00, 0x03, 0x07, 0x0C]) + b"\x0c\x00\x00\x00\x01\x19\x55", True)
-    transport._idle_frame((FRAME_DATA_EXPECTING_REPLY, 1, 9, request))
+    _heard(transport, build_frame(FRAME_DATA_EXPECTING_REPLY, 1, 9, request))
     assert len(port.written) == 1
-    frame_type, dest, src, data, _ = parse_frame(port.written[0])
+    ((kind, (frame_type, dest, src, data)),) = _decode(port.written[0])
     assert (frame_type, dest, src) == (FRAME_DATA_NOT_EXPECTING_REPLY, 9, 1)
     assert npdu_to_apdu(data) == bytes([0x60, 0x07, 9])   # Reject, unrecognized-service
 
 
 def test_reply_must_come_from_the_node_asked():
-    transport = MstpTransport(_Capture(), mac=1)
-    request = {"invoke": 5, "awaiting": True, "dest": 2, "event": threading.Event(),
-               "response": None}
-    transport._requests.append(request)
+    transport = MstpTransport(_Capture(), mac=1, listen_time=0)
+    pending = mstp._Pending(2, 5)
+    transport._pending[(2, 5)] = pending
     simple_ack = bytes([0x20, 0x05, 0x0F])
-    assert transport._handle_apdu(simple_ack, src=3, dest=1) is False
-    assert transport._handle_apdu(simple_ack, src=2, dest=7) is False
-    assert not request["event"].is_set()
-    assert transport._handle_apdu(simple_ack, src=2, dest=1) is True
-    assert request["response"] == simple_ack
+    npdu = apdu_to_npdu(simple_ack)
+    _heard(transport, build_frame(FRAME_DATA_NOT_EXPECTING_REPLY, 1, 3, npdu))   # wrong node
+    _heard(transport, build_frame(FRAME_DATA_NOT_EXPECTING_REPLY, 7, 2, npdu))   # not to us
+    assert not pending.event.is_set()
+    _heard(transport, build_frame(FRAME_DATA_NOT_EXPECTING_REPLY, 1, 2, npdu))
+    assert pending.event.is_set()
+    assert pending.response == simple_ack
 
 
 def test_never_generates_a_token_while_others_pass_it():
@@ -272,10 +301,16 @@ def test_never_generates_a_token_while_others_pass_it():
 
 
 def test_answers_poll_for_master_and_joins_ring():
+    """bacpro answers Poll For Master once it has listened (a MAC clash is
+    caught before it transmits), then uses the token it is passed."""
     trunk, (ours, other) = make_trunk(2)
-    transport = MstpTransport(ours, mac=1, max_master=127)
+    transport = MstpTransport(ours, mac=1, max_master=127, listen_time=0.3)
     transport.start()
     try:
+        other.write(build_frame(FRAME_POLL_FOR_MASTER, 1, 0))
+        time.sleep(0.1)
+        assert _frames(trunk, writer_index=0) == [], "answered while still listening"
+        time.sleep(0.3)
         other.write(build_frame(FRAME_POLL_FOR_MASTER, 1, 0))
         time.sleep(0.1)
         replies = [f for f in _frames(trunk, writer_index=0) if f[2] == FRAME_REPLY_TO_POLL]
@@ -405,15 +440,19 @@ def test_i_am_on_mstp_reports_480():
 # ---------------------------------------------------------------------------
 @pytest.fixture
 def mstp_server(server):
-    from bacnet.mstp_sim import build_loopback
+    from bacnet.mstp_sim import MstpDevice, build_loopback, sim_devices
     transport, slave = build_loopback(mac=1, slave_mac=2)
+    # One BACnet device per MS/TP node: controller 1001 at MAC 2 and 2002 at
+    # MAC 3 (the old two-node slave answered for both from one MAC).
+    second = MstpDevice(transport.bus, 3, sim_devices()[1]).start()
     saved = dict(server.MSTP)
     server.MSTP.update({"transport": transport, "client": MstpClient(transport),
                         "port": "sim", "baud": 38400, "mac": 1, "max_master": 127,
                         "connected": True, "error": None})
     server.CACHE.clear()
-    time.sleep(0.8)
+    assert transport.wait_for_ring(5.0)
     yield server, slave
+    second.stop()
     slave.stop()
     transport.stop()
     server.MSTP.clear()
@@ -464,6 +503,7 @@ def test_mstp_discover_load_and_write_through_the_api(mstp_server, api):
     assert {d["instance"] for d in devices} >= {1001, 2002}, found
     row = next(d for d in devices if d["instance"] == 1001)
     assert row["transport"] == "mstp" and row["mac"] == 2
+    assert next(d for d in devices if d["instance"] == 2002)["mac"] == 3
     assert row["name"] != "Device-1001", row     # identity read over MS/TP worked
     loaded = api.get("/api/device?address=mstp:2&instance=1001").get_json()
     objects = loaded.get("objects") or []

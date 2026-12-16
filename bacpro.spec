@@ -38,6 +38,7 @@ hiddenimports = [
     "serial",
     "serial.tools",
     "serial.tools.list_ports",
+    "serial.rs485",
     "serial.urlhandler",
     "serial.urlhandler.protocol_socket",
     "flask",

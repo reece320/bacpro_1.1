@@ -18,9 +18,9 @@ from urllib.parse import urlsplit
 from flask import Flask, Response, jsonify, request, send_from_directory
 
 from bacnet import BacnetClient, BacnetSimulator, MstpClient, MstpTransport
-from bacnet.mstp import MSTP_BAUD_RATES
 from bacnet import encoding as enc
-from bacnet import firewall, netinfo
+from bacnet import adapter_check, adapters, firewall, netinfo, rs485
+from bacnet.mstp import choose_mac, probe_baud, survey_line
 from bacnet.client import DEMO_PORT, BacnetError, BacnetTimeout
 from bacnet.constants import (
     ANALOG_TYPES, OBJECT_SHORT, OBJECT_TYPES, PROPERTIES, SEGMENTATION,
@@ -741,16 +741,23 @@ MSTP = {
     "baud": None,
     "mac": None,
     "max_master": None,
+    "max_info_frames": None,
+    "adapter": None,
+    "auto_baud": None,
     "connected": False,
     "error": None,
 }
+MSTP_LOCK = threading.Lock()
+MSTP_OWNER = "MS/TP"
 
 
 # ---------------------------------------------------------------------------
 # Transport abstraction: an address is either (host, port) or an MS/TP MAC int
 # ---------------------------------------------------------------------------
 def mstp_connected() -> bool:
-    return bool(MSTP["connected"] and MSTP["transport"])
+    transport = MSTP["transport"]
+    return bool(MSTP["connected"] and transport
+                and getattr(transport, "running", True))
 
 
 def scan_uses_mstp(transport: str) -> bool:
@@ -2725,7 +2732,8 @@ def _presence(job: dict, params: dict) -> None:
     if scan_uses_mstp(transport):
         if not mstp_connected():
             raise RuntimeError("MS/TP is not connected")
-        found = MSTP["transport"].who_is(timeout=timeout)
+        found = MSTP["transport"].who_is(timeout=timeout, ranges=ranges or None,
+                                         global_broadcast=params.get("global", True))
         used = "mstp"
         if ranges:
             found = [iam for iam in found
@@ -3230,7 +3238,6 @@ def index():
 
 @app.route("/api/status")
 def api_status():
-    mstp_status = MSTP["transport"].status() if mstp_connected() else None
     return jsonify({
         "app": APP_NAME,
         "version": APP_VERSION,
@@ -3256,15 +3263,7 @@ def api_status():
         "client_port_owners": PORT_STATE.get("owners") or [],
         "client_port_reclaimed_at": PORT_STATE.get("reclaimed_at"),
         "transport": "mstp" if mstp_connected() else "ip",
-        "mstp": {
-            "connected": MSTP["connected"],
-            "port": MSTP["port"],
-            "baud": MSTP["baud"],
-            "mac": MSTP["mac"],
-            "max_master": MSTP["max_master"],
-            "error": MSTP["error"],
-            "status": mstp_status,
-        },
+        "mstp": mstp_summary(),
         "bbmd": {
             "foreign": ip_client.foreign_status(),
             "simulator_bdt": simulator.bdt_entries() if simulator.running else [],
@@ -3358,11 +3357,13 @@ def api_discover():
         if not mstp_connected():
             return jsonify({"error": "MS/TP is not connected"}), 400
         try:
-            found = MSTP["transport"].who_is(timeout=timeout)
+            found = MSTP["transport"].who_is(
+                timeout=timeout, ranges=ranges or None,
+                global_broadcast=_flag("global", "disc_global"))
         except Exception as exc:  # noqa: BLE001
             return jsonify({"error": str(exc)}), 502
-        # MS/TP Who-Is is a plain broadcast, so a device-instance range is
-        # applied to the replies rather than to the request.
+        # The ranges went into the Who-Is; filter the replies as well, for
+        # devices that answer a ranged Who-Is they are outside of.
         if ranges:
             found = [iam for iam in found
                      if instance_in_ranges(iam.get("device_instance"), ranges)]
@@ -4035,71 +4036,255 @@ def api_bbmd_delete():
 @app.route("/api/mstp/ports")
 def api_mstp_ports():
     try:
-        from serial.tools import list_ports
+        import serial  # noqa: F401
     except ImportError:
-        return jsonify({"ports": [], "error": "pyserial not installed"})
+        return jsonify({"ports": [], "error": "pyserial is not installed (pip install pyserial)"})
     ports = []
-    for info in list_ports.comports():
+    for entry in rs485.list_ports():
         ports.append({
-            "device": info.device,
-            "description": info.description or "",
-            "hwid": info.hwid or "",
+            "device": entry["device"],
+            "label": entry.get("label") or entry["device"],
+            "description": entry.get("description") or "",
+            "hwid": entry.get("hwid") or "",
+            "adapter": entry.get("adapter"),
+            "novus": bool(entry.get("novus")),
+            "ftdi": bool(entry.get("ftdi")),
+            "chip": entry.get("chip"),
+            "serial_number": entry.get("serial_number"),
+            "latency_ms": entry.get("latency_ms"),
+            # On Linux bacpro lowers the timer itself when it opens the port
+            # (ASYNC_LOW_LATENCY); elsewhere the driver setting is final.
+            "latency_advice": rs485.latency_advice(entry)
+            if entry.get("ftdi") and not sys.platform.startswith("linux") else None,
+            "in_use_by": rs485.holder(entry["device"]),
+            "family": entry.get("family"),
+            "product": entry.get("product"),
+            "carrier_usb_l": bool(entry.get("carrier_usb_l")),
+            "default_baud": entry.get("default_baud"),
+            "notes": entry.get("notes") or [],
+            "problems": entry.get("problems") or [],
         })
-    return jsonify({"ports": ports})
+    # Converters on the USB bus that have no usable port (driver missing or
+    # failed, grabbed by another service): exactly when the list looks empty.
+    problems = adapters.driver_problems(max_age=0 if request.args.get("refresh") else 10)
+    return jsonify({"ports": ports, "baud_rates": list(rs485.MSTP_BAUD_RATES),
+                    "directions": list(rs485.DIRECTIONS), "problems": problems})
+
+
+def _mstp_reopen(port: str, info: dict, get_baud, direction: str = "auto"):
+    """Reopen the adapter after a USB unplug (it may come back under a new name)."""
+    state = {"device": port}
+
+    def reopen():
+        device = rs485.find_port(info.get("serial_number"), info.get("vid"),
+                                 info.get("pid"), fallback=state["device"])
+        if not device:
+            raise rs485.PortOpenError(f"{state['device']} is not present", kind="not-found")
+        if device != state["device"]:
+            rs485.claim(device, MSTP_OWNER)
+            rs485.release(state["device"], MSTP_OWNER)
+        ser, new_info = rs485.open_port(device, get_baud(), direction=direction)
+        state["device"] = device
+        MSTP["port"] = device
+        MSTP["adapter"] = new_info
+        return ser, new_info
+
+    return reopen
+
+
+def _close_quietly(serial_port) -> None:
+    try:
+        serial_port.close()
+    except Exception:  # noqa: BLE001 - the port is being given up anyway
+        pass
 
 
 @app.route("/api/mstp/connect", methods=["POST"])
 def api_mstp_connect():
     body = request.get_json(silent=True) or {}
     port = str(body.get("port", "")).strip()
-    baud = _int_field(body, "baud", 38400, 1200, 115200, "baud rate")
-    mac = _int_field(body, "mac", 1, 0, 255, "MAC address")
-    max_master = _int_field(body, "max_master", 127, 1, 127, "max master")
-
-    if not port:
-        return jsonify({"error": "serial port is required"}), 400
-    if baud not in MSTP_BAUD_RATES:
-        # Clause 9.2.3: an MS/TP node runs at one of these rates only; any
-        # other rate garbles every frame on the trunk for everyone.
-        rates = ", ".join(str(r) for r in MSTP_BAUD_RATES)
-        return jsonify({"error": f"MS/TP baud rate must be one of {rates}"}), 400
-    if not 0 <= mac <= 127:
-        return jsonify({"error": "MAC address must be 0-127 (a master node)"}), 400
-    if mac > max_master:
-        return jsonify({"error": f"Our MAC ({mac}) must not exceed Max Master "
-                                 f"({max_master}), or no master would ever pass "
-                                 "the token to us"}), 400
-
-    disconnect_mstp()
+    baud_text = str(body.get("baud", 38400)).strip().lower()
+    auto_mac = str(body.get("mac", "auto")).strip().lower() in ("auto", "", "none")
+    mac = 1 if auto_mac else _int_field(body, "mac", 1, 0, 127, "MAC address")
+    max_master = _int_field(body, "max_master", 127, 0, 127, "Max Master")
+    max_info_frames = _int_field(body, "max_info_frames", 4, 1, 100, "Max Info Frames")
     try:
-        import serial
-        serial_port = serial.Serial(port=port, baudrate=baud, bytesize=8,
-                                    parity="N", stopbits=1, timeout=0.05,
-                                    write_timeout=1.0)
-    except Exception as exc:  # noqa: BLE001
-        MSTP["error"] = f"Could not open {port}: {exc}"
-        return jsonify({"error": MSTP["error"]}), 502
+        join_wait = float(body.get("join_wait", 6.0))
+    except (TypeError, ValueError):
+        raise BadInput("join_wait must be a number of seconds") from None
+    direction = str(body.get("direction") or "auto").lower()
+    if direction not in rs485.DIRECTIONS:
+        return jsonify({"error": "direction must be one of "
+                                 + ", ".join(rs485.DIRECTIONS)}), 400
+    auto = baud_text in ("auto", "", "0")
+    baud = 38400
+    if not auto:
+        try:
+            baud = int(baud_text)
+        except ValueError:
+            return jsonify({"error": "Baud rate must be a number or 'auto'"}), 400
+        if baud not in rs485.MSTP_BAUD_RATES:
+            # An MS/TP node runs at one of these rates only (clause not
+            # verified); any other rate garbles every frame on the trunk.
+            return jsonify({"error": "MS/TP baud rate must be one of "
+                                     + ", ".join(str(b) for b in rs485.MSTP_BAUD_RATES)
+                                     + " (or auto)"}), 400
+    if max_master < mac and not auto_mac:
+        return jsonify({"error": f"Max Master ({max_master}) must be at least bacpro's "
+                                 f"own MAC ({mac}), or no master would ever pass the "
+                                 "token to it"}), 400
+    if not port:
+        return jsonify({"error": "Select the serial port of the RS-485 adapter"}), 400
 
-    transport = MstpTransport(serial_port, mac=mac, max_master=max_master)
-    transport.start()
-    MSTP.update({
-        "transport": transport,
-        "client": MstpClient(transport),
-        "port": port,
-        "baud": baud,
-        "mac": mac,
-        "max_master": max_master,
-        "connected": True,
-        "error": None,
-    })
-    time.sleep(0.8)  # let the token state machine settle
-    return jsonify({"connected": True, "port": port, "baud": baud,
-                    "status": transport.status()})
+    with MSTP_LOCK:
+        disconnect_mstp()
+        try:
+            rs485.claim(port, MSTP_OWNER)
+        except rs485.PortOpenError as exc:
+            MSTP["error"] = str(exc)
+            return jsonify({"error": str(exc), "kind": exc.kind}), 409
+        try:
+            serial_port, info = rs485.open_port(port, baud, direction=direction)
+        except rs485.PortOpenError as exc:
+            rs485.release(port, MSTP_OWNER)
+            MSTP["error"] = str(exc)
+            return jsonify({"error": str(exc), "kind": exc.kind}), 502
+
+        probe = None
+        if auto:
+            try:
+                probe = probe_baud(serial_port, candidates=info.get("probe_order")
+                                   or rs485.MSTP_BAUD_RATES_PROBE)
+            except Exception as exc:  # noqa: BLE001 - reported to the operator
+                probe = {"baud": None, "results": [], "error": str(exc)}
+            if probe.get("baud") is None:
+                _close_quietly(serial_port)
+                rs485.release(port, MSTP_OWNER)
+                heard = sum(r.get("octets", 0) for r in probe.get("results") or [])
+                if heard:
+                    MSTP["error"] = (
+                        f"Bytes arrive on {port} but none decode as MS/TP at any baud rate "
+                        "(9600-115200): swap the two data wires, check the line bias. "
+                        + adapter_check.ARC156_HINT)
+                else:
+                    MSTP["error"] = (
+                        f"Nothing was heard on {port} at any baud rate. Check the wiring "
+                        "and that a controller is powered, or choose the baud rate by hand "
+                        "(bacpro then polls the line itself as sole master)."
+                        + (" On an ALC controller's Local Access port use 115200."
+                           if info.get("carrier_usb_l") or info.get("family") == "cp210x"
+                           else ""))
+                return jsonify({"error": MSTP["error"], "kind": "no-traffic",
+                                "probe": probe}), 502
+            baud = probe["baud"]
+            try:
+                serial_port.baudrate = baud
+                serial_port.reset_input_buffer()
+            except Exception:  # noqa: BLE001 - a fake port may lack these
+                pass
+
+        choice = None
+        listen = None
+        if auto_mac:
+            # Map the ring without transmitting, then take the free address
+            # the ring will poll soonest (see mstp.choose_mac).  The survey is
+            # the listen-before-talk, so the transport's own can be short.
+            listen = 0.3
+            try:
+                survey = survey_line(serial_port, max_time=3.0)
+            except Exception:  # noqa: BLE001 - no survey: choose from nothing
+                survey = {}
+            choice = choose_mac(survey, max_master=max_master, ready_in=listen + 0.15)
+            if choice.get("mac") is None:
+                _close_quietly(serial_port)
+                rs485.release(port, MSTP_OWNER)
+                MSTP["error"] = ("Every MAC address up to Max Master is in use on this "
+                                 "trunk; raise Max Master or free an address.")
+                return jsonify({"error": MSTP["error"], "kind": "no-free-mac"}), 409
+            mac = choice["mac"]
+            choice["masters"] = survey.get("masters") or []
+            choice["rotation_ms"] = (round(survey["rotation"] * 1000, 1)
+                                     if survey.get("rotation") else None)
+
+        line_baud = baud
+        transport = MstpTransport(
+            serial_port, mac=mac, max_master=max_master,
+            max_info_frames=max_info_frames, baud=baud, adapter=info,
+            reopen=_mstp_reopen(port, info, lambda: line_baud, direction),
+            **({"listen_time": listen} if listen is not None else {}))
+        transport.start()
+        MSTP.update({
+            "transport": transport,
+            "client": MstpClient(transport),
+            "port": port,
+            "baud": baud,
+            "mac": mac,
+            "max_master": max_master,
+            "max_info_frames": max_info_frames,
+            "adapter": info,
+            "auto_baud": probe,
+            "mac_choice": choice,
+            "connected": True,
+            "error": None,
+        })
+    audit({"time": time.time(), "action": "mstp-connect", "port": port, "baud": baud,
+           "mac": mac, "max_master": max_master, "adapter": info.get("adapter")})
+    # Joining an existing ring takes as long as the masters' polling cycle;
+    # wait a little so a healthy trunk reports "in ring" straight away, and
+    # let the UI poll /api/mstp/status for the rest.
+    in_ring = transport.wait_for_ring(max(0.0, min(join_wait, 30.0)))
+    return jsonify({"connected": True, "in_ring": in_ring, "port": port, "baud": baud,
+                    "mac": mac, "mac_choice": choice, "auto_baud": probe,
+                    "adapter": info, "status": transport.status()})
+
+
+@app.route("/api/mstp/check", methods=["POST"])
+def api_mstp_check():
+    """Identify the converter on a port and test it; explain any failure."""
+    body = request.get_json(silent=True) or {}
+    port = str(body.get("port", "")).strip()
+    if not port:
+        return jsonify({"error": "Select the serial port of the RS-485 adapter"}), 400
+    baud = str(body.get("baud", "auto")).strip().lower() or "auto"
+    if baud != "auto":
+        try:
+            if int(baud) not in rs485.MSTP_BAUD_RATES:
+                raise ValueError
+        except ValueError:
+            return jsonify({"error": "baud must be an MS/TP rate or 'auto'"}), 400
+    direction = str(body.get("direction") or "auto").lower()
+    if direction not in rs485.DIRECTIONS:
+        return jsonify({"error": "direction must be one of "
+                                 + ", ".join(rs485.DIRECTIONS)}), 400
+    transport = MSTP.get("transport")
+    live = transport if (transport and MSTP.get("port") and
+                         rs485._canonical(MSTP["port"]) == rs485._canonical(port)) else None
+    holder = None if live else rs485.holder(port)
+    owner = "Adapter test"
+    claimed = False
+    if not live and not holder:
+        try:
+            rs485.claim(port, owner)
+            claimed = True
+        except rs485.PortOpenError:
+            holder = rs485.holder(port) or owner
+    try:
+        report = adapter_check.diagnose(
+            port, baud, transport=live, holder=holder, direction=direction,
+            transmit=bool(body.get("transmit", True)),
+            problems=adapters.driver_problems(max_age=0))
+    finally:
+        if claimed:
+            rs485.release(port, owner)
+    audit({"time": time.time(), "action": "adapter-check", "port": port,
+           "adapter": report.get("adapter"), "verdict": report.get("verdict")})
+    return jsonify(report)
 
 
 @app.route("/api/mstp/disconnect", methods=["POST"])
 def api_mstp_disconnect():
-    disconnect_mstp()
+    with MSTP_LOCK:
+        disconnect_mstp()
     return jsonify({"connected": False})
 
 
@@ -4108,17 +4293,36 @@ def disconnect_mstp():
     if transport:
         try:
             transport.stop()
-        except Exception:
+        except Exception:  # noqa: BLE001 - stopping must never fail a disconnect
             pass
+    if MSTP.get("port"):
+        rs485.release(MSTP["port"], MSTP_OWNER)
     MSTP.update({"transport": None, "client": None, "connected": False})
+
+
+def mstp_summary() -> dict:
+    transport = MSTP.get("transport")
+    status = transport.status() if transport else None
+    return {
+        "connected": mstp_connected(),
+        "port": MSTP["port"],
+        "baud": MSTP["baud"],
+        "mac": MSTP["mac"],
+        "max_master": MSTP["max_master"],
+        "max_info_frames": MSTP.get("max_info_frames"),
+        "adapter": MSTP.get("adapter"),
+        "auto_baud": MSTP.get("auto_baud"),
+        "mac_choice": MSTP.get("mac_choice"),
+        "error": MSTP["error"] if not transport else (status or {}).get("error"),
+        "status": status,
+    }
 
 
 @app.route("/api/mstp/status")
 def api_mstp_status():
-    if not mstp_connected():
+    if not MSTP.get("transport"):
         return jsonify({"connected": False, "error": MSTP.get("error")})
-    return jsonify({"connected": True, "port": MSTP["port"], "baud": MSTP["baud"],
-                    "status": MSTP["transport"].status()})
+    return jsonify(mstp_summary())
 
 
 # ---------------------------------------------------------------------------
