@@ -154,6 +154,7 @@ def breaker_reset(key: str) -> None:
 # ---------------------------------------------------------------------------
 IDENTITY: dict[int, dict] = {}
 _ID_GUARD = threading.Lock()
+_SAVE_LOCK = threading.Lock()      # one writer of the inventory file at a time
 _STORE_PATH: Optional[str] = None
 _DIRTY = False
 _LAST_SAVE = 0.0
@@ -298,19 +299,27 @@ def save(force: bool = False) -> None:
     now = time.time()
     if not force and (not _DIRTY or now - _LAST_SAVE < SAVE_INTERVAL):
         return
-    with _ID_GUARD:
-        if not _DIRTY and not force:
-            return
-        payload = {"version": 1, "saved_at": now,
-                   "devices": [json.loads(json.dumps(record))
-                               for record in IDENTITY.values()]}
-        _DIRTY = False
-        _LAST_SAVE = now
-    tmp = _STORE_PATH + ".tmp"
-    try:
-        os.makedirs(os.path.dirname(_STORE_PATH), exist_ok=True)
-        with open(tmp, "w", encoding="utf-8") as handle:
-            json.dump(payload, handle, indent=1)
-        os.replace(tmp, _STORE_PATH)
-    except Exception:  # noqa: BLE001 - never let a disk problem break a scan
-        pass
+    # One writer at a time.  Two saves sharing the .tmp file (a scan finishing
+    # while a recheck completes) interleaved their text, and os.replace put the
+    # mix over the saved inventory (vigilant-pasteur da67320).  The snapshot is
+    # taken inside the same lock, so a later save always writes a newer
+    # snapshot: taken outside it, an older snapshot could be written last.
+    with _SAVE_LOCK:
+        with _ID_GUARD:
+            if not _DIRTY and not force:
+                return
+            payload = {"version": 1, "saved_at": now,
+                       "devices": [json.loads(json.dumps(record))
+                                   for record in IDENTITY.values()]}
+            _DIRTY = False
+            _LAST_SAVE = now
+        tmp = _STORE_PATH + ".tmp"
+        try:
+            os.makedirs(os.path.dirname(_STORE_PATH), exist_ok=True)
+            with open(tmp, "w", encoding="utf-8") as handle:
+                json.dump(payload, handle, indent=1)
+            os.replace(tmp, _STORE_PATH)
+        except Exception:  # noqa: BLE001 - never let a disk problem break a scan
+            # Not saved: keep the changes marked so the next save writes them.
+            with _ID_GUARD:
+                _DIRTY = True
