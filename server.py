@@ -4,6 +4,7 @@ from __future__ import annotations
 import ipaddress
 import itertools
 import json
+import logging
 import os
 import re
 import sys
@@ -183,6 +184,71 @@ ip_client = BacnetClient(demo_target=False, timeout=3.0)
 # Every BACnet/IP request obeys the "Network load" setting (requests in flight
 # per controller, per router, per routed controller); read at each request.
 ip_client.pace_source = lambda: settings.get("net_pace", "balanced")
+
+# ---------------------------------------------------------------------------
+# UDP 47808 ownership (ported from claude/vigilant-pasteur-20dy6u, 041569a)
+#
+# Only one program can own 47808, and only the owner hears an I-Am that a
+# controller *broadcasts*, so a bacpro running on an ephemeral port can miss
+# controllers.  The watcher names the program that holds the port and moves
+# bacpro onto it the moment it is free, without a restart.
+#
+# It never closes the holder.  The branch closed any process whose name began
+# with "bacpro"; that also matches a third-party program such as "BACproxy"
+# on a BMS server, and a second bacpro window may be part-way through a
+# write.  The operator is told who holds the port and decides.
+# ---------------------------------------------------------------------------
+log = logging.getLogger("bacpro.server")
+PORT_STATE: dict = {"owners": [], "reclaimed_at": None, "checked_at": None}
+_PORT_WATCH = {"thread": None}
+
+
+def _check_port() -> None:
+    client = ip_client
+    if not getattr(client, "bind_fallback", False):
+        PORT_STATE["owners"] = []
+        return
+    if client.reclaim_port():
+        PORT_STATE.update(owners=[], reclaimed_at=time.time())
+        return
+    PORT_STATE["owners"] = netinfo.udp_port_owners(client.port)
+    PORT_STATE["checked_at"] = time.time()
+
+
+def start_port_watch(interval: float = 3.0) -> None:
+    """Start the background 47808 watcher (called by the desktop launcher)."""
+    if _PORT_WATCH["thread"] is not None:
+        return
+
+    def loop():
+        while True:
+            try:
+                _check_port()
+            except Exception:  # noqa: BLE001 - the watcher must never die
+                log.debug("port watch pass failed", exc_info=True)
+            time.sleep(interval)
+
+    thread = threading.Thread(target=loop, name="bacpro-port-watch", daemon=True)
+    _PORT_WATCH["thread"] = thread
+    thread.start()
+
+
+def _port_warning():
+    client = ip_client
+    if client.local_port == client.port:
+        return None
+    owners = PORT_STATE.get("owners") or []
+    names = ", ".join(sorted({o["name"] for o in owners}))
+    who = (f"{names} is using UDP {client.port}" if names else
+           f"Another program on this PC is using UDP {client.port}")
+    return (f"{who}, so bacpro is listening on port {client.local_port}. "
+            "Controllers that reply to the request's source port are still "
+            "found, and directed targets always work, but controllers that "
+            "broadcast their I-Am can be missed. This is normal on the PC that "
+            f"runs the BMS server. If you close {names or 'that program'}, "
+            f"bacpro switches to {client.port} by itself within a few seconds.")
+
+
 CACHE: dict[str, dict] = {}
 
 # Points the operator has written or overridden this session, keyed by
@@ -2863,15 +2929,11 @@ def api_status():
         # straight back to us.  So this is a note, not a failure.
         "firewall": firewall.ensure_rule(),
         "firewall_warning": firewall.warning(),
-        "client_port_ok": ip_client.local_port == 47808,
-        "client_port_warning": None if ip_client.local_port == 47808 else (
-            f"UDP 47808 is held by another BACnet application on this machine "
-            f"(normal when bacpro runs on the BMS host), so bacpro is using "
-            f"port {ip_client.local_port}. Discovery still works: devices that "
-            "reply to the request's source port are found normally, and "
-            "Directed targets always work. Only devices that broadcast their "
-            "I-Am to 47808 will be missed."
-        ),
+        "client_port_ok": ip_client.local_port == ip_client.port,
+        "client_port_wanted": ip_client.port,
+        "client_port_warning": _port_warning(),
+        "client_port_owners": PORT_STATE.get("owners") or [],
+        "client_port_reclaimed_at": PORT_STATE.get("reclaimed_at"),
         "transport": "mstp" if mstp_connected() else "ip",
         "mstp": {
             "connected": MSTP["connected"],

@@ -4689,13 +4689,38 @@ async function loadDevice(refresh) {
       }
       // Informational, not an error: discovery still works from an ephemeral
       // port, and on a BMS host it is the normal state of affairs.
-      if (data.client_port_warning && !state.portWarned) {
-        state.portWarned = true;
-        toast(data.client_port_warning, "info", 9000);
-      }
+      renderPortBanner(data);
       if (state.view === "network") renderNetworkView();
     } catch (err) {
       setConnPill("bad", "Service offline");
+    }
+  }
+
+  // While another program holds UDP 47808 a banner says which one and what
+  // it costs; the service takes the port back by itself once it is free,
+  // and the banner then clears with a short confirmation.  (Ported from
+  // claude/vigilant-pasteur-20dy6u, 041569a.)
+  function renderPortBanner(data) {
+    const banner = $("#portBanner");
+    if (!banner) return;
+    const warning = data.client_port_warning;
+    const port = data.client_port_wanted || 47808;
+    if (warning) {
+      const owners = data.client_port_owners || [];
+      const names = [...new Set(owners.map((o) => o.name))].join(", ");
+      $("#portBannerTitle").textContent = names
+        ? `UDP ${port} is in use by ${names}`
+        : `UDP ${port} is in use by another program`;
+      $("#portBannerText").textContent = warning;
+      banner.hidden = false;
+      state.portWarned = true;
+    } else {
+      if (state.portWarned) {
+        toast(`UDP ${port} is free again \u2014 bacpro is now listening on it, ` +
+          "so broadcast I-Am replies are heard.", null, 5000);
+      }
+      state.portWarned = false;
+      banner.hidden = true;
     }
   }
 

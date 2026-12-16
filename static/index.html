@@ -5,7 +5,7 @@
 <meta name="viewport" content="width=device-width, initial-scale=1">
 <title>bacpro — BACnet Commissioning</title>
 <link rel="icon" href="favicon.svg">
-<link rel="stylesheet" href="styles.css?v=56">
+<link rel="stylesheet" href="styles.css?v=57">
 </head>
 <body>
 <svg width="0" height="0" style="position:absolute" aria-hidden="true">
@@ -163,6 +163,10 @@
               <span class="demo-label"><i class="dot" id="simDot"></i> Demo network <em id="simDetail">Stopped</em></span>
               <button class="btn tiny" id="simBtn">Start</button>
             </div>
+          </div>
+          <div class="port-banner" id="portBanner" hidden role="status">
+            <b id="portBannerTitle">UDP 47808 is in use</b>
+            <span id="portBannerText"></span>
           </div>
         </div>
 
@@ -341,6 +345,6 @@
 </footer>
 
 <script src="csv.js?v=1"></script>
-<script src="app.js?v=64"></script>
+<script src="app.js?v=65"></script>
 </body>
 </html>

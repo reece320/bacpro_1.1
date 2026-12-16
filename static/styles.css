@@ -1199,3 +1199,13 @@ body.dense .table-wrap td { padding-top: 2px; padding-bottom: 2px; }
 @media (prefers-reduced-motion: reduce) {
   .sidebar, .shell.sb-mobile-open .sidebar { transition: none; }
 }
+
+/* Shown while another program holds UDP 47808 (see /api/status). */
+.port-banner {
+  margin: 8px 0 2px; padding: 8px 10px; border-radius: 6px;
+  background: #fdf3e2; border: 1px solid #f0d9ad; border-left: 3px solid var(--amber);
+  color: var(--ink); font-size: 11.5px; line-height: 1.4;
+  display: flex; flex-direction: column; gap: 3px;
+}
+.port-banner[hidden] { display: none; }
+.port-banner b { font-size: 12px; }
