@@ -803,6 +803,38 @@ LIFE_SAFETY_PRIORITIES = (1, 2)     # Table 19-1: manual / automatic life safety
 RESERVED_PRIORITY = 6
 
 
+def instance_ranges_error(raw: str) -> Optional[str]:
+    """Why a Device ID filter cannot be used as typed, or None if it can
+    (friendly-bohr 248c89b).
+
+    parse_instance_ranges below skips what it cannot read and clamps what is
+    out of range, which is right for a saved setting but wrong for a scan:
+    "1001,abc" scanned 1001 alone, "99999999" scanned device 4194302 and "-5"
+    scanned device 0, each without a word.  A scan refuses the filter
+    instead and names the part it could not use.  A range that runs past the
+    top ("1001-9999999") still means "to the end" and is accepted.
+    """
+    hint = f" Use a device ID (0-{MAX_DEVICE_INSTANCE}) or a range such as 1001-1050."
+    for part in (raw or "").replace(";", ",").split(","):
+        chunk = part.strip()
+        if not chunk:
+            continue
+        text = chunk.replace("..", "-").replace(":", "-")
+        low_text, dash, high_text = text.partition("-")
+        try:
+            if dash and low_text.strip() and high_text.strip():
+                low, high = int(low_text.strip()), int(high_text.strip())
+                if min(low, high) < 0 or min(low, high) > MAX_DEVICE_INSTANCE:
+                    return f"'{chunk}' starts outside the device ID range." + hint
+            else:
+                value = int(text)
+                if not 0 <= value <= MAX_DEVICE_INSTANCE:
+                    return f"'{chunk}' is not a valid device ID." + hint
+        except ValueError:
+            return f"'{chunk}' is not a device ID or range." + hint
+    return None
+
+
 def parse_instance_ranges(raw: str) -> list[tuple[int, int]]:
     """Parse a device-instance selector into inclusive (low, high) ranges.
 
@@ -3038,9 +3070,10 @@ def parse_networks(raw) -> list:
 def _scan_params(source) -> dict:
     raw_ranges = (source.get("instances") or "").strip()
     ranges = parse_instance_ranges(raw_ranges)
-    if raw_ranges and not ranges:
-        raise ValueError(f"'{raw_ranges}' is not a device ID or range. "
-                         "Use 1001 or 1001-1050.")
+    problem = instance_ranges_error(raw_ranges)
+    if problem or (raw_ranges and not ranges):
+        raise ValueError(problem or f"'{raw_ranges}' is not a device ID or range. "
+                                    "Use 1001 or 1001-1050.")
     raw_targets = (source.get("targets") or "").strip()
     problem = targets_error(raw_targets)
     if problem:
@@ -3343,12 +3376,13 @@ def api_discover():
     started = time.time()
     raw_ranges = (request.args.get("instances") or "").strip()
     ranges = parse_instance_ranges(raw_ranges)
-    if raw_ranges and not ranges:
+    problem = instance_ranges_error(raw_ranges)
+    if problem or (raw_ranges and not ranges):
         # A typo must not silently turn a targeted scan into a full sweep of
         # the network -- on a busy site that is minutes of Who-Is traffic.
         return jsonify({
-            "error": f"'{raw_ranges}' is not a device ID or range. "
-                     "Use 1001 or 1001-1050."
+            "error": problem or f"'{raw_ranges}' is not a device ID or range. "
+                                "Use 1001 or 1001-1050."
         }), 400
 
     if scan_uses_mstp(transport):
