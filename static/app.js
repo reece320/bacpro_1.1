@@ -1537,14 +1537,8 @@ async function loadDevice(refresh) {
     const cols = ["instance", "name", "model", "vendor", "firmware", "software",
       "location", "address", "port", "network", "remote_mac", "transport",
       "max_apdu", "segmentation", "protocol_version", "system_status", "status"];
-    const head = cols.join(",");
-    const lines = state.devices.map((d) =>
-      cols.map((c) => {
-        const v = d[c] === null || d[c] === undefined ? "" : String(d[c]);
-        return /[",\n]/.test(v) ? '"' + v.replace(/"/g, '""') + '"' : v;
-      }).join(",")
-    );
-    const blob = new Blob([[head].concat(lines).join("\n")],
+    const rows = [cols].concat(state.devices.map((d) => cols.map((c) => d[c])));
+    const blob = new Blob([window.bacproCsv.text(rows)],
                           { type: "text/csv;charset=utf-8" });
     const link = document.createElement("a");
     link.href = URL.createObjectURL(blob);
@@ -4624,10 +4618,8 @@ async function loadDevice(refresh) {
         o.status,
       ]);
     });
-    const csv = rows
-      .map((r) => r.map((cell) => `"${String(cell).replace(/"/g, '""')}"`).join(","))
-      .join("\r\n");
-    const blob = new Blob([csv], { type: "text/csv;charset=utf-8" });
+    const blob = new Blob([window.bacproCsv.text(rows)],
+                          { type: "text/csv;charset=utf-8" });
     const link = document.createElement("a");
     link.href = URL.createObjectURL(blob);
     link.download = `bacpro_${name}_${Date.now()}.csv`;
