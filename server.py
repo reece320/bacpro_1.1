@@ -3709,7 +3709,10 @@ def api_diagnose():
         report = ip_client.diagnose(address, instance)
     except Exception as exc:  # noqa: BLE001
         return jsonify({"error": str(exc)}), 502
-    report["detail"] = _unreachable_detail(address, instance)   # 0 is a device
+    # Explain only a failure: a controller a route just reached is not
+    # "answered Who-Is but not any read" (friendly-bohr 248c89b).
+    report["detail"] = (None if report.get("working")
+                        else _unreachable_detail(address, instance))   # 0 is a device
     return jsonify(report)
 
 
