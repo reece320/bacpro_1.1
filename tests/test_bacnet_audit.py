@@ -194,7 +194,12 @@ def test_relinquish_all_spares_higher_priorities(server, api, bsim):
         "priority": 8, "relinquish": True, "relinquish_all": True,
         "device_instance": 1001})
     assert res.status_code == 200, res.get_json()
-    assert _prio(server, bsim, 1, 101) == [1, 5], "higher-priority slots were released"
+    # P1 and P5 are above the operator and stay (D-01).  P16 stays too: it
+    # was written by someone else (here link_write, standing in for the
+    # controller's program), and bacpro releases only its own slots
+    # (claude/safety-review-v1.9).  The selected P8 is released.
+    assert _prio(server, bsim, 1, 101) == [1, 5, 16], "a slot bacpro did not own was released"
+    assert res.get_json()["audit"]["priorities_cleared"] == [8]
 
 
 class NoPriorityArraySim(BacnetSimulator):

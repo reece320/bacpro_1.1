@@ -2466,8 +2466,8 @@ async function loadDevice(refresh) {
       'polling will not overwrite it. <button class="link-btn" id="cmdReset">use live value</button></div>' +
       '<div class="warn-note">Writes go to the live device. Priority 8 is the normal ' +
       "operator level; 1–2 override safety logic; 6 is reserved for the device. " +
-      "Relinquish writes NULL to release " +
-      "the slot and return the point to automatic control.</div>";
+      "Relinquish writes NULL to release the slot and return the point to automatic " +
+      "control. bacpro only ever releases priorities it wrote itself.</div>";
     section.appendChild(form);
 
     form.querySelector("#cmdWrite").addEventListener("click", () => submitWrite(o, false));
@@ -2635,13 +2635,20 @@ async function loadDevice(refresh) {
       const occupied = (state.priority || [])
         .map((v, i) => (v !== null && v !== undefined ? i + 1 : null))
         .filter((p) => p !== null);
+      // Exactly what the server will release: the chosen slot, plus (with
+      // "relinquish all") the lower slots bacpro itself wrote this session.
+      // Never another system's command, whatever the array shows.
+      const owned = (o.written && Array.isArray(o.written.priorities)) ? o.written.priorities : [];
       const slots = cfg("write_relinquish_all") === true
-        ? occupied.filter((p) => p >= priority)
+        ? [...new Set([priority, ...owned.filter((p) => p >= priority)])].sort((a, b) => a - b)
         : [priority];
-      const slotText = (slots.length ? slots : [priority]).map((p) => "P" + p).join(", ");
+      const others = occupied.filter((p) => !slots.includes(p));
+      const slotText = slots.map((p) => "P" + p).join(", ");
       confirmed = await askConfirm("cmd", {
         title: "Confirm relinquish",
-        rows: rows.concat([["Release", `${slotText} (write NULL)`, "strong"]]),
+        rows: rows.concat([["Release", `${slotText} (write NULL)`, "strong"]].concat(
+          others.length ? [["Left in place", others.map((p) => "P" + p).join(", ") +
+                            " (not written by bacpro)"]] : [])),
         note: "The point returns to the next active priority or its relinquish default.",
         confirmLabel: "Relinquish",
         lock,
@@ -2713,9 +2720,9 @@ async function loadDevice(refresh) {
           : `Wrote ${value} to ${o.name} @ P${priority}`,
         "info"
       );
-      // A write makes the point "written by the user"; a full relinquish
-      // clears that badge again.
-      o.written = relinquish ? null : { priority, value, time: "just now" };
+      // The server says which priorities bacpro now holds on this point
+      // (none after a relinquish of all of them).
+      o.written = res.written || null;
       if (res.present_value !== undefined && res.present_value !== null) {
         o.present_value = res.present_value;
         o.present_value_display = formatDisplay(o, res.present_value);
@@ -3970,10 +3977,10 @@ async function loadDevice(refresh) {
         { key: "write_priority", label: "Default priority", type: "select",
           options: Array.from({ length: 14 }, (_, i) => [String(i + 3),
             i + 3 === 8 ? "8 — operator" : String(i + 3)]) },
-        { key: "write_relinquish_all", label: "Relinquish clears lower priorities too", type: "toggle",
-          hint: "On also releases occupied slots below the selected one (down to 16). "
-            + "A slot above the selected priority is never released. Off releases only "
-            + "the selected slot." },
+        { key: "write_relinquish_all", label: "Relinquish also releases bacpro's own lower priorities", type: "toggle",
+          hint: "On also releases the lower slots (down to 16) that bacpro wrote to this "
+            + "point in this session. A slot bacpro did not write, or one above the "
+            + "selected priority, is never released. Off releases only the selected slot." },
       ],
     },
     {

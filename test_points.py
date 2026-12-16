@@ -517,8 +517,14 @@ def test_refresh_is_scoped_to_the_selected_type():
 
 
 def test_relinquish_clears_every_priority():
-    """Relinquish must release the point at every priority, not just one."""
-    print("== relinquish clears every priority ==")
+    """Relinquish releases every slot *bacpro* wrote -- and never anyone else's.
+
+    The priority array is shared with fire/smoke control (P1-P2), demand
+    limiting and the controller's own program (P16).  Clearing those would
+    cancel commands bacpro does not own.  (claude/safety-review-v1.9; this
+    replaces main's version, which expected the program's P16 to be cleared.)
+    """
+    print("== relinquish releases only bacpro's own priorities ==")
     sim = BacnetSimulator(port=47864)
     sim.start()
     time.sleep(0.3)
@@ -526,31 +532,64 @@ def test_relinquish_clears_every_priority():
     addr = ("127.0.0.1", 47864)
     try:
         _load(47864, 1001)
-        # Two operators (and the control program) hold the same point.
-        server.link_write(addr, 2, 101, 85, 11.0, priority=8)
+        server.WRITTEN.clear()
+        client = server.app.test_client()
+        # Other systems hold the point: a life-safety command and the program.
+        server.link_write(addr, 2, 101, 85, 99.0, priority=2)
         server.link_write(addr, 2, 101, 85, 22.0, priority=16)
+        # The operator overrides at P8 and P10 through the console.
+        for prio, val in ((8, 11.0), (10, 12.0)):
+            res = client.post("/api/write", json={
+                "address": "127.0.0.1:47864", "object_type": 2, "instance": 101,
+                "value": val, "priority": prio, "device_instance": 1001})
+            check(f"operator write at P{prio} accepted", res.status_code == 200,
+                  res.get_json())
         arr = server.link_read(addr, 2, 101, 87)
         occupied = [i + 1 for i, v in enumerate(arr[:16]) if v is not None]
-        check("two priorities are occupied before relinquish",
-              occupied == [8, 16], occupied)
-        check("present-value follows the highest priority",
-              server.link_read(addr, 2, 101, 85) == 11.0)
+        check("four priorities are occupied before relinquish",
+              occupied == [2, 8, 10, 16], occupied)
 
-        client = server.app.test_client()
         res = client.post("/api/write", json={
             "address": "127.0.0.1:47864", "object_type": 2, "instance": 101,
-            "relinquish": True, "relinquish_all": True, "device_instance": 1001,
+            "relinquish": True, "relinquish_all": True, "priority": 8,
+            "device_instance": 1001,
         })
         body = res.get_json()
-        check("the relinquish succeeded", res.status_code == 200,
-              res.status_code)
-        check("it reports both priorities cleared",
-              sorted(body["audit"].get("priorities_cleared") or []) == [8, 16],
+        check("the relinquish succeeded", res.status_code == 200, body)
+        check("it clears exactly bacpro's slots (P8, P10)",
+              sorted(body["audit"].get("priorities_cleared") or []) == [8, 10],
               body["audit"].get("priorities_cleared"))
         arr = server.link_read(addr, 2, 101, 87)
         left = [i + 1 for i, v in enumerate(arr[:16]) if v is not None]
-        check("no priority is left holding the point", left == [], left)
+        check("life-safety P2 and program P16 are untouched", left == [2, 16], left)
+
+        # 400, not the branch's 502: nothing reached the device, the request
+        # itself is incomplete.
+        res = client.post("/api/write", json={
+            "address": "127.0.0.1:47864", "object_type": 2, "instance": 101,
+            "relinquish": True, "relinquish_all": True, "device_instance": 1001})
+        check("relinquish with nothing owned and no priority is refused",
+              res.status_code == 400 and "Choose the priority" in res.get_json()["error"],
+              res.get_json())
+
+        def refused(payload, words):
+            payload = dict({"address": "127.0.0.1:47864", "object_type": 2,
+                            "instance": 101, "device_instance": 1001}, **payload)
+            r = client.post("/api/write", json=payload)
+            return r.status_code == 400 and words in r.get_json().get("error", "")
+        check("priority 6 is refused", refused({"value": 5, "priority": 6}, "reserved"))
+        check("NaN is refused", refused({"value": "nan", "priority": 8}, "finite"))
+        check("infinity is refused", refused({"value": "inf", "priority": 8}, "finite"))
+        check("multi-state 0 is refused",
+              refused({"object_type": 14, "value": 0, "priority": 8}, "starting at 1"))
+        check("binary garbage is refused",
+              refused({"object_type": 5, "value": "maybe", "priority": 8}, "binary"))
     finally:
+        for slot in (2, 16):
+            try:
+                server.link_write(addr, 2, 101, 85, None, priority=slot)
+            except Exception:  # noqa: BLE001
+                pass
         sim.stop()
 
 

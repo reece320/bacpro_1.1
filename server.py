@@ -3333,6 +3333,7 @@ def api_write():
         kind, addr = resolve_address(address)
     except (TypeError, ValueError) as exc:
         return jsonify({"error": f"bad address: {exc}"}), 400
+    wkey = f"{kind}:{addr}/{device_instance}/{obj_type}:{instance}"
     if not relinquish and prop == PROPERTIES["present-value"]:
         # Refuse a value the device could act on in a way nobody intended
         # (NaN, infinity, state 0, a typo read as Inactive) before anything
@@ -3342,6 +3343,33 @@ def api_write():
                                           (cached_row or {}).get("state_text"))
         if problem:
             return jsonify({"error": problem}), 400
+    # The priorities bacpro itself holds on this point.  A relinquish never
+    # releases anything else: the array is shared with fire and smoke
+    # control, demand limiting, the BMS front end and the controller's own
+    # program, and releasing their command can drop an output to its
+    # relinquish default (claude/safety-review-v1.9, combined with D-01).
+    held = WRITTEN.get(wkey) or {}
+    owned = set(held.get("priorities") or ([held["priority"]] if held.get("priority") else []))
+    slots: list = []
+    if relinquish:
+        if priority is None:
+            if not (relinquish_all and owned):
+                return jsonify({"error": "Choose the priority to relinquish: bacpro "
+                                         "has not written this point in this session, "
+                                         "so it will not guess which slot is yours."}), 400
+            slots = sorted(owned)
+        else:
+            chosen = {priority}
+            if relinquish_all:
+                # Never a slot *above* the operator's (D-01): those belong to
+                # life safety, critical equipment or minimum on/off.
+                chosen |= {p for p in owned if p >= priority}
+            slots = sorted(chosen)
+        if any(p in LIFE_SAFETY_PRIORITIES for p in slots) and \
+                body.get("confirm_life_safety") is not True:
+            return jsonify({"error": "This relinquish would release a life-safety "
+                                     "priority (1-2). Resend with confirm_life_safety: "
+                                     "true only if that is really intended."}), 400
     if device is None:
         try:
             kind_, ip_addr = resolve_address(address)
@@ -3374,41 +3402,21 @@ def api_write():
         "error": None,
     }
     try:
-        if relinquish and relinquish_all:
-            # Relinquish the occupied priorities from the operator's own slot
-            # down to 16 -- e.g. an operator at P8 and the control program at
-            # P16 -- but never a slot *above* the operator's.  Those belong to
-            # life safety (1-2), critical equipment (5) or minimum on/off (6)
-            # (ASHRAE 135 Table 19-1) and are not the operator's to release.
-            floor = priority if priority else DEFAULT_WRITE_PRIORITY
-            timeout = max(0.75, inv.timeout_for(_dev_key(address, device), 1.5))
-            try:
-                arr = link_read(address, obj_type, instance,
-                                PROPERTIES["priority-array"], timeout=timeout,
-                                device=device)
-            except Exception:  # noqa: BLE001
-                arr = None
-            if isinstance(arr, list) and arr:
-                slots = [i + 1 for i, v in enumerate(arr[:16])
-                         if v is not None and i + 1 >= floor]
-            else:
-                # The array could not be read: release only the operator's
-                # slot.  Writing NULL blindly into all sixteen would release
-                # commands nobody here knows about.
-                slots = [floor]
-            if not slots:
-                slots = [floor]
-            cleared = []
+        if relinquish:
+            cleared, failures = [], []
             for slot in slots:
                 try:
                     link_write(address, obj_type, instance, prop, None,
                                priority=slot, device=device)
                     cleared.append(slot)
-                except Exception:  # noqa: BLE001 - keep clearing the rest
-                    pass
+                except Exception as exc:  # noqa: BLE001 - keep clearing the rest
+                    failures.append(f"P{slot}: {exc}")
             entry["priorities_cleared"] = cleared
+            if failures:
+                entry["priorities_failed"] = failures
             if not cleared:
-                raise RuntimeError("No priority accepted a relinquish")
+                raise RuntimeError("No priority accepted the relinquish ("
+                                   + "; ".join(failures) + ")")
         else:
             link_write(address, obj_type, instance, prop, value, priority=priority,
                        device=device)
@@ -3423,14 +3431,19 @@ def api_write():
     entry["elapsed_ms"] = round((time.time() - started) * 1000)
     audit(entry)
 
-    # Remember that this point was touched by hand, so the table can badge it.
-    kind, addr = resolve_address(address)
-    wkey = f"{kind}:{addr}/{device_instance}/{obj_type}:{instance}"
-    if relinquish and relinquish_all:
-        WRITTEN.pop(wkey, None)
+    # Remember that this point was touched by hand, so the table can badge it,
+    # and which priorities bacpro holds, so a relinquish releases exactly
+    # those and nothing that belongs to another system.
+    if relinquish:
+        left = owned - set(entry.get("priorities_cleared") or [])
+        if left:
+            WRITTEN[wkey] = dict(held, priorities=sorted(left), priority=min(left))
+        else:
+            WRITTEN.pop(wkey, None)
     else:
         WRITTEN[wkey] = {
             "priority": priority,
+            "priorities": sorted(owned | ({priority} if priority else set())),
             "value": json_safe(value),
             "time": entry["time"],
         }
@@ -3469,6 +3482,7 @@ def api_write():
     return jsonify({
         "ok": True,
         "audit": entry,
+        "written": WRITTEN.get(wkey),
         "present_value": json_safe(new_value),
         "status_flags": json_safe(flags),
         "status": status_from_flags(flags),
