@@ -29,40 +29,21 @@ from bacnet.constants import (
 
 import audit_log
 import inventory as inv
+import paths
 import settings
 
 APP_NAME = "bacpro"
-APP_VERSION = "1.9.0"
+APP_VERSION = paths.app_version()     # the VERSION file, the one source
 
 
 def _data_dir() -> str:
-    """Per-user writable directory, matching run.py's app_data_dir().
+    """Per-user writable directory (paths.data_dir, shared with run.py).
 
     ``BACPRO_DATA_DIR`` overrides it.  The test suite sets it to a throwaway
     folder (see testenv.py) so a test run never touches an operator's device
-    inventory, settings or cached point lists.
+    inventory, settings, cached point lists or command log.
     """
-    override = os.environ.get("BACPRO_DATA_DIR")
-    if override:
-        path = override
-    elif sys.platform.startswith("win"):
-        base = os.environ.get("LOCALAPPDATA") or os.environ.get("APPDATA")
-        if not base:
-            base = os.path.join(os.path.expanduser("~"), "AppData", "Local")
-        path = os.path.join(base, APP_NAME)
-    elif sys.platform == "darwin":
-        path = os.path.join(os.path.expanduser("~"), "Library",
-                            "Application Support", APP_NAME)
-    else:
-        base = os.environ.get("XDG_DATA_HOME") or os.path.join(
-            os.path.expanduser("~"), ".local", "share")
-        path = os.path.join(base, APP_NAME)
-    try:
-        os.makedirs(path, exist_ok=True)
-    except OSError:
-        import tempfile
-        path = tempfile.gettempdir()
-    return path
+    return paths.data_dir()
 
 
 inv.configure(os.path.join(_data_dir(), "inventory.json"))

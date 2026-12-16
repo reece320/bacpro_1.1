@@ -21,6 +21,8 @@ ROOT = os.path.abspath(os.getcwd())
 datas = [
     (os.path.join(ROOT, "static"), "static"),
     (os.path.join(ROOT, "assets"), "assets"),
+    # The single source of the version (read by paths.app_version()).
+    (os.path.join(ROOT, "VERSION"), "."),
 ]
 
 hiddenimports = [

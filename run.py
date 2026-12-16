@@ -30,6 +30,8 @@ import time
 import traceback
 import webbrowser
 
+import paths
+
 APP_NAME = "bacpro"
 DEFAULT_PORT = 5001
 HOST = "127.0.0.1"
@@ -42,28 +44,10 @@ log = logging.getLogger(APP_NAME)
 def app_data_dir() -> str:
     """Per-user writable directory for logs and the app-window profile.
 
-    ``BACPRO_DATA_DIR`` overrides it, exactly as in server._data_dir().
+    The same folder as server._data_dir(): both call paths.data_dir(), which
+    honours ``BACPRO_DATA_DIR``.
     """
-    override = os.environ.get("BACPRO_DATA_DIR")
-    if override:
-        path = override
-    elif sys.platform.startswith("win"):
-        base = os.environ.get("LOCALAPPDATA") or os.environ.get("APPDATA")
-        if not base:
-            base = os.path.join(os.path.expanduser("~"), "AppData", "Local")
-        path = os.path.join(base, APP_NAME)
-    elif sys.platform == "darwin":
-        path = os.path.join(os.path.expanduser("~"), "Library",
-                            "Application Support", APP_NAME)
-    else:
-        base = os.environ.get("XDG_DATA_HOME") or os.path.join(
-            os.path.expanduser("~"), ".local", "share")
-        path = os.path.join(base, APP_NAME)
-    try:
-        os.makedirs(path, exist_ok=True)
-    except OSError:
-        path = tempfile.gettempdir()
-    return path
+    return paths.data_dir()
 
 
 LOG_PATH = os.path.join(app_data_dir(), "logs", "bacpro.log")

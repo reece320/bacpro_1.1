@@ -107,6 +107,10 @@ jobs:
           $rule = netsh advfirewall firewall show rule name="bacpro BACnet/IP" verbose | Out-String
           taskkill /PID $p.Id /T /F | Out-Null
           if (-not $ok) { throw "bacpro.exe did not serve /api/status" }
+          # The exe reads the bundled VERSION file; a build that missed it says 0.0.0.
+          $want = (Get-Content VERSION -Raw).Trim()
+          $got = ($r.Content | ConvertFrom-Json).version
+          if ($got -ne $want) { throw "bacpro.exe reports version '$got', VERSION says '$want'" }
           if ($rule -notmatch [regex]::Escape($exe)) { throw "the firewall rule does not name $exe`n$rule" }
           if ($rule -notmatch "47808") { throw "the firewall rule is not for UDP 47808`n$rule" }
           Write-Host "Executable smoke test passed (firewall rule names $exe)."
@@ -132,6 +136,11 @@ jobs:
           if ($setup.ExitCode -ne 0) { throw "installer exited with $($setup.ExitCode)" }
           $exe = Join-Path $dir "bacpro.exe"
           if (-not (Test-Path $exe)) { throw "installer did not place bacpro.exe in $dir" }
+          # The installer takes its version from the VERSION file at build time.
+          $key = "HKCU:\Software\Microsoft\Windows\CurrentVersion\Uninstall\{8F2A6C41-5B7E-4E2A-9C1D-3B7A0F5E6D21}_is1"
+          $shown = (Get-ItemProperty -Path $key -ErrorAction SilentlyContinue).DisplayVersion
+          $want = (Get-Content VERSION -Raw).Trim()
+          if ($shown -ne $want) { throw "installer registered version '$shown', VERSION says '$want'" }
           # The installer's rules replace the portable copy's and name the
           # installed bacpro.exe; the port-wide 1.9 rule must not survive.
           foreach ($name in "bacpro BACnet/IP", "bacpro BACnet/IP out") {
