@@ -6,7 +6,6 @@ import re
 import shutil
 import socket
 import subprocess
-import sys
 import tempfile
 import time
 import urllib.request
@@ -115,26 +114,18 @@ def live_app():
                        capture_output=True, timeout=20, cwd=ROOT)
     except Exception:
         _no_browser("playwright (node) not available")
-    port = _free_tcp()
+    from conftest import start_guarded_app, stop_guarded_app
     data = tempfile.mkdtemp(prefix="bacpro-e2e-")
-    env = dict(os.environ, BACPRO_DATA_DIR=data)
-    proc = subprocess.Popen([sys.executable, os.path.join(ROOT, "run.py"), "--headless",
-                             "--keep-alive", "--port", str(port)], cwd=ROOT, env=env,
-                            stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL)
-    base = f"http://127.0.0.1:{port}"
-    for _ in range(100):
-        try:
-            urllib.request.urlopen(base + "/api/status", timeout=0.5)
-            break
-        except Exception:
-            time.sleep(0.2)
+    log = os.path.join(tempfile.mkdtemp(prefix="bacpro-guard-"), "guard.log")
+    # The browser presses Scan: the app broadcasts on every adapter, so it
+    # runs with the network guard inside it (tests/guarded_run.py).
+    proc, base = start_guarded_app(data, log)
     yield base, data
-    proc.terminate()
     try:
-        proc.wait(5)
-    except subprocess.TimeoutExpired:
-        proc.kill()
-    shutil.rmtree(data, ignore_errors=True)
+        stop_guarded_app(proc, log)
+    finally:
+        shutil.rmtree(data, ignore_errors=True)
+        shutil.rmtree(os.path.dirname(log), ignore_errors=True)
 
 
 @pytest.fixture(scope="module")

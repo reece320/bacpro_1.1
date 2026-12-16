@@ -24,7 +24,6 @@ import sys
 import tempfile
 import threading
 import time
-import urllib.request
 
 import pytest
 
@@ -177,27 +176,17 @@ def hostile_modbus():
 
 @pytest.fixture(scope="module")
 def app_base():
+    from conftest import start_guarded_app, stop_guarded_app
     _need_browser()
-    port = _free_tcp()
     data = tempfile.mkdtemp(prefix="bacpro-hostile-")
-    env = dict(os.environ, BACPRO_DATA_DIR=data)
-    proc = subprocess.Popen([sys.executable, os.path.join(ROOT, "run.py"), "--headless",
-                             "--keep-alive", "--port", str(port)], cwd=ROOT, env=env,
-                            stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL)
-    base = f"http://127.0.0.1:{port}"
-    for _ in range(100):
-        try:
-            urllib.request.urlopen(base + "/api/status", timeout=0.5)
-            break
-        except Exception:
-            time.sleep(0.2)
+    log = os.path.join(tempfile.mkdtemp(prefix="bacpro-guard-"), "guard.log")
+    proc, base = start_guarded_app(data, log)
     yield base
-    proc.terminate()
     try:
-        proc.wait(5)
-    except subprocess.TimeoutExpired:
-        proc.kill()
-    shutil.rmtree(data, ignore_errors=True)
+        stop_guarded_app(proc, log)
+    finally:
+        shutil.rmtree(data, ignore_errors=True)
+        shutil.rmtree(os.path.dirname(log), ignore_errors=True)
 
 
 @pytest.fixture(scope="module")

@@ -110,6 +110,24 @@ def guard_loopback() -> list:
         return (ip.version == 4 and not str(ip).endswith(".255")
                 and local_address(str(ip)))
 
+    log_path = os.environ.get("BACPRO_GUARD_LOG")
+
+    def record(entry):
+        BLOCKED.append(entry)
+        # A separate process (the app the browser tests drive) reports what
+        # it dropped through this file, written as it happens: the process is
+        # usually killed, so an exit hook would never run.
+        if log_path:
+            try:
+                with open(log_path, "a", encoding="utf-8") as fh:
+                    fh.write(f"{entry[0]} {entry[1]} {entry[2]}\n")
+            except OSError:
+                pass
+
+    if log_path:
+        with open(log_path, "a", encoding="utf-8") as fh:
+            fh.write(f"# guard active pid {os.getpid()}\n")
+
     real_sendto = _socket_mod.socket.sendto
     real_connect = _socket_mod.socket.connect
     real_connect_ex = _socket_mod.socket.connect_ex
@@ -117,7 +135,7 @@ def guard_loopback() -> list:
     def sendto(self, data, *args):
         addr = args[-1]
         if self.family == _socket_mod.AF_INET and not loopback(addr):
-            BLOCKED.append(("udp", addr[0], addr[1]))
+            record(("udp", addr[0], addr[1]))
             return len(data)
         return real_sendto(self, data, *args)
 
@@ -129,13 +147,13 @@ def guard_loopback() -> list:
 
     def connect(self, addr):
         if not _check_connect(self, addr):
-            BLOCKED.append(("tcp", addr[0], addr[1]))
+            record(("tcp", addr[0], addr[1]))
             raise ConnectionRefusedError(f"test guard: {addr[0]} is not loopback")
         return real_connect(self, addr)
 
     def connect_ex(self, addr):
         if not _check_connect(self, addr):
-            BLOCKED.append(("tcp", addr[0], addr[1]))
+            record(("tcp", addr[0], addr[1]))
             return 111
         return real_connect_ex(self, addr)
 
@@ -144,6 +162,20 @@ def guard_loopback() -> list:
     _socket_mod.socket.connect_ex = connect_ex
     _socket_mod.socket._bacpro_guarded = True
     return BLOCKED
+
+
+def read_guard_log(path: str) -> list:
+    """What a guarded child process dropped, as ``(kind, host, port)``."""
+    out = []
+    try:
+        with open(path, encoding="utf-8") as fh:
+            for line in fh:
+                parts = line.split()
+                if len(parts) == 3 and not line.startswith("#"):
+                    out.append((parts[0], parts[1], int(parts[2])))
+    except OSError:
+        pass
+    return out
 
 
 def _report_blocked():

@@ -16,6 +16,7 @@ import pytest
 from bacnet import encoding as enc
 from bacnet.client import parse_complex_ack, parse_iam, parse_rpm_ack
 from modbus import codec as mc
+import testenv  # noqa: E402  (already imported first by conftest)
 
 ROOT = os.path.dirname(os.path.dirname(os.path.abspath(__file__)))
 SEED = 1357
@@ -238,9 +239,11 @@ def test_log_has_no_secrets():
     port = port_sock.getsockname()[1]
     port_sock.close()
     data = tempfile.mkdtemp(prefix="bacpro-log-")
-    env = dict(os.environ, BACPRO_DATA_DIR=data, XDG_DATA_HOME=data)
-    proc = subprocess.Popen([sys.executable, os.path.join(ROOT, "run.py"), "--headless",
-                             "--keep-alive", "--verbose", "--port", str(port)],
+    guard_log = os.path.join(tempfile.mkdtemp(prefix="bacpro-guard-"), "guard.log")
+    env = dict(os.environ, BACPRO_DATA_DIR=data, XDG_DATA_HOME=data,
+               BACPRO_GUARD_LOG=guard_log)
+    proc = subprocess.Popen([sys.executable, os.path.join(ROOT, "tests", "guarded_run.py"),
+                             "--headless", "--keep-alive", "--verbose", "--port", str(port)],
                             cwd=ROOT, env=env, stdout=subprocess.DEVNULL,
                             stderr=subprocess.DEVNULL)
     try:
@@ -258,6 +261,8 @@ def test_log_has_no_secrets():
     finally:
         proc.terminate()
         proc.wait(5)
+    assert os.path.exists(guard_log), "bacpro ran without the network guard"
+    assert not testenv.forbidden(testenv.read_guard_log(guard_log))
     logs = []
     for base_dir, _d, files in os.walk(data):
         for f in files:

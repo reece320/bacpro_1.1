@@ -82,3 +82,60 @@ def test_forbidden_traffic_is_reported():
         [("tcp", "192.0.2.10", 502)]
     assert testenv.forbidden([("udp", "255.255.255.255", 502)]) == \
         [("udp", "255.255.255.255", 502)]
+
+
+def test_the_app_the_browser_tests_launch_is_guarded_too(tmp_path):
+    """The e2e tests start bacpro in a separate process and press Scan, which
+    broadcasts on every adapter and, with a target, unicasts.  The guard in
+    this process cannot see that traffic: tests/guarded_run.py must install
+    it inside the app, and log what it drops so the test can fail on it."""
+    import json
+    import os
+    import subprocess
+    import sys
+    import time
+    import urllib.request
+
+    from conftest import ROOT, free_port
+
+    port = free_port(socket.SOCK_STREAM)
+    log = tmp_path / "guard.log"
+    env = dict(os.environ, BACPRO_DATA_DIR=str(tmp_path / "data"),
+               BACPRO_GUARD_LOG=str(log))
+    os.makedirs(env["BACPRO_DATA_DIR"])
+    proc = subprocess.Popen([sys.executable, os.path.join(ROOT, "tests", "guarded_run.py"),
+                             "--headless", "--keep-alive", "--port", str(port)],
+                            cwd=ROOT, env=env,
+                            stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL)
+    base = f"http://127.0.0.1:{port}"
+    try:
+        for _ in range(100):
+            try:
+                urllib.request.urlopen(base + "/api/status", timeout=0.5)
+                break
+            except Exception:
+                time.sleep(0.2)
+        req = urllib.request.Request(
+            base + "/api/scan/start", method="POST",
+            data=json.dumps({"transport": "ip", "timeout": 1,
+                             "targets": "192.0.2.10"}).encode(),
+            headers={"content-type": "application/json"})
+        job = json.load(urllib.request.urlopen(req, timeout=5))
+        deadline = time.time() + 15
+        while time.time() < deadline:
+            state = json.load(urllib.request.urlopen(
+                f"{base}/api/scan/status?id={job['id']}", timeout=5))
+            if state.get("done") or state.get("state") in ("done", "cancelled", "error"):
+                break
+            time.sleep(0.2)
+    finally:
+        proc.terminate()
+        try:
+            proc.wait(5)
+        except subprocess.TimeoutExpired:
+            proc.kill()
+    assert log.exists(), "the app ran without the network guard"
+    entries = testenv.read_guard_log(str(log))
+    assert ("udp", "192.0.2.10", 47808) in entries, entries[:10]
+    # The fixture's own check: that unicast is exactly what must fail a test.
+    assert ("udp", "192.0.2.10", 47808) in testenv.forbidden(entries)

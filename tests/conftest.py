@@ -20,6 +20,46 @@ import testenv  # noqa: E402,F401  (first: throwaway BACPRO_DATA_DIR)
 import pytest  # noqa: E402
 
 
+def start_guarded_app(data_dir: str, log_path: str):
+    """Start bacpro in its own process with the network guard inside it.
+
+    Returns ``(proc, base_url)``.  Pair with :func:`stop_guarded_app`, which
+    fails the test if the app tried to reach anything but a Who-Is broadcast.
+    """
+    import subprocess
+    import urllib.request
+
+    port = free_port(socket.SOCK_STREAM)
+    env = dict(os.environ, BACPRO_DATA_DIR=data_dir, BACPRO_GUARD_LOG=log_path)
+    proc = subprocess.Popen([sys.executable, os.path.join(ROOT, "tests", "guarded_run.py"),
+                             "--headless", "--keep-alive", "--port", str(port)],
+                            cwd=ROOT, env=env,
+                            stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL)
+    base = f"http://127.0.0.1:{port}"
+    for _ in range(100):
+        try:
+            urllib.request.urlopen(base + "/api/status", timeout=0.5)
+            break
+        except Exception:
+            if proc.poll() is not None:
+                raise RuntimeError("bacpro exited at start (guard missing?)")
+            time.sleep(0.2)
+    return proc, base
+
+
+def stop_guarded_app(proc, log_path: str) -> None:
+    import subprocess
+
+    proc.terminate()
+    try:
+        proc.wait(5)
+    except subprocess.TimeoutExpired:
+        proc.kill()
+    assert os.path.exists(log_path), "bacpro ran without the network guard"
+    bad = testenv.forbidden(testenv.read_guard_log(log_path))
+    assert not bad, f"bacpro tried to reach a real network: {sorted(set(bad))[:5]}"
+
+
 def free_port(kind=socket.SOCK_DGRAM) -> int:
     sock = socket.socket(socket.AF_INET, kind)
     sock.bind(("127.0.0.1", 0))
