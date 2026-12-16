@@ -37,7 +37,16 @@ class RttModel:
     Until there are three samples it returns a conservative 1.5 s: guessing low
     on an unknown device produces false negatives, which are far worse than a
     slow first read.
+
+    Each timed-out request doubles the timeout (``missed``), up to that same
+    1.5 s or the learned value if it is higher, until a reply is timed again.
+    A controller trained down to the floor that then slowed down (a busy
+    controller, a congested VPN) otherwise never got a wait as long as its
+    reply: nothing was ever heard from it, and every poll showed it as not
+    answering while it answered every request.
     """
+
+    UNKNOWN = 1.5
 
     def __init__(self, floor: float = 0.25, ceiling: float = 5.0, factor: float = 3.0):
         self.samples: deque = deque(maxlen=20)
@@ -45,12 +54,18 @@ class RttModel:
         self.ceiling = ceiling
         self.factor = factor
         self.last = None
+        self.backoff = 1.0
 
     def record(self, seconds: float) -> None:
         if seconds is None or seconds < 0:
             return
         self.samples.append(float(seconds))
         self.last = float(seconds)
+        self.backoff = 1.0
+
+    def missed(self) -> None:
+        """A request to this device timed out (see the class note)."""
+        self.backoff = min(self.backoff * 2.0, 64.0)
 
     def p95(self) -> Optional[float]:
         if not self.samples:
@@ -61,13 +76,17 @@ class RttModel:
 
     def timeout(self) -> float:
         if len(self.samples) < 3:
-            return 1.5
-        return min(self.ceiling, max(self.floor, self.p95() * self.factor))
+            return self.UNKNOWN
+        base = min(self.ceiling, max(self.floor, self.p95() * self.factor))
+        if self.backoff > 1.0:
+            return min(max(base, self.UNKNOWN), base * self.backoff)
+        return base
 
     def as_dict(self) -> dict:
         return {
             "samples": [round(value, 4) for value in self.samples],
             "timeout": round(self.timeout(), 3),
+            "backoff": self.backoff,
             "p95": round(self.p95(), 4) if self.samples else None,
         }
 
@@ -87,6 +106,15 @@ def rtt(key: str) -> RttModel:
 
 def record_rtt(key: str, seconds: float) -> None:
     rtt(key).record(seconds)
+
+
+def note_timeout(key: str) -> None:
+    """A request to *key* timed out: back its timeout off (RttModel.missed).
+    A device with no model yet already gets the conservative default."""
+    with _RTT_GUARD:
+        model = _RTT.get(key)
+    if model is not None:
+        model.missed()
 
 
 def timeout_for(key: str, fallback: float = 1.5) -> float:

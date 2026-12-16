@@ -369,6 +369,9 @@ def _missed(key: str, count: int = 1) -> None:
     with _LIVENESS_GUARD:
         entry = _LIVENESS.setdefault(key, {"misses": 0, "heard": 0.0})
         entry["misses"] += max(1, count)
+    # The next request waits longer: a timeout may only mean the device has
+    # slowed down past a timeout learned when it was fast.
+    inv.note_timeout(key)
 
 
 def liveness_mark(key: str) -> tuple:
