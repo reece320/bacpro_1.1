@@ -126,6 +126,7 @@
 
   const state = {
     binaryText: {},          // "device/type:instance" -> {active, inactive}
+    noPriorityArray: {},     // "device/type:instance" -> true: value object, writes are direct
     iface: "",               // local adapter IP to bind the Who-Is socket to
     transport: "ip",
     devices: [],
@@ -1894,7 +1895,7 @@ async function loadDevice(refresh) {
       if (state.filter === "alarm" && o.status !== "Alarm") return false;
       if (state.filter === "fault" && o.status !== "Fault") return false;
       if (state.filter === "override" && o.status !== "Overridden") return false;
-      if (state.filter === "commandable" && !COMMANDABLE.has(o.type)) return false;
+      if (state.filter === "commandable" && (!COMMANDABLE.has(o.type) || o.commandable === false)) return false;
       if (["analog", "binary", "multistate"].includes(state.filter) &&
           pointGroup(o.type) !== state.filter) return false;
       if (!term) return true;
@@ -2016,7 +2017,7 @@ async function loadDevice(refresh) {
       `<td class="inst">${esc(o.instance)}</td>` +
       `<td><div class="point-name"><span>${esc(o.name)}</span>` +
       (o.written
-        ? `<span class="written-badge" title="Written by bacpro${o.written.priority ? " at priority " + esc(o.written.priority) : ""}${o.written.time ? " at " + esc(o.written.time) : ""}">` +
+        ? `<span class="written-badge" title="Written by bacpro${o.written.direct ? " directly (no priority array)" : o.written.priority ? " at priority " + esc(o.written.priority) : ""}${o.written.time ? " at " + esc(o.written.time) : ""}">` +
           `<svg class="ico"><use href="#i-pencil"></use></svg>WRITTEN</span>`
         : "") +
       `</div>` +
@@ -2530,6 +2531,16 @@ async function loadDevice(refresh) {
       });
       const data = await api("/api/priority?" + params.toString());
       state.priority = data.priority_array || null;
+      if (data.commandable === false) {
+        state.noPriorityArray[pointKey(o)] = true;
+        o.commandable = false;
+        // The drawer was built with a priority array and a Relinquish button:
+        // rebuild it as a direct-write panel (typed values are kept).
+        if (state.point && state.point.type === o.type &&
+            state.point.instance === o.instance && $("#prioTable")) {
+          renderDrawer();
+        }
+      }
       // The controller's own words for a binary point (Occupied/Unoccupied,
       // Open/Closed), when it defines them.  Kept by point, not on the row
       // object: the live poll replaces the rows every few seconds.
@@ -2585,6 +2596,7 @@ async function loadDevice(refresh) {
         }
       : null;
     const commandable = COMMANDABLE.has(o.type);
+    const direct = isDirectWrite(o);
     const activeSlot = state.priority
       ? state.priority.findIndex((v) => v !== null && v !== undefined)
       : -1;
@@ -2629,12 +2641,15 @@ async function loadDevice(refresh) {
       `<dt>Instance</dt><dd>${esc(o.instance)}</dd>` +
       `<dt>Status flags</dt><dd>${esc(flagText)}</dd>` +
       `<dt>Units</dt><dd>${esc(o.units || "—")}</dd>` +
-      `<dt>Commandable</dt><dd>${commandable ? "Yes" : "No"}</dd>` +
+      `<dt>Commandable</dt><dd>${direct ? "No priority array: writes are direct"
+                                         : commandable ? "Yes" : "No"}</dd>` +
       `<dt>Raw value</dt><dd>${esc(rawValue(o.present_value))}</dd>` +
       "</dl>";
     body.appendChild(kv);
 
-    if (commandable) {
+    if (direct) {
+      body.appendChild(buildCommandPanel(o, -1));
+    } else if (commandable) {
       const prio = el("div", "drawer-section");
       prio.innerHTML = "<h4>Priority array</h4>";
       const table = el("table", "prio-table");
@@ -2764,6 +2779,15 @@ async function loadDevice(refresh) {
     return `${state.selected ? state.selected.instance : ""}/${o.type}:${o.instance}`;
   }
 
+  // An Analog, Binary or Multi-state Value without a Priority_Array: a write
+  // replaces its value directly, ignores any priority and cannot be
+  // relinquished.  The server learns it from the device and refuses a
+  // priority write or a relinquish until the operator confirms a direct write.
+  function isDirectWrite(o) {
+    return COMMANDABLE.has(o.type) &&
+      (state.noPriorityArray[pointKey(o)] === true || o.commandable === false);
+  }
+
   function binaryTexts(o) {
     return state.binaryText[pointKey(o)] || { active: "", inactive: "" };
   }
@@ -2819,6 +2843,19 @@ async function loadDevice(refresh) {
         `<input id="cmdValue" type="number" step="any" value="${esc(current)}" placeholder="value">`;
     }
 
+    if (isDirectWrite(o)) {
+      section.querySelector("h4").textContent = "Command (direct write)";
+      form.innerHTML =
+        `<div class="row"><label>Value${valueControl}</label></div>` +
+        '<div class="command-actions">' +
+        `<button class="btn primary" id="cmdWrite">${icon("bolt")} Write</button></div>` +
+        '<div class="confirm-slot" data-confirm-slot="cmd"></div>' +
+        '<div class="cmd-hold" id="cmdHold" hidden>Holding your entered value — live ' +
+        'polling will not overwrite it. <button class="link-btn" id="cmdReset">use live value</button></div>' +
+        '<div class="warn-note" id="directNote">This point has no priority array. A write ' +
+        "replaces its value directly and the device keeps it until someone writes " +
+        "another value: there is no priority and nothing to relinquish.</div>";
+    } else {
     form.innerHTML =
       `<div class="row"><label>Value${valueControl}</label>` +
       `<label>Priority<select id="cmdPriority">` +
@@ -2842,10 +2879,12 @@ async function loadDevice(refresh) {
       "operator level; 1–2 override safety logic; 6 is reserved for the device. " +
       "Relinquish writes NULL to release the slot and return the point to automatic " +
       "control. bacpro only ever releases priorities it wrote itself.</div>";
+    }
     section.appendChild(form);
 
     form.querySelector("#cmdWrite").addEventListener("click", () => submitWrite(o, false));
-    form.querySelector("#cmdRelinquish").addEventListener("click", () => submitWrite(o, true));
+    const relinquishBtn = form.querySelector("#cmdRelinquish");
+    if (relinquishBtn) relinquishBtn.addEventListener("click", () => submitWrite(o, true));
 
     // Any edit marks the field as operator-owned so polling leaves it alone.
     const valueInput = form.querySelector("#cmdValue");
@@ -2979,7 +3018,12 @@ async function loadDevice(refresh) {
   }
 
   async function submitWriteOnce(o, relinquish) {
-    const priority = Number($("#cmdPriority").value);
+    const direct = isDirectWrite(o);
+    if (direct && relinquish) {
+      toast("This point has no priority array: there is nothing to relinquish", "error");
+      return;
+    }
+    const priority = direct ? null : Number($("#cmdPriority").value);
     let value = null;
     if (!relinquish) {
       const raw = $("#cmdValue").value;
@@ -3036,10 +3080,16 @@ async function loadDevice(refresh) {
       // ("Inactive (Stop)"), and "Inactive (Stop) (false)" reads as a typo.
       const valueText = `${shown}${same ? "" : ` \u00b7 ${value}`}`;
       confirmed = await askConfirm("cmd", {
-        title: "Confirm write",
+        title: direct ? "Confirm direct write" : "Confirm write",
         rows: rows.concat([["Value", valueText, "strong"],
-                           ["Priority", `${priority}${priority === 8 ? " — operator" : ""}`, "strong"]]),
-        note: "This writes to the live device.",
+                           direct
+                             ? ["Priority", "None — no priority array (direct write)", "strong"]
+                             : ["Priority", `${priority}${priority === 8 ? " — operator" : ""}`, "strong"]]),
+        note: direct
+          ? "This writes to the live device. The point has no priority array: the value " +
+            "replaces the current one and stays until someone writes another. It cannot " +
+            "be relinquished."
+          : "This writes to the live device.",
         confirmLabel: "Write",
         lock,
       });
@@ -3047,7 +3097,7 @@ async function loadDevice(refresh) {
     if (!confirmed) return;
     // ASHRAE 135 Table 19-1: 1-2 are life-safety slots.  Always a second,
     // explicit step, and the server refuses without it.
-    const lifeSafety = priority <= 2;
+    const lifeSafety = !direct && priority <= 2;
     if (lifeSafety && !(await askConfirm("cmd", {
       title: `Priority ${priority} is a life-safety level`,
       tone: "danger",
@@ -3061,7 +3111,8 @@ async function loadDevice(refresh) {
     }))) return;
     const btn = $("#cmdWrite");
     const relBtn = $("#cmdRelinquish");
-    btn.disabled = relBtn.disabled = true;
+    btn.disabled = true;
+    if (relBtn) relBtn.disabled = true;
     const original = btn.innerHTML;
     btn.innerHTML = '<span class="spinner"></span> Writing';
     try {
@@ -3078,6 +3129,7 @@ async function loadDevice(refresh) {
         // that behaviour off in Settings).
         relinquish_all: relinquish && cfg("write_relinquish_all") === true,
         confirm_life_safety: lifeSafety,
+        confirm_no_priority_array: direct,
         point_name: o.name,
         device_name: state.selected.device.name,
         device_instance: state.selected.instance,
@@ -3091,7 +3143,8 @@ async function loadDevice(refresh) {
       toast(
         relinquish
           ? `Relinquished ${o.name}${cleared && cleared.length ? ` (P${cleared.join(", P")})` : " on all priorities"}`
-          : `Wrote ${value} to ${o.name} @ P${priority}`,
+          : direct ? `Wrote ${value} to ${o.name} (direct: no priority array)`
+            : `Wrote ${value} to ${o.name} @ P${priority}`,
         "info"
       );
       // The server says which priorities bacpro now holds on this point
@@ -3116,10 +3169,19 @@ async function loadDevice(refresh) {
       renderMain();
       loadAudit();
     } catch (err) {
+      if (err.body && err.body.no_priority_array) {
+        // The device has no priority array (learnt only now): show the
+        // direct-write panel; nothing was sent.
+        state.noPriorityArray[pointKey(o)] = true;
+        o.commandable = false;
+        state.priority = null;
+        renderDrawer();
+      }
       toast(err.message, "error");
       loadAudit();
     } finally {
-      btn.disabled = relBtn.disabled = false;
+      btn.disabled = false;
+      if (relBtn) relBtn.disabled = false;
       btn.innerHTML = original;
     }
   }

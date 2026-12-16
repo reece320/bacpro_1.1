@@ -2117,7 +2117,9 @@ def read_metadata_batch(address, inst: int, object_ids, with_live: bool = False,
             "name": name or f"{OBJECT_SHORT.get(obj_type, obj_type)}-{obj_instance}",
             "description": description or "",
             "state_text": state_text,
-            "commandable": obj_type in (1, 2, 4, 5, 14, 19),
+            "commandable": PRIORITY_ARRAY_PRESENT.get(
+                _priority_array_key(address, obj_type, obj_instance, device),
+                obj_type in (1, 2, 4, 5, 14, 19)),
         }
         if with_live:
             present = values.get(PROPERTIES["present-value"])
@@ -3772,13 +3774,26 @@ def api_priority():
     device = _device_arg(request.args.get("device"))
     try:
         timeout = max(0.75, inv.timeout_for(_dev_key(address, device), 1.5))
-        values = link_read(address, obj_type, instance,
-                           PROPERTIES["priority-array"], timeout=timeout,
-                           device=device)
+        try:
+            values = link_read(address, obj_type, instance,
+                               PROPERTIES["priority-array"], timeout=timeout,
+                               device=device)
+        except BacnetError as exc:
+            if obj_type in OPTIONAL_COMMANDABLE and \
+                    getattr(exc, "error_code", None) == UNKNOWN_PROPERTY:
+                note_priority_array(address, obj_type, instance, device, False)
+                payload = {"priority_array": None, "commandable": False}
+                if obj_type == 5:
+                    payload.update(binary_texts(address, obj_type, instance, device,
+                                                timeout))
+                return jsonify(payload)
+            raise
+        if obj_type in OPTIONAL_COMMANDABLE:
+            note_priority_array(address, obj_type, instance, device, True)
         if not isinstance(values, list):
             values = []
         values = (values + [None] * 16)[:16]
-        payload = {"priority_array": json_safe(values)}
+        payload = {"priority_array": json_safe(values), "commandable": True}
         if obj_type in (3, 4, 5):
             payload.update(binary_texts(address, obj_type, instance, device, timeout))
         return jsonify(payload)
@@ -3831,6 +3846,56 @@ def binary_texts(address, obj_type, instance, device, timeout) -> dict:
             pass
         BINARY_TEXT[key] = texts
     return dict(BINARY_TEXT[key])
+
+
+# Priority_Array is optional on Analog, Binary and Multi-state Value objects
+# and always there on the Output objects (clause not verified; bacpypes3's
+# value objects have none).  Without one a write ignores the priority and
+# replaces the value for good, and a NULL "relinquish" is refused, so the
+# console must not call such a point commandable.  Learnt once per point,
+# from /api/priority or a read before the first write.
+OPTIONAL_COMMANDABLE = (2, 5, 19)
+PRIORITY_ARRAY_PRESENT: dict = {}     # (dev key, type, instance) -> bool
+UNKNOWN_PROPERTY = 32                 # BACnetErrorCode unknown-property
+
+
+def _priority_array_key(address, obj_type, instance, device):
+    return (_dev_key(address, device), obj_type, instance)
+
+
+def note_priority_array(address, obj_type, instance, device, present: bool) -> None:
+    PRIORITY_ARRAY_PRESENT[_priority_array_key(address, obj_type, instance, device)] = present
+    try:
+        kind, addr = resolve_address(address)
+    except (TypeError, ValueError):
+        return
+    cached = CACHE.get(f"{kind}:{addr}/{device if device is not None else 0}")
+    for o in (cached or {}).get("objects", []):
+        if o["type"] == obj_type and o["instance"] == instance:
+            o["commandable"] = present
+
+
+def has_priority_array(address, obj_type, instance, device):
+    """True or False for a value object once known; None if the device would
+    not say (no answer, or an error other than unknown-property)."""
+    if obj_type not in OPTIONAL_COMMANDABLE:
+        return obj_type in (1, 4, 14)
+    key = _priority_array_key(address, obj_type, instance, device)
+    if key in PRIORITY_ARRAY_PRESENT:
+        return PRIORITY_ARRAY_PRESENT[key]
+    timeout = max(0.75, inv.timeout_for(_dev_key(address, device), 1.5))
+    try:
+        link_read(address, obj_type, instance, PROPERTIES["priority-array"],
+                  timeout=timeout, device=device)
+    except BacnetError as exc:
+        if getattr(exc, "error_code", None) == UNKNOWN_PROPERTY:
+            note_priority_array(address, obj_type, instance, device, False)
+            return False
+        return None
+    except Exception:  # noqa: BLE001 - no answer: decide nothing, write as before
+        return None
+    note_priority_array(address, obj_type, instance, device, True)
+    return True
 
 
 @app.route("/api/write", methods=["POST"])
@@ -3929,6 +3994,27 @@ def api_write():
                                          f"{ip_addr[0]}:{ip_addr[1]} (a router). "
                                          "Name the target with device_instance."}), 400
 
+    direct = False
+    if prop == PROPERTIES["present-value"] and obj_type in OPTIONAL_COMMANDABLE \
+            and has_priority_array(address, obj_type, instance, device) is False:
+        if relinquish:
+            return jsonify({"error": "This point has no priority array, so there is "
+                                     "nothing to relinquish: the device keeps the last "
+                                     "value written. Nothing was sent. Write the value "
+                                     "it should have instead.",
+                            "no_priority_array": True}), 409
+        if body.get("confirm_no_priority_array") is not True:
+            return jsonify({"error": "This point has no priority array: the device "
+                                     "ignores the priority, replaces the value directly "
+                                     "and keeps it until someone writes another; it "
+                                     "cannot be relinquished. Nothing was written. "
+                                     "Resend with confirm_no_priority_array: true to "
+                                     "write it anyway.",
+                            "no_priority_array": True}), 409
+        # There is no slot to name: send the write without a priority, and
+        # never record one as held.
+        direct, priority, owned = True, None, set()
+
     started = time.time()
     entry = {
         "time": time.strftime("%H:%M:%S"),
@@ -3944,6 +4030,8 @@ def api_write():
         "elapsed_ms": None,
         "error": None,
     }
+    if direct:
+        entry["direct"] = True
     try:
         if relinquish:
             cleared, failures = [], []
@@ -3990,6 +4078,8 @@ def api_write():
             "value": json_safe(value),
             "time": entry["time"],
         }
+        if direct:
+            WRITTEN[wkey]["direct"] = True
 
     # Return the new value so the UI can update without waiting for a poll.
     # One ReadPropertyMultiple carries both properties, so this costs a single

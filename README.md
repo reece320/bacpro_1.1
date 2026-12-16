@@ -1178,8 +1178,19 @@ value** link discards your pending entry and re-syncs immediately.
 
 | Object type | Writable in bacpro |
 |---|---|
-| AO, AV, BO, BV, MSO, MSV | Yes — commandable |
+| AO, BO, MSO | Yes — commandable (always have a priority array) |
+| AV, BV, MSV with a priority array | Yes — commandable |
+| AV, BV, MSV without a priority array | Yes — **direct write** (see below) |
 | AI, BI, MSI | No — inputs are read-only; the device returns *write access denied* |
+
+A priority array is optional on Analog, Binary and Multi-state Value objects. Where a
+controller has none, a write ignores the priority, replaces the value outright and stays
+until someone writes another value; there is nothing to relinquish. bacpro reads the
+point's priority array once before the first write. Where there is none, the drawer
+offers a **direct write** with no priority and no Relinquish button, and the confirmation
+says the value cannot be relinquished. The API refuses such a write with HTTP 409
+(`no_priority_array: true`) until it is resent with `confirm_no_priority_array: true`,
+then sends it without a priority; it refuses a relinquish before anything is sent.
 | Device object | Read-only properties only |
 
 bacpro surfaces the device's own error, decoded with the ASHRAE 135 enumerations — for
@@ -1555,9 +1566,9 @@ unaffected; a web page open in the same browser cannot drive a scan or a write.
 | POST | `/api/scan/start` | Two-phase scan job, JSON body (same fields); poll `/api/scan/status?id=` |
 | GET | `/api/device` | Full object inventory for one device |
 | GET | `/api/read` | Read one property |
-| GET | `/api/priority` | Read a point's 16-slot priority array |
+| GET | `/api/priority` | Read a point's 16-slot priority array (`commandable: false`, no array, for a value object that has none) |
 | GET | `/api/binary_texts` | Active_Text / Inactive_Text of a binary object (BI, BO, BV) |
-| POST | `/api/write` | WriteProperty with priority / relinquish |
+| POST | `/api/write` | WriteProperty with priority / relinquish (409 `no_priority_array` until `confirm_no_priority_array: true` on a value object without a priority array) |
 | GET | `/api/audit` | Command log |
 | GET | `/api/mstp/ports` | Enumerate serial ports, with the converter each one is (`refresh=1` re-reads USB driver problems) |
 | POST | `/api/mstp/connect` | Open the RS-485 link (`port`, `baud` or `auto`, `mac` or `auto`, `max_master`, `max_info_frames`, `direction`, `join_wait`) |
