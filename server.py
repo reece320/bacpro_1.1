@@ -4303,6 +4303,37 @@ def disconnect_mstp():
     MSTP.update({"transport": None, "client": None, "connected": False})
 
 
+def shutdown() -> None:
+    """Leave the building cleanly when bacpro exits (friendly-bohr 6741c55).
+
+    Unregisters from a BBMD (left registered, it keeps forwarding its
+    subnet's broadcasts to this PC for the TTL plus grace), stops the MS/TP
+    node so the token stops being passed to it, and closes any Modbus link
+    so the serial port is free for the next program.  Every step is
+    best-effort and bounded: exiting must never hang on a device that does
+    not answer, or on an MS/TP request that holds the line.
+    """
+    log = logging.getLogger("bacpro")
+    try:
+        ip_client.stop_foreign_registration(unregister=True)
+    except Exception as exc:  # noqa: BLE001
+        log.warning("shutdown: BBMD unregister failed: %s", exc)
+    if MSTP_LOCK.acquire(timeout=5.0):
+        try:
+            disconnect_mstp()
+        except Exception as exc:  # noqa: BLE001
+            log.warning("shutdown: MS/TP stop failed: %s", exc)
+        finally:
+            MSTP_LOCK.release()
+    else:
+        log.warning("shutdown: MS/TP busy for 5 s; leaving the port to the OS")
+    try:
+        from modbus import api as modbus_api
+        modbus_api._disconnect()
+    except Exception as exc:  # noqa: BLE001
+        log.warning("shutdown: Modbus close failed: %s", exc)
+
+
 def mstp_summary() -> dict:
     transport = MSTP.get("transport")
     status = transport.status() if transport else None

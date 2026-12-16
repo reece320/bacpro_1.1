@@ -307,6 +307,42 @@ def start_server(port: int):
     return httpd, thread
 
 
+def _stop_on_signals() -> None:
+    """Treat a terminate request like Ctrl+C, so bacpro shuts down cleanly
+    (friendly-bohr 6741c55).
+
+    ``kill`` or a service manager sends SIGTERM; Ctrl+Break on a Windows
+    console sends SIGBREAK.  Unhandled, the process died at once (exit -15),
+    leaving a BBMD forwarding broadcasts to this PC and the serial port open.
+    """
+    import signal
+
+    def stop(_signum, _frame):
+        raise KeyboardInterrupt
+
+    for name in ("SIGTERM", "SIGBREAK"):
+        sig = getattr(signal, name, None)
+        if sig is None:
+            continue
+        try:
+            signal.signal(sig, stop)
+        except (ValueError, OSError):   # not the main thread, or unsupported
+            pass
+
+
+def _close(httpd) -> None:
+    """Stop serving, then let the building go: BBMD, MS/TP, Modbus."""
+    try:
+        httpd.shutdown()
+    except Exception:  # noqa: BLE001
+        pass
+    try:
+        from server import shutdown
+        shutdown()
+    except Exception as exc:  # noqa: BLE001
+        log.warning("clean shutdown incomplete: %s", exc)
+
+
 def main() -> int:
     parser = argparse.ArgumentParser(
         prog=APP_NAME, description="bacpro BACnet / Modbus commissioning console")
@@ -365,19 +401,23 @@ def main() -> int:
 
     try:
         httpd, thread = start_server(args.port)
-    except Exception as exc:  # noqa: BLE001
-        log.exception("could not start the local service")
-        if sys.platform.startswith("win"):
-            try:
-                import ctypes
-                ctypes.windll.user32.MessageBoxW(
-                    None,
-                    f"bacpro could not start its local service on port {args.port}.\n\n"
-                    f"{exc}\n\nAnother program may be using that port. Details:\n{LOG_PATH}",
-                    "bacpro", 0x10)
-            except Exception:
-                pass
+    except (Exception, SystemExit) as exc:  # noqa: BLE001
+        # werkzeug answers a port it cannot bind with sys.exit(1) after
+        # printing to stderr, which the windowed build does not have: without
+        # catching SystemExit bacpro vanished with nothing in its log.
+        trace = not isinstance(exc, SystemExit)
+        if not trace:
+            exc = OSError(f"TCP port {args.port} could not be opened (in use or reserved)")
+        log.error("could not start the local service: %s. Another program may be "
+                  "using the port: start bacpro with --port %s", exc, args.port + 1,
+                  exc_info=trace)
+        if not (args.no_browser or args.headless):   # a console run has the log
+            _message_box(f"bacpro could not start its local service on port {args.port}."
+                         f"\n\n{exc}\n\nAnother program may be using that port: start "
+                         f"bacpro with --port {args.port + 1}. Details:\n{LOG_PATH}", 0x10)
         return 1
+
+    _stop_on_signals()
 
     if not wait_for_server(HOST, args.port):
         log.error("service did not answer on %s", url)
@@ -391,42 +431,47 @@ def main() -> int:
                 time.sleep(0.5)
         except KeyboardInterrupt:
             pass
-        httpd.shutdown()
+        _close(httpd)
         log.info("stopped")
         return 0
 
     window = open_window(url)
     exit_reason = "window closed"
 
-    if args.keep_alive:
-        exit_reason = "Ctrl+C"
-        try:
+    try:
+        if args.keep_alive:
+            exit_reason = "Ctrl+C"
             while thread.is_alive():
                 time.sleep(0.5)
-        except KeyboardInterrupt:
-            pass
-    elif window is not None:
-        # The window process is ours alone: its exit means the user closed the app.
-        while window.poll() is None:
-            time.sleep(0.4)
-        log.info("app window closed (exit code %s)", window.returncode)
-    else:
-        # No trackable window: fall back to the page heartbeat.
-        from server import last_seen
-        started = time.time()
-        while thread.is_alive():
-            time.sleep(0.5)
-            beat = last_seen()
-            if beat:
-                if time.time() - beat > args.idle_timeout:
-                    exit_reason = "page closed"
+        elif window is not None:
+            # The window process is ours alone: its exit means the user closed the app.
+            while window.poll() is None:
+                time.sleep(0.4)
+            log.info("app window closed (exit code %s)", window.returncode)
+        else:
+            # No trackable window: fall back to the page heartbeat.
+            from server import last_seen
+            started = time.time()
+            while thread.is_alive():
+                time.sleep(0.5)
+                beat = last_seen()
+                if beat:
+                    if time.time() - beat > args.idle_timeout:
+                        exit_reason = "page closed"
+                        break
+                elif time.time() - started > args.idle_timeout:
+                    exit_reason = "no page connected"
                     break
-            elif time.time() - started > args.idle_timeout:
-                exit_reason = "no page connected"
-                break
+    except KeyboardInterrupt:
+        exit_reason = "stopped" if args.keep_alive else "stop requested"
+        if window is not None and window.poll() is None:
+            try:
+                window.terminate()   # do not leave an orphaned app window
+            except OSError:
+                pass
 
     log.info("shutting down (%s)", exit_reason)
-    httpd.shutdown()
+    _close(httpd)
     return 0
 
 
