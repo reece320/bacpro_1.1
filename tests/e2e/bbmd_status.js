@@ -31,16 +31,25 @@ const stub = { foreign: null, deleted: null };
       body: JSON.stringify({ ok: true, foreign: null, deleted: stub.deleted }) });
   });
   const statusText = () => page.textContent("#main .mod-card .mod-status");
-  const open = async () => {
+  // The Network view renders the last known status first and then fetches a
+  // fresh one: wait (up to 5 s) for the stubbed answer to show before
+  // reading, else the read races the fetch.  A mismatch still fails below.
+  const open = async (expect) => {
     await page.click('.rail-btn[data-view="network"]');
     await page.waitForSelector("#bbmdBtn", { timeout: 10000 });
+    if (expect) {
+      await page.waitForFunction(
+        (src) => new RegExp(src).test(
+          (document.querySelector("#main .mod-card .mod-status") || {}).textContent || ""),
+        expect.source, { timeout: 5000 }).catch(() => {});
+    }
   };
 
   try {
     await page.goto(base + "/");
     stub.foreign = { bbmd: "10.9.9.9:47808", ttl: 300, age: 400, renewed_age: 12,
                      renewals: 2, expires_in: 318, ok: true, last_error: null };
-    await open();
+    await open(/renewed 12 s ago/);
     let text = await statusText();
     check("a healthy registration says when it was last renewed",
       /Registered with 10\.9\.9\.9:47808/.test(text) && /renewed 12 s ago/.test(text), text);
@@ -51,7 +60,7 @@ const stub = { foreign: null, deleted: null };
                      renewals: 2, expires_in: 20.4, ok: false,
                      last_error: "No BVLC reply " + HOSTILE };
     await page.click('.rail-btn[data-view="devices"]').catch(() => {});
-    await open();
+    await open(/failing/);
     text = await statusText();
     check("a failing renewal is shown with the BBMD's last answer",
       /Renewal with 10\.9\.9\.9:47808 failing/.test(text) && text.includes("No BVLC reply <img"), text);
@@ -70,7 +79,7 @@ const stub = { foreign: null, deleted: null };
                      expires_in: 329, ok: true, last_error: null };
     stub.deleted = { ok: true, message: "Successful completion", address: "10.0.0.5:51000" };
     await page.click('.rail-btn[data-view="devices"]').catch(() => {});
-    await open();
+    await open(/renewed 1 s ago/);
     await page.click("#bbmdBtn");
     await page.waitForFunction(() => /removed from the BBMD/.test(document.body.textContent),
       null, { timeout: 10000 });
