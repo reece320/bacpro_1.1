@@ -3975,8 +3975,8 @@ async function loadDevice(refresh) {
     {
       id: "polling",
       title: "Polling",
-      note: "How often the open device is re-read. The interval grows with the "
-        + "object count.",
+      note: "How often the open device is re-read. The interval stretches "
+        + "automatically for large or slow devices so polling never keeps one busy.",
       fields: [
         { key: "poll_ms", label: "Refresh interval", type: "number", scale: 1000,
           min: 1, max: 60, step: 1, unit: "s" },
@@ -4892,7 +4892,12 @@ async function loadDevice(refresh) {
       const count = (state.data && state.data.objects)
         ? state.data.objects.length : 0;
       const base = (state.settings && state.settings.poll_ms) || POLL_MS;
-      return Math.min(30000, base + Math.floor(count / 250) * 1000);
+      const bySize = base + Math.floor(count / 250) * 1000;
+      // Duty-cycle cap: wait at least four sweep-times between sweeps, so a
+      // slow device (an MS/TP trunk behind a router, an old controller) is
+      // never kept more than ~20% busy by polling, whatever the interval.
+      const sweep = (state.data && state.data.stats && state.data.stats.sweep_ms) || 0;
+      return Math.min(60000, Math.max(bySize, sweep * 4));
     };
     const poll = () => {
       // Never stack polls.  A device with thousands of objects can take longer

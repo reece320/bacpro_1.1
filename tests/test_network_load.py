@@ -69,3 +69,16 @@ def test_router_limit_follows_the_setting(server):
         assert client._limits() == expected
     settings.update(net_pace="balanced")
 
+
+def test_a_poll_reports_how_long_its_sweep_took(server, bsim_factory):
+    """The console stretches its poll interval to four sweep-times (app.js
+    pollDelay), so the server must say how long a value sweep took."""
+    import time
+    sim = bsim_factory(latency=0.02)
+    addr = ("127.0.0.1", sim.port)
+    first = server.load_device(addr, 1001, refresh=True)
+    assert first["stats"]["sweep_ms"] is None          # a walk, not a sweep
+    time.sleep(2.1)                                    # past the reuse window
+    polled = server.load_device(addr, 1001, refresh=False)
+    assert isinstance(polled["stats"]["sweep_ms"], int)
+    assert polled["stats"]["sweep_ms"] >= 20

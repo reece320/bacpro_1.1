@@ -2230,6 +2230,10 @@ def load_device(address, inst: int, refresh: bool = False,
     # unplugged).  The sweep gave up after one probe and every row keeps its
     # last value, so the console can say so instead of hanging for minutes.
     stale = False
+    # How long a full value sweep took.  The console waits at least four
+    # sweep-times between polls, so polling never keeps a slow device (an
+    # MS/TP trunk behind a router, an old controller) more than ~20% busy.
+    sweep_ms = None
     if walked_now and has_live:
         live_objects = [dict(o) for o in meta["objects"]]
     elif not refresh and time.time() - meta.get("loaded_at", 0) <= fresh_window and has_live:
@@ -2253,7 +2257,9 @@ def load_device(address, inst: int, refresh: bool = False,
             meta["loaded_at"] = time.time()
     else:
         mark = liveness_mark(key)
+        sweep_started = time.time()
         live_objects = read_live_batch(address, meta["objects"], device=inst)
+        sweep_ms = round((time.time() - sweep_started) * 1000)
         stale = device_silent(key) or silent_since(key, mark)
         # Keep the cache in step with what the operator is now looking at, so
         # the next poll shows the refreshed values instead of the pre-refresh
@@ -2285,6 +2291,7 @@ def load_device(address, inst: int, refresh: bool = False,
             "truncated": meta.get("truncated", False),
             "skipped_types": meta.get("skipped_types", 0),
             "stale": stale,
+            "sweep_ms": sweep_ms,
         },
     }
 
