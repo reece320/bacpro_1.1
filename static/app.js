@@ -645,6 +645,18 @@
         if (state.view === "devices" && !state.selected) {
           renderMain();
         }
+        // One automatic second chance for controllers that missed the scan.
+        // A busy trunk or a controller mid-reboot usually answers a few
+        // seconds later; this saves the operator pressing Retry.  It runs
+        // after the scan has finished, so it never delays results.
+        const missed = retryable().filter((d) => d.status !== "silent").length;
+        if (!payload.cancelled && payload.phase !== "failed" && missed &&
+            missed <= 50 && state.autoRetriedScan !== id) {
+          state.autoRetriedScan = id;
+          setTimeout(() => {
+            if (state.scan && state.scan.id === id) retryUnreadable(null, { auto: true });
+          }, 1500);
+        }
       }
     } catch (err) {
       if (state.scanTimer) clearInterval(state.scanTimer);
@@ -963,7 +975,10 @@ async function diagnoseDevice() {
   out.innerHTML = '<p class="diag-note">Trying every route to ' +
     esc(device.address) + "\u2026</p>";
   try {
-    const url = "/api/diagnose?address=" + encodeURIComponent(device.address) +
+    // The port it answered from: a controller on 47809 (or behind NAT) was
+    // diagnosed on 47808, where nothing answers.
+    const url = "/api/diagnose?address=" +
+      encodeURIComponent(`${device.address}:${device.port || 47808}`) +
       "&instance=" + encodeURIComponent(device.instance);
     const res = await fetch(url);
     const data = await res.json();
@@ -988,9 +1003,16 @@ async function diagnoseDevice() {
       "</tr></thead><tbody>" + rows + "</tbody></table></div>" +
       (data.working
         ? '<p class="diag-note ok">Working route: <b>' + esc(data.working) +
-          "</b>. bacpro will use this from now on.</p>"
+          "</b>. bacpro will use this from now on \u2014 loading the controller\u2026</p>"
         : '<p class="diag-note bad">No route answered. ' +
           esc(diagAdvice(data)) + "</p>");
+    if (data.working && state.selected === sel) {
+      // It answers: load it now instead of leaving the operator on a "Could
+      // not load device" page with a working route in front of them.
+      setTimeout(() => {
+        if (state.selected === sel) loadDevice(true);
+      }, 600);
+    }
   } catch (err) {
     out.innerHTML = '<p class="diag-note bad">' + esc(err.message) + "</p>";
   }
@@ -1049,6 +1071,18 @@ async function loadDevice(refresh) {
         toast(`${deviceName} is answering again`, "ok", 2000);
       }
       state.deviceStale = stale;
+      const dev = state.selected.device;
+      if (!stale && dev && ["unreadable", "refused", "silent"].includes(dev.status)) {
+        // It answered, so it is no longer "unreadable": bring the scan row up
+        // to date so the summary, the sidebar and the Retry count agree with
+        // what is on screen, then read its Device object for the real name
+        // and model the scan could not get.
+        dev.status = "identified";
+        dev.detail = null;
+        syncScanCounts();
+        renderDevices();
+        refreshDeviceRow(dev);
+      }
       if (!stale) {
         recordHistory(data.objects || []);
         state.lastUpdated = new Date();
@@ -1459,6 +1493,83 @@ async function loadDevice(refresh) {
     );
   }
 
+  // Controllers worth asking again: they answered Who-Is (or were known from
+  // an earlier scan) but their Device object could not be read.
+  // (vigilant-pasteur 12256f8, 12ef110.)
+  function retryable() {
+    return state.devices.filter((d) =>
+      ["unreadable", "refused", "silent"].includes(d.status));
+  }
+
+  async function retryUnreadable(button, options) {
+    const auto = !!(options && options.auto);
+    if (state.retrying) return;
+    // The automatic pass only re-asks controllers that answered Who-Is in this
+    // scan; "silent" ones (known from an earlier scan) wait for the button.
+    const targets = retryable().filter((d) => !auto || d.status !== "silent");
+    if (!targets.length) return;
+    state.retrying = true;
+    button = button || $("#sumRetry");
+    if (button) {
+      button.disabled = true;
+      button.innerHTML = `${icon("refresh")} Retrying ${targets.length}\u2026`;
+    }
+    toast(`${auto ? "Automatically reading" : "Reading"} ${targets.length} ` +
+      `unreadable controller${targets.length === 1 ? "" : "s"} again\u2026`,
+      "info", 2000);
+    try {
+      const data = await postJson("/api/devices/recheck", { devices: targets });
+      (data.devices || []).forEach((row) => {
+        const index = state.devices.findIndex((d) =>
+          String(d.instance) === String(row.instance) && d.address === row.address &&
+          String(d.port || "") === String(row.port || ""));
+        if (index >= 0) state.devices[index] = Object.assign({}, state.devices[index], row);
+      });
+      const left = data.asked - data.recovered;
+      toast(data.recovered
+        ? `${data.recovered} of ${data.asked} now readable` +
+          (left ? ` \u2014 ${left} still not answering` : "")
+        : `Still no answer from ${data.asked} controller${data.asked === 1 ? "" : "s"}. ` +
+          "Open one and press Diagnose to see which route fails.",
+        data.recovered ? "info" : "error");
+    } catch (err) {
+      toast(`Retry failed: ${err.message}`, "error");
+    } finally {
+      state.retrying = false;
+    }
+    syncScanCounts();
+    renderDevices();
+    if (state.view === "devices" && !state.selected) renderMain();
+  }
+
+  // One controller's Device object, read again for its scan row (name, model,
+  // vendor, firmware) after it answered a load the scan had missed.
+  async function refreshDeviceRow(dev) {
+    try {
+      const data = await postJson("/api/devices/recheck", { devices: [dev] });
+      const row = (data.devices || [])[0];
+      if (!row || row.status !== "identified") return;
+      Object.assign(dev, row);
+      renderDevices();
+      if (state.view === "devices" && !state.selected) renderMain();
+      const crumb = document.querySelector(".breadcrumb b");
+      if (crumb && state.selected && state.selected.device === dev) crumb.textContent = dev.name;
+    } catch (err) {
+      // The points are on screen already; the row keeps what the scan had.
+    }
+  }
+
+  // Keep the sidebar's found / read / timeouts counters in step with the rows.
+  function syncScanCounts() {
+    if (!state.scan) return;
+    const counts = Object.assign({}, state.scan.counts || {});
+    ["identified", "unreadable", "refused", "conflict", "silent"].forEach((k) => {
+      counts[k] = state.devices.filter((d) => d.status === k).length;
+    });
+    state.scan.counts = counts;
+    renderScanStrip(state.scan);
+  }
+
   function renderSummary() {
     const main = $("#main");
     main.dataset.deviceKey = "";
@@ -1480,6 +1591,10 @@ async function loadDevice(refresh) {
       `<span class="chip">${segs.length} segment${segs.length === 1 ? "" : "s"}</span>` +
       "</div></div>" +
       '<div class="header-actions">' +
+      (retryable().length
+        ? `<button class="btn" id="sumRetry" title="Read these controllers again without a full scan">` +
+          `${icon("refresh")} Retry ${retryable().length} unreadable</button>`
+        : "") +
       `<button class="btn" id="sumScan">${icon("radar")} Scan again</button>` +
       `<button class="btn" id="sumExport">${icon("download")} Export inventory</button>` +
       "</div>";
@@ -1528,6 +1643,8 @@ async function loadDevice(refresh) {
         });
       }
     });
+    const retry = $("#sumRetry");
+    if (retry) retry.addEventListener("click", () => retryUnreadable(retry));
     const scan = $("#sumScan");
     if (scan) scan.addEventListener("click", () => discover());
     const exp = $("#sumExport");
