@@ -243,6 +243,61 @@ floor); counted against Phase 4.
   extra Poll-For-Master between tokens) run on the adopted stack: pass with
   no code change.
 
+* `f6fe15b` friendly-bohr Modbus RTU through USB converters: echo
+  cancellation, link-lost and reopen after unplug, the line finder,
+  /api/modbus/detect, the traffic-log lock; `5b10a8a` its sidebar
+  (converter names, direction, Find line settings).
+* `1f79e22` foreign-device registration: unregister sends
+  Delete-Foreign-Device-Table-Entry, renewal failures are reported with the
+  time left, close() stops the renewal thread, a BBMD change leaves the old
+  FDT (bb27292). `9811ed1` a failed inventory save is logged (bb27292).
+* `8438ac6` bacpro.exe carries a Windows version resource read from VERSION;
+  the CI smoke step checks it. `dbeb03a` the console rail shows the
+  service's version.
+* `40c1f7f` the BBMD card browser test waits for the refreshed status (it
+  raced in 1 of 5 runs).
+* `ecab65d` a terminate request (SIGTERM, Ctrl+Break) shuts down like
+  Ctrl+C: unregister from the BBMD, leave the MS/TP ring, close Modbus,
+  close the app window, exit 0; an unbindable port is logged with a --port
+  hint (6741c55, 248c89b). tests/test_launcher_shutdown.py.
+* `bdc4fb7` a Device ID filter a scan cannot use is refused naming the part;
+  `94f0b23` "Register as a foreign device automatically" registers before a
+  broadcast scan (not before a Device IP scan); `45c4e9d` /api/diagnose
+  gives no "unreachable" detail for a working device; `0b07522` CSV / JSON
+  export is the filtered, sorted table on screen; `990c8b9` the status bar
+  shows the poll interval in use. `0a2b5c3` corrects the branch commit
+  named in three of these (see BRANCH_RECONCILIATION).
+* `d6bb791` the simulator answers a large controller in linear time
+  (20,000-point fixture 36 s to 0.2 s). `75bd27e` simulators on an
+  OS-chosen port never share it: with SO_REUSEADDR set on a port-0 bind,
+  Linux handed two simulators the same port (5, 7 and 4 pairs in three
+  runs of 600); test_scale found 246-249 of 250 devices because of it.
+  bacpro's own client never sets SO_REUSEADDR (client.py), so the product
+  is not affected.
+* `9dd94dc` test_scale.py and `9d5cdcc` test_browser.py (tests/e2e/
+  ui_flow.js, with main's write confirmations) run with the suite;
+  `6e871a4` test_discovery's fleets bind OS-chosen ports.
+* `5a7a171` the live poll is re-armed when another controller is opened:
+  after a 5,000-object controller the poll kept its long interval, so a
+  small controller opened next showed "Updated" 12 s after it went quiet.
+* `3849df1` the launcher idle-timeout test opened the machine's real
+  default browser on Windows (webbrowser keeps os.startfile after $BROWSER)
+  and hung CI for 40 s; guarded_run.py now swaps in a recorder. New check:
+  a page that keeps sending heartbeats keeps a windowless launch alive.
+* `f39db4c` a controller that crosses the silence line during a read's
+  first attempt is not sent the retry (one datagram per source socket).
+  With two adapters an offline poll drops from 21 datagrams to 16 and ends
+  in 2.5 s instead of 3.3 s. The offline-poll limit now counts rounds per
+  source socket, because the total scales with the PC's adapters.
+* `2893111` a unit sweep through a TCP gateway reads 0x0B as absent, 0x0A as
+  a gateway fault, 0x06 as busy (raw MBAP gateway in the test; 248c89b).
+* `ef87a75` tools/smoke_exe.py: CI runs a demo scan, load, write, readback
+  and relinquish on the built exe; tests/test_smoke_tool.py runs it on the
+  source.
+* test_api.py (friendly-bohr's API suite, adapted to main's write rules):
+  111/111.
+* BRANCH_RECONCILIATION.md: friendly-bohr complete.
+
 ### MS/TP interop on audit/v1.10 (bacnet-stack bacserv x4, rs485_hub)
 
 | Variant | 9600 | 19200 | 38400 | 57600 | 76800 | 115200 |
@@ -271,8 +326,30 @@ timing item. Collisions in the plain runs were between bacnet-stack nodes.
 | Linux 49807362368 | dc28988 | test_offline_poll_load: burst of batches (fixed 9b712f1) |
 | Linux 49847780495 | 9b712f1 | pass |
 | Windows 49847774066 | 9b712f1 | test_offline_poll_load: 31 requests (rp 2, rpm 29), limit 20; timeline added in 2aa0cfa |
+| Linux 49863405369, Windows 49863400308 | 5b10a8a | pass |
+| Linux 49910091843 | 6e871a4 | test_offline_poll_load: 21 requests from 4 source sockets (fixed f39db4c: per-socket limit, no retry once silent) |
+| Windows 49910088653 | 6e871a4 | test_launcher_shutdown idle timeout hung 40 s: the runner's own browser was opened (fixed 3849df1) |
 
 ## Findings not yet fixed
+
+* Every attempt of a read walks the source ladder: one datagram per source
+  socket (this adapter's socket, the 47808 receiver, one per other
+  adapter). A laptop with Ethernet, Wi-Fi, a VPN and Hyper-V adapters sends
+  6 or more per attempt to a controller that does not answer, and a
+  socket on an unrelated adapter can never get the reply. Settle with the
+  3c `_send_plan` question (Phase 1b).
+* Modbus write timeouts do not say the write may have been applied (a
+  BACnet write that loses its reply does).
+* The Modbus RTU sweep costs about 0.35 s per absent unit (247 units: 86 s);
+  Phase 4 sweep target is 3 s for TCP.
+* The RTU line finder's pymodbus check is limited to what pymodbus's serial
+  server supports; it probes some bauds a real line may not use (note for
+  SITE_TEST).
+* test_adapters prints a bare SKIP on Windows (platform), not through
+  testenv.skip(required=False).
+* resetSettings uses a native window.confirm (Phase 5).
+* Clause citations in code to verify or mark: "135 12.11.1 / 15.5.1.1.1",
+  "J.5.2.1".
 
 * Modbus TCP scan keeps only the first FC43 chunk when the slave sets More
   Follows (read_device_identification itself follows it). Accuracy gap, not
@@ -307,32 +384,25 @@ timing item. Collisions in the plain runs were between bacnet-stack nodes.
   vectors (bacnet-stack test/bacnet/datalink/crc attributes them to
   "Annex G 2.0"). Sweep in Phase 2; mark "clause not verified".
 * /api/modbus/sim/start accepts any bind host from the request.
-* pyflakes: server.py unused `started`; the `serial` availability import.
-* test_rs485_pty.py (friendly-bohr) is not in the runner yet: its Modbus
-  RTU sections need the RTU port.
+* pyflakes: server.py unused `started`; the `serial` availability import;
+  simulator.py ANALOG_TYPES unused.
 
 ## In progress
 
-* Phase 1a: friendly-bohr Modbus RTU (RtuTransport echo/link-lost/reopen,
-  line finder, /api/modbus/detect, UI), then BBMD unregister and
-  auto-register, clean shutdown, remaining UI fixes and suites.
+* Phase 1a closing: CI on the new head. Every branch commit now has a
+  status in BRANCH_RECONCILIATION.md; the one Pending item is
+  safety-review's Modbus sweep (one probe per unit on a few persistent
+  connections, paced), done with the sweep rework.
 
 ## Next
 
-* vigilant: rest of 89af500 (per-device RTT keys, error-code names,
-  SegmentACK via DNET, second scan pass), 23361b3 vs `_sender_for`, rest
-  of d702117 and 66ae41c (M3, M5, L1-L7), f69482c/25e408f/45f2757 test
-  fixes, da67320 leftovers (inventory saves serialised, portwatch.py,
-  optional signing; WCAG to Phase 5, API table to Phase 7), 4d66549
-  leftovers (CHANGELOG, README, screenshots, requirements-dev).
-* safety-review: Modbus sweep with the pace setting; MS/TP items checked
-  against the adopted stack; UI copy (Phase 5).
-* friendly-bohr: Modbus RTU line finder, BBMD unregister/auto-register,
-  device ID filter validation, clean shutdown, 248c89b suites, spec version
-  resource. (MS/TP stack, RS-485 adapters and tools: done.)
-* 3c open risks: Modbus gateway sweep, RTU echo, Binary Input state texts,
-  Integer / Positive Integer / Large Analog commanding.
-* BRANCH_RECONCILIATION.md: friendly-bohr rows still Pending.
+* Modbus sweep rework (safety-review item; Phase 4 sets the 3 s target).
+* Phase 1b: 3c (`_send_plan` and the source ladder, 250 ms floor,
+  10,000-object load, TEST_REPORT section 4 risks: RTU echo, Binary Input
+  state texts, Integer / Positive Integer / Large Analog commanding).
+  N1-N7 are done (above).
+* Phase 1c: interop suite both ways (bacpypes3, pymodbus), pcap replay
+  against tshark.
 
 ## Decisions
 

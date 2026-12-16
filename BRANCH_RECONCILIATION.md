@@ -157,17 +157,58 @@ Vigilant checks rejected in the spec run (main's version kept):
 
 ## claude/friendly-bohr-lfjsoj (12 commits)
 
+Commit numbers in parentheses after an audit commit's title name the branch
+commit it came from.  Three were named wrongly when committed: `bdc4fb7`
+and `94f0b23` say 248c89b but came from 6741c55, and `dbeb03a`'s version
+check came from bb27292, not 248c89b.  `0a2b5c3` corrects the references in
+code and tests; pushed history was not rewritten.
+
 | Commit | Item | Status | Where / reason |
 |---|---|---|---|
-| 248c89b | Test network guard | Ported | `078d4ed`, `286920b` |
 | 7626353, 3a7cc85, 399ee38 | MS/TP data link, listen before joining, MAC clash, Auto MAC, auto baud | Ported | `f70dbb0` (stack and server), `5d0304c` (console); chosen over main's by the RS-485 hub / bacnet-stack run (numbers in the commit); main's MS/TP tests pass on it, rewritten only where they used removed internals. Kept from main: one send per write and "may have applied" wording, the shared confirmed-request header, MstpError for an oversize frame. Fixed on top: a too-long frame is skipped whole (`3197e35`) |
-| 4133f04, 5d09943 | RS-485 converter identification (NOVUS USB-i485, Carrier/ALC USB Link), Test adapter, RTS, drivers | Ported (MS/TP side) | `f70dbb0`, `5d0304c`; test_adapters.py 85/85. The Modbus RTU side comes with the RTU port |
-| 3a7cc85 | Routed MS/TP devices; Modbus RTU fixes; interop harness | Ported (MS/TP, harness) / Pending (Modbus RTU) | routed MS/TP and tools/rs485_hub.py, tools/interop_mstp.py in `f70dbb0`; test_mstp.py's routed section passes |
-| 5d09943 | Modbus RTU reconnect, Find line settings | Pending | |
+| 4133f04, 5d09943 | RS-485 converter identification (NOVUS USB-i485, Carrier/ALC USB Link), Test adapter, RTS, drivers | Ported | `f70dbb0`, `5d0304c` (MS/TP side; test_adapters.py 85/85); `f6fe15b`, `5b10a8a` (Modbus RTU side) |
+| 3a7cc85 | Routed MS/TP devices; interop harness | Ported | routed MS/TP and tools/rs485_hub.py, tools/interop_mstp.py in `f70dbb0`; test_mstp.py's routed section passes |
+| 3a7cc85, 5d09943 | Modbus RTU: echo cancellation, reconnect after unplug, Find line settings, converter names, direction control | Ported | `f6fe15b` (transport, line finder, detect API), `5b10a8a` (sidebar) |
+| 3a7cc85 | Modbus RTU broadcast (unit 0) | Rejected | main refuses unit 0 (`f502261`, safety-review): a broadcast write is executed by every slave on the line and none answers, so it cannot be confirmed or read back |
 | bbe4b0e | Error-code names to ASHRAE numbering | Already in main | names match bacpypes3 (tests/test_bacnet_audit.py) |
-| bb27292 | BBMD unregister and renewal reporting, Scan again, routed SegmentACK | Pending (Scan again and SegmentACK already in main: N3 `1c7f162`, `_send_segment_ack`) | |
-| 6741c55 | Device ID filter validation, automatic BBMD registration, clean exit | Pending | |
-| 3921439 | Offline-device polls on Windows; slow Modbus units in a sweep | Pending (both addressed on main: `5fe33e9`, `dc28988`; to compare) | |
+| bb27292 | BBMD unregister (Delete-FDT-Entry), renewal failures reported with time left, renewal thread stopped on close, old FDT left on a BBMD change | Ported | `1f79e22`, `4d16950` (test timing) |
+| bb27292 | A failed inventory save stays dirty and is logged | Ported | `9811ed1` |
+| bb27292 | Exe version resource from the version file; version strings tested | Ported | `8438ac6` (resource, CI check), `dbeb03a` (console rail from the service); main's tests/test_version_source.py already covered the version strings |
+| bb27292 | Scan again called an undefined startScan() | Already in main | N3 `1c7f162`; ESLint no-undef in tests/test_js_lint.py |
+| bb27292 | Routed SegmentACK on the request's socket with DNET/DADR | Already in main | D-23, `_send_segment_ack` |
+| bb27292 | requirements-dev.txt, required oracles fail CI | Already in main | requirements-dev.txt, BACPRO_REQUIRE_ORACLES in both workflows |
+| bb27292 | "rows start as probing" flake | Already in main | main's check does not race (no failure in any run of this audit) |
+| bb27292 | README API table | Deferred | Phase 7 (every route documented) |
+| 248c89b | Test network guard | Ported | `078d4ed`, `286920b` |
+| 248c89b | Modbus traffic log lock (32 sweep threads) | Ported | `f6fe15b`; test_modbus.py concurrent-merge check |
+| 248c89b | Escape handled twice | Already in main | `onEscape` handles it once |
+| 248c89b | CSV / JSON export is the filtered, sorted table | Ported | `0b07522` |
+| 248c89b | A foreign program on the HTTP port: say so and exit 1 | Rejected | main moves to the next free port instead and says so (`6fb3103`, vigilant 041569a), covered by tests/test_launcher_port.py |
+| 248c89b | Unbindable port reported with the reason and --port N+1 | Ported | `ecab65d` |
+| 248c89b | /api/diagnose: no "unreachable" detail for a working device | Ported | `45c4e9d` |
+| 248c89b | Simulator indexed point and object-list lookups | Ported | `d6bb791`; and `75bd27e`, found while porting test_scale.py: simulators on port 0 could share a port through SO_REUSEADDR |
+| 248c89b | test_scale.py | Ported | `9dd94dc` (simulators on OS-chosen ports) |
+| 248c89b | test_browser.py, tools/ui_e2e.js | Ported | `9d5cdcc` as test_browser.py and tests/e2e/ui_flow.js, with the write and relinquish confirmations main requires; porting it found `5a7a171` (poll interval not re-armed on a device switch) |
+| 248c89b | test_run.py (launcher) | Ported | `ecab65d` tests/test_launcher_shutdown.py; `3849df1` (the test opened the runner's real default browser on Windows; new heartbeat check) |
+| 248c89b, 6741c55 | test_api.py | Ported | as test_api.py, adapted to main's write rules (the commit lists each change); 111/111 |
+| 248c89b | test_modbus.py gateway exceptions | Ported | `2893111` tests/test_modbus_gateway_sweep.py, against a raw MBAP gateway written in the test |
+| 248c89b | tools/smoke_exe.py; CI smoke-tests the exe | Ported | `ef87a75` (run on the built exe in build-windows.yml; tests/test_smoke_tool.py runs it on the source) |
+| 248c89b | CI runs tests under bash so a failing file fails the job | Already in main | build-windows.yml `defaults: run: shell: bash`, one `python run_tests.py` step |
+| 248c89b | README counts, screenshots | Superseded | Phase 7 README; screenshots in docs/audit/ (Phase 5) |
+| 6741c55 | Device ID filter validation | Ported | `bdc4fb7` |
+| 6741c55 | Automatic foreign-device registration | Ported | `94f0b23`; changed: a Device IP scan does not register (it broadcasts nothing that a BBMD would need to forward) |
+| 6741c55 | SIGTERM/SIGBREAK shut down like Ctrl+C; unregister, leave the MS/TP ring, close Modbus; close the app window | Ported | `ecab65d` |
+| 6741c55 | Status bar shows the real refresh interval | Ported | `990c8b9`, `5a7a171` |
+| 6741c55 | Test fleets below 32768 | Superseded | the ported fleets use OS-chosen ports instead (`6e871a4`, `9dd94dc`, `75bd27e`), so nothing can clash |
+| 6741c55 | Remove the stale top-level client.py | Already in main | `050d93f` (awesome-johnson) |
+| 6741c55 | Remove the stale top-level build-windows.yml | Deferred | Phase 7 dead-file removal (same as vigilant 66ae41c) |
+| 3921439 | A send failure no longer hides a timeout (offline polls on Windows) | Already in main | `5fe33e9`, tests/test_send_failures.py |
+| 3921439 | A Modbus unit answering in more than 250 ms is found by a sweep | Already in main | main's exchange_many waits to the deadline; the branch's 350 ms check passes on audit/v1.10 (units 1-3 found, 1-5 in the traffic log), and tests/test_modbus_conformance.py's 400 ms gateway covers it |
 | 1f5a96c | Temporary Windows diagnostic | Rejected | temporary by its own description |
 | e1486b2 | README test counts | Superseded | Phase 7 README |
-| 248c89b | API, scale, launcher and browser suites | Pending | |
+
+Checks in the branch's tests that main's safety rules deliberately fail
+(main wins): a write at priority 1 without confirm_life_safety; all sixteen
+slots written (priority 6 is refused); a plain relinquish clearing every
+slot (only bacpro's own, and priority 1-2 needs confirmation); the
+command-log count that followed from those.
