@@ -1290,9 +1290,17 @@ def read_many(address, specs, timeout=None, device=None,
             return out
         width = max((len(p) for _, _, p in specs), default=1)
         if len(specs) <= _GOOD_BATCH.get(f"{key}|{width}", 0):
-            # This device has answered a request this size before: it is not
-            # choking on the size, it is not answering.  Single reads would
-            # only multiply the timeouts.
+            # This device has answered a request this size before, so it is
+            # not choking on the size.  Either it is not answering at all, or
+            # it has stopped answering RPM; one plain read tells which.  This
+            # used to return at once, so a controller that stopped answering
+            # RPM (replaced at the same address, a gateway under load) showed
+            # every point with no value although each plain read answered.
+            verdict = _after_silent_rpm(address, specs, key, device, timeout, left())
+            if verdict == "dropped":
+                return _single_reads(address, specs, key, device, deadline, out)
+            if verdict == "silent":
+                _missed(key, 1)
             return out
         if len(specs) > 8:
             # Two timeouts on a wide request can mean the reply did not fit the
@@ -1333,10 +1341,16 @@ def _after_silent_rpm(address, specs, key, device, timeout, remaining):
       was lost, RPM stays on and the caller retries (``None``).  Demoting on
       one silent request switched an RPM-capable controller to single reads
       for the session after one lost datagram;
-    * an answer from a routed controller or an MS/TP one, or from one that has
-      answered RPM before -> ``None``: a slow RPM there is congestion, not a
-      missing service, and RPM is retried as usual (main's strike rule still
-      demotes a device that keeps ignoring it).
+    * an answer from a routed controller or an MS/TP one -> ``None``: a slow
+      RPM there is congestion, not a missing service, and RPM is retried as
+      usual;
+    * a controller that has answered RPM before gets the same one-property
+      RPM.  Answered: congestion, ``None``.  Silent: it has stopped answering
+      RPM (replaced at the same address, or a gateway that drops RPM under
+      load), so this read is served by single reads (``"dropped"``) and the
+      device is no longer trusted for RPM; it is demoted only if it is silent
+      again.  It used to be exempt, so after a cache clear every point loaded
+      with no value although each plain read answered.
     """
     if remaining is not None and remaining < 0.05:
         return None
@@ -1366,7 +1380,7 @@ def _after_silent_rpm(address, specs, key, device, timeout, remaining):
         if not _answered(exc):
             return None       # not sent (no route, link down): decide nothing
     _heard(key)
-    if kind != "ip" or key in RPM_WORKS:
+    if kind != "ip":
         return None
     try:
         routed = device is not None and ip_client.is_routed(addr, device)
@@ -1389,6 +1403,11 @@ def _after_silent_rpm(address, specs, key, device, timeout, remaining):
             RPM_UNSUPPORTED.add(key)
             return "dropped"
         return None
+    if key in RPM_WORKS:
+        # It answered RPM earlier this session.  Read this batch one property
+        # at a time, and trust RPM again only once it answers one (_rpm_ok).
+        RPM_WORKS.discard(key)
+        return "dropped"
     RPM_STRIKES[key] = RPM_STRIKE_LIMIT
     RPM_UNSUPPORTED.add(key)
     return "dropped"
