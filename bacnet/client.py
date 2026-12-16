@@ -1454,12 +1454,18 @@ class BacnetClient:
             # router treats like 255) only made a slow MS/TP or ARCNET
             # controller process every request twice: the first rung got half
             # the time, then the duplicate went out.
+            # The BBMD rung is sent to the BBMD, so it leaves from the socket
+            # that reaches the BBMD, not the one chosen for the device's own
+            # address: on a multi-homed PC those are different adapters, and
+            # Windows cannot send to a loopback BBMD from a LAN socket at all.
+            via_base = self._sender_for(str(via[0])) if via else None
             for sock in (sources if every_source else [base]):
                 if via:
                     # Relayed by a BBMD from a remote network: the BBMD side is
                     # the path that works across NAT; the router's own address
                     # second.
-                    add(sock, tuple(via), dict(routing))
+                    add(via_base if (via_base is not None and not every_source) else sock,
+                        tuple(via), dict(routing))
                 add(sock, (host, port), dict(routing))
             return plan, pinned
 
