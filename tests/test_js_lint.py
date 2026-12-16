@@ -9,6 +9,7 @@ lint step.
 """
 import json
 import os
+import pathlib
 import shutil
 import subprocess
 import tempfile
@@ -24,8 +25,11 @@ def _eslint():
     exe = os.environ.get("BACPRO_ESLINT") or shutil.which("eslint")
     if not exe:
         return None, None
+    npm = shutil.which("npm")        # npm.cmd on Windows: not found without which
+    if not npm:
+        return exe, None
     try:
-        root = subprocess.run(["npm", "root", "-g"], capture_output=True, text=True,
+        root = subprocess.run([npm, "root", "-g"], capture_output=True, text=True,
                               timeout=30).stdout.strip()
     except Exception:  # noqa: BLE001
         return exe, None
@@ -41,7 +45,8 @@ def test_front_end_scripts_have_no_undefined_names():
         config = os.path.join(tmp, "eslint.config.mjs")
         with open(config, "w", encoding="utf-8") as fh:
             fh.write(
-                f'import globals from {json.dumps(globals_path)};\n'
+                # An ES module import takes a URL: a bare C:\\ path fails.
+                f'import globals from {json.dumps(pathlib.Path(globals_path).as_uri())};\n'
                 'export default [{ files: ["**/*.js"], languageOptions: {\n'
                 '  ecmaVersion: 2022, sourceType: "script",\n'
                 '  globals: { ...globals.browser, module: "readonly" } },\n'
