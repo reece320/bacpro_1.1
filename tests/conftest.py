@@ -169,3 +169,17 @@ def scripted():
     yield make
     for stub in made:
         stub.close()
+
+
+def pytest_sessionfinish(session, exitstatus):
+    """Fail the run if any test tried to reach a real network.
+
+    testenv's guard drops every non-loopback packet.  Who-Is broadcasts to
+    47808 are an expected side effect of a scan; anything else is a test
+    that would have talked to the site LAN.
+    """
+    bad = testenv.forbidden()
+    if bad:
+        print(f"\n[testenv] FAIL: traffic other than Who-Is broadcasts tried "
+              f"to leave loopback: {sorted(set(bad))[:5]}")
+        session.exitstatus = 1

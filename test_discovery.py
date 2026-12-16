@@ -293,7 +293,11 @@ def test_socket_layout():
         try:
             sent = True
             try:
-                dev.sendto(iam_frame(4242), ("255.255.255.255", receiver["port"]))
+                # The loopback broadcast, not 255.255.255.255: the limited
+                # broadcast put a fake I-Am for device 4242 on the LAN of
+                # whoever ran the suite.  127.255.255.255 is still a
+                # broadcast to the kernel (EACCES without SO_BROADCAST).
+                dev.sendto(iam_frame(4242), ("127.255.255.255", receiver["port"]))
             except OSError as exc:
                 sent = False
                 detail = str(exc)
