@@ -120,6 +120,10 @@ jobs:
           if ($rule -notmatch "47808") { throw "the firewall rule is not for UDP 47808`n$rule" }
           Write-Host "Executable smoke test passed (firewall rule names $exe)."
 
+      - name: Functional smoke test of the executable (demo scan, load, write, relinquish)
+        shell: pwsh
+        run: python tools/smoke_exe.py dist\bacpro.exe
+
       - name: Build installer
         shell: pwsh
         run: |
