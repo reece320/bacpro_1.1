@@ -85,6 +85,18 @@ app = Flask(__name__, static_folder=STATIC_DIR, static_url_path="")
 _LOOPBACK_NAMES = {"127.0.0.1", "localhost", "::1"}
 
 
+def _loopback_peer(peer) -> bool:
+    """Is the TCP peer this machine?  (An empty peer is a test client.)"""
+    if not peer:
+        return True
+    try:
+        ip = ipaddress.ip_address(peer)
+    except ValueError:
+        return False
+    mapped = getattr(ip, "ipv4_mapped", None)
+    return bool(ip.is_loopback or (mapped is not None and mapped.is_loopback))
+
+
 @app.before_request
 def refuse_forged_requests():
     """Serve the local console only, never a request another web page forged.
@@ -109,6 +121,14 @@ def refuse_forged_requests():
     except ValueError:
         hostname = None
     if hostname not in _LOOPBACK_NAMES:
+        return jsonify({"error": "bacpro only answers on localhost"}), 403
+    # The Host header is chosen by the client, so it proves nothing about
+    # *where* the request came from: anyone on the site LAN could send
+    # "Host: localhost" to a console bound to 0.0.0.0 (a --host mistake, a
+    # port forward) and write to the building's controllers through this
+    # laptop.  The peer address cannot be forged on a TCP connection.
+    # (claude/safety-review-v1.9)
+    if not _loopback_peer(request.remote_addr):
         return jsonify({"error": "bacpro only answers on localhost"}), 403
     if not request.path.startswith("/api/"):
         return None
