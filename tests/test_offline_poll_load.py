@@ -76,8 +76,18 @@ def test_an_offline_poll_sends_few_requests(server, bsim_factory):
     assert took < 10.0, f"{took:.1f}s"
     timeline = " ".join(f"{at - started:.2f}:{kind}@{port}"
                         for at, kind, port in sim.dropped_at)
-    assert sent <= 20, (f"{sent} requests to an offline controller {sim.unanswered}; "
-                        f"took {took:.2f}s; {timeline}")
+    # Each attempt walks the source ladder: one datagram per source socket
+    # (this adapter's socket, the 47808 receiver, one per other adapter), so
+    # the total scales with the PC's adapters -- 15 here with one, 21 on the
+    # two-adapter CI runner against a flat limit of 20 (run 49910091843).
+    # Count rounds instead: the first group's proven rung, its two RPM
+    # attempts and one plain read, then at most two attempts of the next
+    # group before the controller counts as silent.  Before 9b712f1 every
+    # group went out in parallel: 15 rounds.
+    sockets = len({port for _at, _kind, port in sim.dropped_at})
+    assert sent <= 5 * sockets + 1, (
+        f"{sent} requests from {sockets} source sockets to an offline controller "
+        f"{sim.unanswered}; took {took:.2f}s; {timeline}")
 
 
 def test_a_controller_busy_for_a_moment_is_still_read_in_full(server, bsim_factory):
@@ -89,3 +99,37 @@ def test_a_controller_busy_for_a_moment_is_still_read_in_full(server, bsim_facto
     values = [o for o in data["objects"]
               if o["type"] != 8 and o.get("present_value") is not None]
     assert len(values) == 300, f"{len(values)} of 300 read after a one-second stall"
+
+
+def test_a_retry_is_not_sent_once_the_controller_counts_as_silent(server, bsim_factory):
+    """read_many decided "two attempts" when it started.  A controller that
+    crossed the silence line (two misses and two seconds with nothing heard)
+    during the first attempt was still sent the second, one datagram per
+    source socket: the bulk of the extra requests the offline poll sent on a
+    runner with two adapters (21 against 15).  The rule already gives a silent
+    controller a single try; it now applies when it becomes silent mid-call."""
+    sim, addr = _loaded(server, bsim_factory)
+    key = server._dev_key(addr, 4004)
+    specs = [(0, i, [85]) for i in range(1, 21)]      # wide: no single-read probe
+    timeout = 0.6
+    sim.mute = True
+    try:
+        # Nothing heard for 1.8 s and two misses: silent 0.2 s into the read.
+        with server._LIVENESS_GUARD:
+            server._LIVENESS[key] = {"misses": 2, "heard": time.time() - 1.8}
+        assert not server.device_silent(key)
+        started = time.time()
+        server.read_many(addr, specs, timeout=timeout, device=4004)
+        took = time.time() - started
+    finally:
+        sim.mute = False
+    ports = {port for _at, _kind, port in sim.dropped_at}
+    sent = sim.unanswered["rpm"] + sim.unanswered["rp"]
+    timeline = " ".join(f"{at - started:.2f}:{kind}@{port}"
+                        for at, kind, port in sim.dropped_at)
+    assert server.device_silent(key)
+    # One pass of the ladder: one datagram per source socket, plus the
+    # proven (pinned) rung that leads it.
+    assert sent <= len(ports) + 1, (f"{sent} datagrams from {len(ports)} sockets in "
+                                    f"{took:.2f}s: {timeline}")
+    assert took < timeout * 1.5, f"{took:.2f}s"

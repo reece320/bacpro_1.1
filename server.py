@@ -1307,6 +1307,11 @@ def read_many(address, specs, timeout=None, device=None,
         refused = None
         timed_out = 0
         for attempt in range(attempts):
+            if attempt and device_silent(key):
+                # It crossed the silence line during the first attempt (an
+                # offline controller, a few groups into a poll): that attempt
+                # was its one try.  The retry went out once per source socket.
+                break
             wait = timeout * (1.0 if attempt == 0 else 1.8)
             remaining = left()
             if remaining is not None:
