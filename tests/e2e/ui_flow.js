@@ -80,8 +80,15 @@ async function openDevice(page, inst) {
   check("rail order: BACnet, Modbus, Alarms, Commands, Network, Settings",
         JSON.stringify(rail) === JSON.stringify(["devices", "modbus", "alarms", "commissioning", "network", "settings"]),
         rail);
+  // The rail-foot is filled from the first /api/status reply, which can land
+  // after the rail buttons appear (Windows CI 49918759089 read it empty).
+  const railAsked = Date.now();
+  await page.waitForFunction(
+    () => (document.querySelector(".rail-foot")?.textContent || "").trim() !== "",
+    null, { timeout: 10000 }).catch(() => {});
   const version = await page.textContent(".rail-foot");
-  check("rail shows the version", /^v\d+\.\d+\.\d+$/.test(version.trim()), version);
+  check("rail shows the version", /^v\d+\.\d+\.\d+$/.test(version.trim()),
+        `${JSON.stringify(version)} after ${Date.now() - railAsked} ms`);
 
   console.log("== scan lands on Discovered devices ==");
   await scan(page, "");
