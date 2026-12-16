@@ -33,6 +33,7 @@
   // server uses, so the UI is correct even before the first /api/settings call
   // returns.
   const CFG_DEFAULTS = {
+    net_pace: "balanced",
     poll_ms: POLL_MS,
     poll_pause_hidden: true,
     disc_timeout: 3,
@@ -3955,6 +3956,20 @@ async function loadDevice(refresh) {
         { key: "disc_reverify", label: "Re-verify known devices", type: "toggle",
           hint: "Re-read devices already known." },
         { key: "disc_report_missing", label: "Report devices that stopped answering", type: "toggle" },
+      ],
+    },
+    {
+      id: "load",
+      title: "Network load",
+      note: "How hard bacpro may push a live site. Every BACnet/IP read, write, "
+        + "walk and scan obeys this.",
+      fields: [
+        { key: "net_pace", label: "Pace", type: "select",
+          options: [["gentle", "Gentle"], ["balanced", "Balanced (recommended)"],
+                    ["fast", "Fast"]],
+          hint: "Gentle for fragile or busy sites, Fast only on a quiet network. "
+            + "Requests in flight per controller: 1 / 4 / 8; per BACnet router: "
+            + "1 / 2 / 4; per controller behind a router: 1 / 1 / 2." },
       ],
     },
     {

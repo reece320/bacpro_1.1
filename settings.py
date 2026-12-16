@@ -54,6 +54,7 @@ MAX_CACHE_HOURS = 720
 DEFAULT_CACHE_HOURS = 168
 
 DENSITIES = ("comfortable", "compact")
+PACES = ("gentle", "balanced", "fast")
 SCALES = ("auto", "80", "90", "100", "110", "125", "150", "175", "200")
 EXPORT_FORMATS = ("csv", "json")
 
@@ -137,6 +138,9 @@ def _clean_priority(raw):
 SPEC = {
     # what to walk
     "enabled_types": (_clean_types, list(DEFAULT_ENABLED)),
+    # how hard bacpro may push a live network: requests in flight per
+    # controller, per router and per routed controller (BacnetClient.PACE_LIMITS)
+    "net_pace": (lambda v: _as_choice(v, "balanced", PACES), "balanced"),
     # polling
     "poll_ms": (_clean_poll, DEFAULT_POLL_MS),
     "poll_pause_hidden": (lambda v: _as_bool(v, True), True),

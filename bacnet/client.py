@@ -509,6 +509,9 @@ class BacnetClient:
         self._invoke = random.randint(1, 200)
         # Requests in flight, per device and per router (see _gates_for).
         self.pace = "balanced"
+        # When set, a callable that returns the pace (the server points it at
+        # the "Network load" setting, so a change applies to the next request).
+        self.pace_source = None
         self._gates: dict = {}
         self._gate_lock = threading.Lock()
         self._suspects: dict = {}
@@ -1474,8 +1477,14 @@ class BacnetClient:
     QUEUE_SECONDS = 120.0
 
     def _limits(self) -> tuple:
-        return self.PACE_LIMITS.get(getattr(self, "pace", "balanced"),
-                                    self.PACE_LIMITS["balanced"])
+        pace = getattr(self, "pace", "balanced")
+        source = getattr(self, "pace_source", None)
+        if source is not None:
+            try:
+                pace = source() or pace
+            except Exception:  # noqa: BLE001 - a broken setting never unlimits
+                pace = "balanced"
+        return self.PACE_LIMITS.get(pace, self.PACE_LIMITS["balanced"])
 
     def _gate(self, key) -> "_Gate":
         with self._gate_lock:

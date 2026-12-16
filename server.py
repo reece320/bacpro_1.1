@@ -180,6 +180,9 @@ simulator = BacnetSimulator(DEMO_PORT)
 # A commissioning tool must never invent a device.  The demo starts only when
 # the operator asks for it, and the client only targets loopback while it runs.
 ip_client = BacnetClient(demo_target=False, timeout=3.0)
+# Every BACnet/IP request obeys the "Network load" setting (requests in flight
+# per controller, per router, per routed controller); read at each request.
+ip_client.pace_source = lambda: settings.get("net_pace", "balanced")
 CACHE: dict[str, dict] = {}
 
 # Points the operator has written or overridden this session, keyed by
