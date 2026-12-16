@@ -330,12 +330,26 @@ class ModbusMaster:
             self._transaction = (self._transaction + 1) & 0xFFFF
             return self._transaction
 
+    @staticmethod
+    def _refuse_broadcast(unit: int) -> None:
+        """Unit 0 is broadcast (MB-SL 2.2): every slave acts, none answers.
+
+        The HTTP API already refuses it; this guard is here so that no other
+        caller -- a sweep, a script, a future feature -- can broadcast a
+        write to every device on a line, or through a gateway onto one.
+        """
+        if unit == 0:
+            raise mc.ModbusError(
+                "unit 0 is the Modbus broadcast address: every device on the "
+                "line would act on it and none can confirm. Nothing was sent.")
+
     def _exchange_pdu(self, pdu: bytes, unit: int | None = None,
                       retries: int | None = None,
                       timeout: float | None = None) -> bytes:
         # Never mask: unit 300 & 0xFF is unit 44, a different device.  The
         # codec refuses anything outside 0..255.
         unit = self.unit if unit is None else int(unit)
+        self._refuse_broadcast(unit)
         if self.transport.kind == "tcp":
             adu = mc.build_mbap(self._next_transaction(), unit, pdu)
         else:
@@ -551,6 +565,12 @@ class ModbusMaster:
             "error": None, "code": None, "ms": 0, "identification": None,
             "answered": [],
         }
+        try:
+            self._refuse_broadcast(int(unit))
+        except mc.ModbusError as exc:
+            result["error"] = str(exc)
+            result["status"] = "refused"
+            return result
 
         if self.transport.kind == "tcp":
             pdus = self._probe_pdus(probe)
