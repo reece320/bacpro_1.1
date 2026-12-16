@@ -1086,6 +1086,7 @@
     $("#stationName").textContent = device.name || `Device ${device.instance}`;
     $("#topbarPath").textContent = `Device ${device.instance} · ${device.vendor || ""}`;
     await loadDevice(false);
+    schedulePoll();   // this controller's interval, not the last one's
   }
 
   let loadSeq = 0;
@@ -4725,7 +4726,7 @@ async function loadDevice(refresh) {
       // device must be re-walked for the change to show.
       state.data = null;
       applyDensity();
-      showPollInterval();
+      schedulePoll();
       toast("Settings saved", "ok");
       renderSettingsView();
       if (state.view === "devices" && state.selected) loadDevice(true);
@@ -4752,7 +4753,7 @@ async function loadDevice(refresh) {
       state.settings = await postJson("/api/settings/reset", {});
       state.data = null;
       applyDensity();
-      showPollInterval();
+      schedulePoll();
       toast("Settings reset to defaults", "ok");
       renderSettingsView();
     } catch (err) {
@@ -5375,6 +5376,22 @@ async function loadDevice(refresh) {
     return Math.min(60000, Math.max(bySize, sweep * 4));
   }
 
+  // The live poll's timer.  Each tick arms the next from the open
+  // controller's size.  Opening another controller, or saving settings,
+  // re-arms it at once: otherwise, after a 5,000-object controller (~24 s),
+  // the timer already set ran out first and a small controller that went
+  // quiet kept showing "Updated" for up to a minute.
+  let pollTimer = null;
+  let pollTick = null;
+
+  function schedulePoll() {
+    if (!pollTick) return;
+    clearTimeout(pollTimer);
+    const delay = pollDelayMs();
+    showPollInterval(delay);
+    pollTimer = setTimeout(pollTick, delay);
+  }
+
   // The status bar said "Live polling 4 s" whatever the setting and the
   // poll really used (friendly-bohr 6741c55).
   function showPollInterval(delay) {
@@ -5434,12 +5451,7 @@ async function loadDevice(refresh) {
     // 3,000-point controller needs ~94 RPM batches per sweep, and asking for
     // that every four seconds keeps the device too busy to answer the
     // operator's writes.  The delay grows with the object count.
-    const pollDelay = () => {
-      const delay = pollDelayMs();
-      showPollInterval(delay);
-      return delay;
-    };
-    const poll = () => {
+    pollTick = () => {
       // Never stack polls.  A device with thousands of objects can take longer
       // than the interval to answer, and queueing a second sweep on top of the
       // first is what makes older controllers stop responding altogether.
@@ -5453,9 +5465,9 @@ async function loadDevice(refresh) {
           loadDevice(false);
         }
       }
-      setTimeout(poll, pollDelay());
+      schedulePoll();
     };
-    setTimeout(poll, pollDelay());
+    schedulePoll();
     setInterval(refreshStatus, 6000);
     // Heartbeat: the desktop launcher uses this to notice the page has gone
     // away when it could not track its own app-window process.
