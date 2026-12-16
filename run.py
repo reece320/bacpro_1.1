@@ -125,6 +125,74 @@ def port_is_open(host: str, port: int) -> bool:
         return sock.connect_ex((host, port)) == 0
 
 
+def identify(host: str, port: int):
+    """What is listening on *port*: None (nothing), the ping reply of a running
+    bacpro (``{"app": "bacpro", "version": ...}``), or ``{"foreign": True}``.
+
+    Anything on the port used to be taken for a running bacpro, so bacpro
+    opened a window on some other program (5001 is also ASP.NET Core's default
+    development port) and exited (vigilant 1.8.8).
+    """
+    if not port_is_open(host, port):
+        return None
+    import json
+    import urllib.request
+    # No proxy: a site laptop's HTTP_PROXY must not answer for 127.0.0.1.
+    opener = urllib.request.build_opener(urllib.request.ProxyHandler({}))
+    try:
+        with opener.open(f"http://{host}:{port}/api/ping", timeout=1.5) as res:
+            data = json.loads(res.read().decode("utf-8", "replace"))
+        if isinstance(data, dict) and data.get("app") == APP_NAME:
+            return data
+    except Exception:  # noqa: BLE001 - not HTTP, not JSON, not bacpro
+        pass
+    return {"foreign": True}
+
+
+def startup_plan(found, my_version: str) -> str:
+    """``start`` (port free), ``reuse`` (this version of bacpro is there),
+    ``other-version`` (another bacpro version is there) or ``relocate``
+    (another program holds the port).
+
+    A running bacpro of another version is never closed: it may be in the
+    middle of a write, and its record of which priorities it wrote (what a
+    relinquish releases) lives in that process.  The operator closes it.
+    """
+    if found is None:
+        return "start"
+    if found.get("foreign"):
+        return "relocate"
+    if str(found.get("version") or "") == str(my_version):
+        return "reuse"
+    return "other-version"
+
+
+def relocate(host: str, start: int, my_version: str, span: int = 20):
+    """Another program holds *start*: return ``(plan, port, found)`` for the
+    first following port that is free (``start``) or already serves this
+    version of bacpro (``reuse``), so a second launch opens the first bacpro
+    instead of starting another.  ``(None, None, None)`` if none of *span*
+    ports will do."""
+    for port in range(start + 1, start + 1 + span):
+        found = identify(host, port)
+        if found is None:
+            return "start", port, None
+        if startup_plan(found, my_version) == "reuse":
+            return "reuse", port, found
+    return None, None, None
+
+
+def _message_box(text: str, flags: int = 0x40) -> None:
+    """A Windows message box (information by default); nothing elsewhere."""
+    if not sys.platform.startswith("win"):
+        return
+    try:
+        import ctypes
+        ctypes.windll.user32.MessageBoxW(None, text, APP_NAME, flags)
+    except Exception:  # noqa: BLE001
+        pass
+
+
 def wait_for_server(host: str, port: int, timeout: float = 30.0) -> bool:
     deadline = time.time() + timeout
     while time.time() < deadline:
@@ -258,12 +326,41 @@ def main() -> int:
     setup_logging(args.verbose)
     install_excepthook()
 
+    my_version = paths.app_version()
+    found = identify(HOST, args.port)
+    plan = startup_plan(found, my_version)
+    if plan == "relocate":
+        wanted = args.port
+        plan, port, found = relocate(HOST, wanted, my_version)
+        if plan is None:
+            log.error("port %s is used by another program and none of the next "
+                      "20 ports is free", wanted)
+            _message_box(f"bacpro could not start: port {wanted} is used by another "
+                         "program and none of the next 20 ports is free.\n\n"
+                         f"Start bacpro with --port to choose one. Details:\n{LOG_PATH}",
+                         0x10)
+            return 1
+        log.warning("port %s is used by another program; using %s instead", wanted, port)
+        args.port = port
     url = f"http://{HOST}:{args.port}/"
 
-    if port_is_open(HOST, args.port):
-        log.info("%s already running on port %s - opening a window", APP_NAME, args.port)
+    if plan == "reuse":
+        log.info("%s %s already running on port %s - opening a window",
+                 APP_NAME, my_version, args.port)
         if not (args.no_browser or args.headless):
             open_window(url)
+        return 0
+    if plan == "other-version":
+        running = found.get("version") or "another version"
+        log.warning("%s %s is already running on port %s; not starting %s beside it",
+                    APP_NAME, running, args.port, my_version)
+        if args.no_browser or args.headless:
+            return 1
+        _message_box(f"bacpro {running} is already running. It is opened now.\n\n"
+                     f"To use {my_version}, close that bacpro first (it may be in the "
+                     "middle of a write, so bacpro does not close it for you), then "
+                     "start this one again.")
+        open_window(url)
         return 0
 
     try:
