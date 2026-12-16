@@ -996,7 +996,18 @@ RPM_STRIKE_LIMIT = 2
 
 
 def _rpm_rejected(exc: Exception) -> bool:
-    """Did the device itself refuse the ReadPropertyMultiple service?"""
+    """Did the device itself refuse the ReadPropertyMultiple service?
+
+    An Error-PDU (it carries an error class) is judged by its class, not its
+    words: class *services* is about the request itself; any other class
+    (object, property, ...) is about what was asked for -- an object deleted
+    since the object list was read -- and says nothing about RPM.  Word
+    matching made "unknown-object" and code names such as
+    "unsupported-object-type" or "abort-..." count as refusals of RPM.
+    """
+    error_class = getattr(exc, "error_class", None)
+    if error_class is not None:
+        return error_class == 5                  # services
     msg = str(exc).lower()
     return any(word in msg for word in
                ("reject", "abort", "unsupported", "not implemented",

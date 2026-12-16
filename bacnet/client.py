@@ -2257,8 +2257,11 @@ class BacnetClient:
             error_class, offset = enc.decode_app(tag, apdu, offset, length)
             tag, context, length, offset = enc.read_tag(apdu, offset)
             error_code, offset = enc.decode_app(tag, apdu, offset, length)
+            # An Error-PDU, not a Reject-PDU: the device ran the service and
+            # reports why it failed.  Calling it a rejection made the RPM
+            # fallback treat one unknown-object answer as "RPM unsupported".
             return BacnetError(
-                f"Device rejected request: {error_text(error_class, error_code)}",
+                f"Device returned error: {error_text(error_class, error_code)}",
                 error_class=error_class, error_code=error_code,
             )
         except Exception:

@@ -824,6 +824,15 @@ class BacnetSimulator:
         if getattr(self, "drop_rpm", False):
             # Some devices (Carel pCOWeb) neither answer nor reject RPM.
             return
+        if getattr(self, "rpm_error_if_missing", False):
+            # A device may answer a whole RPM with an Error-PDU when an object
+            # in it does not exist, instead of an access error for that object
+            # inside the ACK.  (Off by default; tests turn it on.)
+            for otype, oinst, _props in specs:
+                if not self._object_exists(otype, oinst, owner):
+                    self._send_error(invoke, otype, oinst, 0, addr,
+                                     error_class=1, code=31, service=0x0E)  # object, unknown-object
+                    return
         if self.refuse_rpm:
             self._send_reject(invoke, 0x0E, addr, reason=9,   # unrecognized-service
                               device=owner)
