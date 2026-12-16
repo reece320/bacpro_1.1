@@ -3786,6 +3786,27 @@ def api_priority():
         return jsonify({"error": str(exc)}), 502
 
 
+@app.route("/api/binary_texts")
+def api_binary_texts():
+    """Active_Text / Inactive_Text of one binary object (BI, BO, BV).
+
+    /api/priority returns them for commandable objects; a Binary Input has no
+    priority array, so its drawer showed On/Off where the controller says
+    "Proven" or "Alarm" (TEST_REPORT section 4, risk 12).
+    """
+    try:
+        address = request.args.get("address", "")
+        obj_type = int(request.args["object_type"])
+        instance = int(request.args["instance"])
+    except (ValueError, KeyError, TypeError) as exc:
+        return jsonify({"error": f"bad request: {exc}"}), 400
+    if obj_type not in (3, 4, 5):
+        return jsonify({"error": "state texts belong to binary objects (types 3, 4, 5)"}), 400
+    device = _device_arg(request.args.get("device"))
+    timeout = max(0.75, inv.timeout_for(_dev_key(address, device), 1.5))
+    return jsonify(binary_texts(address, obj_type, instance, device, timeout))
+
+
 # Active_Text / Inactive_Text of binary objects, read once per object when its
 # drawer opens.  They are optional properties, so they stay out of the walk:
 # a controller that times out on unknown properties would make every walk pay

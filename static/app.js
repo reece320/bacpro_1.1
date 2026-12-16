@@ -2514,7 +2514,12 @@ async function loadDevice(refresh) {
   }
 
   async function loadPriority(o) {
-    if (!state.selected || !COMMANDABLE.has(o.type)) return;
+    if (!state.selected) return;
+    if (!COMMANDABLE.has(o.type)) {
+      // A Binary Input has no priority array; its state texts come alone.
+      if (o.type === 3) loadBinaryTexts(o);
+      return;
+    }
     try {
       const params = new URLSearchParams({
         address: state.selected.address,
@@ -2538,6 +2543,30 @@ async function loadDevice(refresh) {
       }
     } catch (err) {
       state.priority = null;
+      // A binary value without a priority array still has its texts.
+      if (o.type === 4 || o.type === 5) loadBinaryTexts(o);
+    }
+  }
+
+  // The controller's own words for a binary point (Proven/No Flow), for an
+  // object whose priority-array read does not carry them.
+  async function loadBinaryTexts(o) {
+    const key = pointKey(o);
+    if (!state.selected || state.binaryText[key]) return;
+    try {
+      const params = new URLSearchParams({
+        address: state.selected.address,
+        object_type: o.type,
+        instance: o.instance,
+        device: state.selected.instance,
+      });
+      const data = await api("/api/binary_texts?" + params.toString());
+      if (!(data.active_text || data.inactive_text)) return;
+      state.binaryText[key] = { active: data.active_text || "", inactive: data.inactive_text || "" };
+      refreshBinaryOptions(o);
+      if (state.point && pointKey(state.point) === key) syncDrawer();
+    } catch {
+      /* labels are a nicety, never an error */
     }
   }
 

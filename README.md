@@ -1556,6 +1556,7 @@ unaffected; a web page open in the same browser cannot drive a scan or a write.
 | GET | `/api/device` | Full object inventory for one device |
 | GET | `/api/read` | Read one property |
 | GET | `/api/priority` | Read a point's 16-slot priority array |
+| GET | `/api/binary_texts` | Active_Text / Inactive_Text of a binary object (BI, BO, BV) |
 | POST | `/api/write` | WriteProperty with priority / relinquish |
 | GET | `/api/audit` | Command log |
 | GET | `/api/mstp/ports` | Enumerate serial ports, with the converter each one is (`refresh=1` re-reads USB driver problems) |
