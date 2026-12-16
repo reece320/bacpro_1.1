@@ -29,19 +29,24 @@ class Muteable(BacnetSimulator):
     def __init__(self, *args, **kwargs):
         super().__init__(*args, **kwargs)
         self.unanswered = {"rp": 0, "rpm": 0}
+        self.dropped_at = []            # (time, kind, source port) of each one
+
+    def _drop(self, kind, addr):
+        self.unanswered[kind] += 1
+        self.dropped_at.append((time.time(), kind, addr[1] if addr else None))
 
     def _quiet(self):
         return self.mute or time.time() < self.mute_until
 
     def _handle_read_property(self, apdu, addr, route=None):
         if self._quiet():
-            self.unanswered["rp"] += 1
+            self._drop("rp", addr)
             return None
         return super()._handle_read_property(apdu, addr, route)
 
     def _handle_rpm(self, apdu, addr, route=None):
         if self._quiet():
-            self.unanswered["rpm"] += 1
+            self._drop("rpm", addr)
             return None
         return super()._handle_rpm(apdu, addr, route)
 
@@ -69,7 +74,10 @@ def test_an_offline_poll_sends_few_requests(server, bsim_factory):
               if o["type"] != 8 and o.get("present_value") is not None]
     assert len(values) == 300, "the last values must stay on screen"
     assert took < 10.0, f"{took:.1f}s"
-    assert sent <= 20, f"{sent} requests to an offline controller {sim.unanswered}"
+    timeline = " ".join(f"{at - started:.2f}:{kind}@{port}"
+                        for at, kind, port in sim.dropped_at)
+    assert sent <= 20, (f"{sent} requests to an offline controller {sim.unanswered}; "
+                        f"took {took:.2f}s; {timeline}")
 
 
 def test_a_controller_busy_for_a_moment_is_still_read_in_full(server, bsim_factory):
