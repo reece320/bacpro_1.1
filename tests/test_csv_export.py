@@ -28,8 +28,7 @@ NODE = shutil.which("node")
 
 def _csv(rows):
     if NODE is None:
-        testenv.skip("node is needed to run static/csv.js")
-        pytest.skip("node not installed")
+        testenv.pytest_skip("node is needed to run static/csv.js")
     script = ("const csv = require(process.argv[1]);"
               "process.stdout.write(JSON.stringify(csv.text(JSON.parse(process.argv[2]))));")
     out = subprocess.run([NODE, "-e", script, os.path.join(ROOT, "static", "csv.js"),

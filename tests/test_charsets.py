@@ -186,7 +186,7 @@ def _rp_ack(body: bytes, invoke: int) -> bytes:
 
 def test_tshark_reads_the_same_text_and_code_page():
     if not shutil.which("tshark"):
-        testenv.skip("tshark not installed")
+        testenv.pytest_skip("tshark not installed")
     bodies = [
         b"\x00" + TEXT.encode("utf-8"),
         b"\x03" + TEXT.encode("utf_32be"),

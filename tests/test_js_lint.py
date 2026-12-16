@@ -13,7 +13,6 @@ import shutil
 import subprocess
 import tempfile
 
-import pytest
 
 import testenv
 
@@ -37,8 +36,7 @@ def _eslint():
 def test_front_end_scripts_have_no_undefined_names():
     exe, globals_path = _eslint()
     if not exe or not globals_path:
-        testenv.skip("eslint and globals are needed (npm install -g eslint@9 globals)")
-        pytest.skip("eslint not installed")
+        testenv.pytest_skip("eslint and globals are needed (npm install -g eslint@9 globals)")
     with tempfile.TemporaryDirectory() as tmp:
         config = os.path.join(tmp, "eslint.config.mjs")
         with open(config, "w", encoding="utf-8") as fh:

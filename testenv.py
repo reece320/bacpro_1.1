@@ -49,6 +49,17 @@ def skip(reason: str, required: bool = True) -> None:
     print(f"  SKIP  {reason}")
 
 
+def pytest_skip(reason: str) -> None:
+    """Inside a pytest test: skip it, or fail it under BACPRO_REQUIRE_ORACLES=1.
+
+    ``skip`` above only prints and returns, which suits the legacy scripts; a
+    pytest test that called it went on and crashed on the missing tool."""
+    import pytest
+    if os.environ.get("BACPRO_REQUIRE_ORACLES") == "1":
+        pytest.fail(f"required check could not run: {reason}", pytrace=False)
+    pytest.skip(reason)
+
+
 BLOCKED: list = []
 WHO_IS_PORT = 47808
 

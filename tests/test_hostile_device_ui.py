@@ -112,12 +112,12 @@ def _free_tcp() -> int:
 
 def _need_browser():
     if not shutil.which("node"):
-        testenv.skip("node not installed (Needs a browser)")
+        testenv.pytest_skip("node not installed")
     try:
         subprocess.run(["node", "-e", "require('playwright')"], check=True,
                        capture_output=True, timeout=20, cwd=ROOT)
     except Exception:
-        testenv.skip("playwright (node) not available (Needs a browser)")
+        testenv.pytest_skip("playwright (node) not available")
 
 
 @pytest.fixture(scope="module")
