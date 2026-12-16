@@ -62,9 +62,13 @@ Source: "..\BUILD.md";       DestDir: "{app}"; Flags: ignoreversion
 
 [Run]
 ; Best effort: needs elevation, so it is skipped on a per-user install.
+; Both rules name bacpro.exe, so UDP 47808 is not opened for every program on
+; the PC; both old rules (1.9 opened the port for any program) are removed
+; first so an upgrade does not leave the port-wide rule behind.
 Filename: "{sys}\netsh.exe"; Parameters: "advfirewall firewall delete rule name=""bacpro BACnet/IP"""; Flags: runhidden; StatusMsg: "Cleaning old firewall rule..."
-Filename: "{sys}\netsh.exe"; Parameters: "advfirewall firewall add rule name=""bacpro BACnet/IP"" dir=in action=allow protocol=UDP localport=47808 profile=any"; Flags: runhidden; StatusMsg: "Allowing inbound BACnet/IP (UDP 47808)..."
-Filename: "{sys}\netsh.exe"; Parameters: "advfirewall firewall add rule name=""bacpro BACnet/IP out"" dir=out action=allow protocol=UDP remoteport=47808 profile=any"; Flags: runhidden; StatusMsg: "Allowing outbound BACnet/IP (UDP 47808)..."
+Filename: "{sys}\netsh.exe"; Parameters: "advfirewall firewall delete rule name=""bacpro BACnet/IP out"""; Flags: runhidden; StatusMsg: "Cleaning old firewall rule..."
+Filename: "{sys}\netsh.exe"; Parameters: "advfirewall firewall add rule name=""bacpro BACnet/IP"" dir=in action=allow program=""{app}\{#AppExe}"" protocol=UDP localport=47808 profile=any"; Flags: runhidden; StatusMsg: "Allowing inbound BACnet/IP (UDP 47808) for bacpro..."
+Filename: "{sys}\netsh.exe"; Parameters: "advfirewall firewall add rule name=""bacpro BACnet/IP out"" dir=out action=allow program=""{app}\{#AppExe}"" protocol=UDP remoteport=47808 profile=any"; Flags: runhidden; StatusMsg: "Allowing outbound BACnet/IP (UDP 47808) for bacpro..."
 
 [UninstallRun]
 Filename: "{sys}\netsh.exe"; Parameters: "advfirewall firewall delete rule name=""bacpro BACnet/IP"""; Flags: runhidden

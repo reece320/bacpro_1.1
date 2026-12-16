@@ -14,6 +14,7 @@ from __future__ import annotations
 
 import os
 import subprocess
+import sys
 
 RULE_IN = "bacpro BACnet/IP"
 RULE_OUT = "bacpro BACnet/IP out"
@@ -38,15 +39,33 @@ def _run(args):
     return completed.returncode == 0, output.strip()
 
 
+def _program() -> str:
+    """The executable the rule is for: bacpro.exe when frozen (the one-file
+    build's child process reports the same path), else the Python running
+    bacpro from source."""
+    return os.path.abspath(sys.executable)
+
+
+def _netsh() -> str:
+    return os.path.join(os.environ.get("SystemRoot", r"C:\Windows"),
+                        "System32", "netsh.exe")
+
+
 def rule_present():
-    """True/False on Windows, None elsewhere."""
+    """True/False on Windows, None elsewhere.
+
+    Present means the rule exists, is for UDP 47808 *and* names this
+    executable.  Rules added before 1.10 (and by the 1.9 installer) opened the
+    port for every program on the PC; those count as absent, so ensure_rule
+    replaces them.  Only the path is matched, not the "Program:" label, which
+    Windows translates.
+    """
     if not is_windows():
         return None
-    netsh = os.path.join(os.environ.get("SystemRoot", r"C:\Windows"),
-                         "System32", "netsh.exe")
-    ok, output = _run([netsh, "advfirewall", "firewall", "show", "rule",
-                       "name=" + RULE_IN])
-    return ok and "47808" in output
+    ok, output = _run([_netsh(), "advfirewall", "firewall", "show", "rule",
+                       "name=" + RULE_IN, "verbose"])
+    return bool(ok and "47808" in output
+                and _program().lower() in output.lower())
 
 
 def ensure_rule():
@@ -71,14 +90,21 @@ def ensure_rule():
         _CACHE.update(result)
         return dict(_CACHE)
 
-    netsh = os.path.join(os.environ.get("SystemRoot", r"C:\Windows"),
-                         "System32", "netsh.exe")
+    netsh = _netsh()
     result["attempted"] = True
     failures = []
     for name, direction in ((RULE_IN, "in"), (RULE_OUT, "out")):
+        # Remove any earlier rule of this name first: it may be the old
+        # port-wide rule, or name an executable that has since moved.
+        _run([netsh, "advfirewall", "firewall", "delete", "rule", "name=" + name])
+        # Scoped to bacpro's own executable, so the rule does not open UDP
+        # 47808 for every program on the PC (vigilant 1.8.8).  Every profile on
+        # purpose: an isolated BMS LAN has no domain and Windows files it as
+        # "Public", where a private- or domain-only rule silently drops replies.
         ok, output = _run([netsh, "advfirewall", "firewall", "add", "rule",
                            "name=" + name, "dir=" + direction, "action=allow",
-                           "protocol=UDP", "localport=%d" % PORT, "profile=any"])
+                           "program=" + _program(), "protocol=UDP",
+                           "localport=%d" % PORT, "profile=any"])
         if not ok:
             failures.append(output or ("netsh failed for " + name))
     result["present"] = rule_present()

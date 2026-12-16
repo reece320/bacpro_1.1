@@ -162,6 +162,55 @@ def test_device_supplied_numbers_are_typed(server):
         sim.stop()
 
 
+# ---------------------------------------------------------------- firewall
+def test_firewall_rule_is_scoped_to_bacpro():
+    """Simulated Windows.  An old port-wide rule is replaced by rules that name
+    bacpro's own executable, still on every profile (an isolated BMS LAN is
+    'Public' to Windows)."""
+    from bacnet import firewall
+    calls = []
+    state = {"program_rule": False}
+
+    def fake_run(args):
+        calls.append(list(args))
+        if "show" in args:
+            text = "Rule Name: bacpro BACnet/IP\nLocalPort: 47808\n"
+            if state["program_rule"]:
+                text += f"Program: {firewall._program()}\n"
+            return True, text
+        if "add" in args:
+            state["program_rule"] = True
+        return True, ""
+    real_run, real_win = firewall._run, firewall.is_windows
+    firewall._run, firewall.is_windows = fake_run, (lambda: True)
+    firewall._CACHE.clear()
+    try:
+        result = firewall.ensure_rule()
+        adds = [c for c in calls if "add" in c]
+        deletes = [c for c in calls if "delete" in c]
+        assert result["attempted"], "an old port-wide rule was accepted as present"
+        assert len(deletes) == 2, deletes
+        assert len(adds) == 2 and all(f"program={firewall._program()}" in a
+                                      for a in adds), adds
+        assert all("profile=any" in a for a in adds), adds
+        assert result["ok"] is True, result
+    finally:
+        firewall._run, firewall.is_windows = real_run, real_win
+        firewall._CACHE.clear()
+
+
+def test_installer_rules_name_the_executable():
+    """The installer runs elevated, so its rules are the ones that usually
+    exist: they must be scoped to bacpro.exe too."""
+    text = open(os.path.join(ROOT, "installer", "bacpro.iss"), encoding="utf-8").read()
+    adds = [line for line in text.splitlines()
+            if "netsh.exe" in line and "firewall add rule" in line]
+    assert len(adds) == 2, adds
+    for line in adds:
+        assert 'program=""{app}\\{#AppExe}""' in line, line
+        assert "profile=any" in line, line
+
+
 # ---------------------------------------------------------------- decoders
 def _seeds():
     from bacnet import encoding as enc

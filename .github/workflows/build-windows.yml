@@ -81,7 +81,17 @@ jobs:
       - name: Smoke test the executable
         shell: pwsh
         run: |
-          $p = Start-Process -FilePath "dist\bacpro.exe" `
+          # The firewall rule must name this executable, and a path with a
+          # space is the case that needs quoting right, so run a copy from one.
+          # The hosted runner is elevated; without that the rule cannot be
+          # added and the check below would say nothing.
+          $admin = ([Security.Principal.WindowsPrincipal][Security.Principal.WindowsIdentity]::GetCurrent()).IsInRole([Security.Principal.WindowsBuiltInRole]::Administrator)
+          if (-not $admin) { throw "the runner is not elevated: the firewall rule cannot be checked" }
+          $portable = Join-Path $env:RUNNER_TEMP "bacpro portable"
+          New-Item -ItemType Directory -Force -Path $portable | Out-Null
+          Copy-Item "dist\bacpro.exe" $portable
+          $exe = Join-Path $portable "bacpro.exe"
+          $p = Start-Process -FilePath $exe `
                -ArgumentList "--headless","--port","5099" -PassThru
           $ok = $false
           foreach ($i in 1..60) {
@@ -93,9 +103,13 @@ jobs:
           }
           # One-file build: the bootloader runs bacpro in a child process of
           # the same exe.  Stop the whole tree, as closing the window does.
+          # /api/status asks for the firewall rule, so it exists by now.
+          $rule = netsh advfirewall firewall show rule name="bacpro BACnet/IP" verbose | Out-String
           taskkill /PID $p.Id /T /F | Out-Null
           if (-not $ok) { throw "bacpro.exe did not serve /api/status" }
-          Write-Host "Executable smoke test passed."
+          if ($rule -notmatch [regex]::Escape($exe)) { throw "the firewall rule does not name $exe`n$rule" }
+          if ($rule -notmatch "47808") { throw "the firewall rule is not for UDP 47808`n$rule" }
+          Write-Host "Executable smoke test passed (firewall rule names $exe)."
 
       - name: Build installer
         shell: pwsh
@@ -112,12 +126,19 @@ jobs:
       - name: Smoke test the installer (install, start, uninstall)
         shell: pwsh
         run: |
-          $dir = Join-Path $env:RUNNER_TEMP "bacpro-installed"
+          $dir = Join-Path $env:RUNNER_TEMP "bacpro installed"
           $setup = Start-Process -FilePath "installer\Output\bacpro-setup.exe" -Wait -PassThru `
                    -ArgumentList "/VERYSILENT","/SUPPRESSMSGBOXES","/NORESTART","/CURRENTUSER","/DIR=`"$dir`""
           if ($setup.ExitCode -ne 0) { throw "installer exited with $($setup.ExitCode)" }
           $exe = Join-Path $dir "bacpro.exe"
           if (-not (Test-Path $exe)) { throw "installer did not place bacpro.exe in $dir" }
+          # The installer's rules replace the portable copy's and name the
+          # installed bacpro.exe; the port-wide 1.9 rule must not survive.
+          foreach ($name in "bacpro BACnet/IP", "bacpro BACnet/IP out") {
+            $rule = netsh advfirewall firewall show rule name="$name" verbose | Out-String
+            if ($rule -notmatch [regex]::Escape($exe)) { throw "installer rule '$name' does not name $exe`n$rule" }
+            if ($rule -match [regex]::Escape($env:RUNNER_TEMP + "\bacpro portable")) { throw "installer left the portable copy's rule '$name'`n$rule" }
+          }
           $p = Start-Process -FilePath $exe -ArgumentList "--headless","--port","5098" -PassThru
           $ok = $false
           foreach ($i in 1..60) {
@@ -150,6 +171,8 @@ jobs:
             Start-Sleep -Milliseconds 500
           }
           if (Test-Path $exe) { throw "uninstall left bacpro.exe behind" }
+          $rule = netsh advfirewall firewall show rule name="bacpro BACnet/IP" | Out-String
+          if ($rule -match "47808") { throw "uninstall left the firewall rule behind`n$rule" }
           Write-Host "Installer smoke test passed."
 
       - name: Upload portable exe
