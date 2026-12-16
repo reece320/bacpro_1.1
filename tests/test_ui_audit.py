@@ -158,6 +158,8 @@ E2E_IDS = [
     "UI-02 form locked while confirming", "UI-05 double click opens one confirm",
     "UI-06 life-safety second step needs tick", "UI-06 life-safety cancel sends nothing",
     "UI no native dialogs",
+    "LOG export starts with a byte-order mark", "LOG export lists the BACnet write",
+    "LOG export lists the Modbus write with its unit",
 ]
 
 

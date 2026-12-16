@@ -2952,6 +2952,18 @@ async function loadDevice(refresh) {
     }
   }
 
+  // The log survives a restart, so an entry may be from another day: give it
+  // its date then, or "10:42" from last week reads as this morning.
+  function auditStamp(entry) {
+    const secs = typeof entry.timestamp === "number" ? entry.timestamp
+      : typeof entry.time === "number" ? entry.time : null;
+    if (secs === null) return entry.time || "";
+    const when = new Date(secs * 1000);
+    return when.toDateString() === new Date().toDateString()
+      ? when.toLocaleTimeString()
+      : when.toLocaleDateString() + " " + when.toLocaleTimeString();
+  }
+
   function renderAuditView() {
     const main = $("#main");
     main.innerHTML = "";
@@ -2963,7 +2975,9 @@ async function loadDevice(refresh) {
       `<div class="chips"><span class="chip">${plural(state.audit.length, "operation")}</span>` +
       `<span class="chip ok">${ok} ok</span>` +
       `<span class="chip red">${failed} failed</span></div></div>` +
-      `<div class="header-actions"><button class="btn" id="auditRefresh">${icon("refresh")} Refresh</button></div>`;
+      '<div class="header-actions">' +
+      `<a class="btn" id="auditExport" href="/api/audit/export" download>${icon("download")} Export CSV</a>` +
+      `<button class="btn" id="auditRefresh">${icon("refresh")} Refresh</button></div>`;
     main.appendChild(head);
     head.querySelector("#auditRefresh").addEventListener("click", loadAudit);
 
@@ -2977,10 +2991,7 @@ async function loadDevice(refresh) {
     state.audit.forEach((entry) => {
       const row = el("div", "audit-row");
       const isModbus = String(entry.type || "").startsWith("modbus");
-      const stamp =
-        typeof entry.time === "number"
-          ? new Date(entry.time * 1000).toLocaleTimeString()
-          : entry.time;
+      const stamp = auditStamp(entry);
       if (isModbus) {
         const verb =
           entry.type === "modbus-connect"

@@ -177,6 +177,21 @@ async function api(path, body) {
     const newWrites = (simEnd.writes || []).filter((w) => w.address === 12 && w.value === 4322).length;
     check("UI-05 Modbus double click = one write", newWrites === 1, `${newWrites} (log ${nBefore}->${(simEnd.writes || []).length})`);
 
+    // ---- Command log: kept on disk, exported as CSV with the writes above
+    await page.click('[data-view="commissioning"]');
+    await page.locator("#auditExport").waitFor({ timeout: 10000 });
+    const [logDl] = await Promise.all([page.waitForEvent("download"), page.click("#auditExport")]);
+    const logCsv = require("fs").readFileSync(await logDl.path(), "utf8");
+    const logLines = logCsv.split("\r\n");
+    check("LOG export starts with a byte-order mark", logCsv.charCodeAt(0) === 0xfeff,
+      logCsv.slice(0, 40));
+    check("LOG export lists the BACnet write",
+      logLines.some((l) => l.includes('"Static Pressure Setpoint"') && l.includes('"3.4"')
+        && l.includes('"8"')), logLines.slice(0, 6).join(" / "));
+    check("LOG export lists the Modbus write with its unit",
+      logLines.some((l) => l.includes('"modbus-write"') && l.includes('"4322"')
+        && l.includes('"1"')), logLines.filter((l) => /modbus/.test(l)).join(" / "));
+
     check("UI no native dialogs", dialogs.length === 0, JSON.stringify(dialogs));
     check("UI no page errors", errors.length === 0, errors.join(" | "));
   } catch (exc) {

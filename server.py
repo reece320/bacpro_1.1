@@ -15,7 +15,7 @@ from concurrent.futures import TimeoutError as FuturesTimeout
 from typing import Optional
 from urllib.parse import urlsplit
 
-from flask import Flask, jsonify, request, send_from_directory
+from flask import Flask, Response, jsonify, request, send_from_directory
 
 from bacnet import BacnetClient, BacnetSimulator, MstpClient, MstpTransport
 from bacnet.mstp import MSTP_BAUD_RATES
@@ -27,6 +27,7 @@ from bacnet.constants import (
     SYSTEM_STATUS, VALUE_TYPES, VENDORS, unit_label,
 )
 
+import audit_log
 import inventory as inv
 import settings
 
@@ -719,7 +720,11 @@ def _load_lock(key: str) -> threading.Lock:
         return lock
 
 
-AUDIT: list[dict] = []
+# The command log (audit_log.py): kept on disk in the data folder so the record
+# of what was written to the plant survives a restart.  AUDIT is its in-memory
+# list, newest last.
+audit_log.configure(os.path.join(_data_dir(), "audit.jsonl"))
+AUDIT: list[dict] = audit_log.entries()
 
 MSTP = {
     "transport": None,
@@ -2563,8 +2568,7 @@ def load_device(address, inst: int, refresh: bool = False,
 
 
 def audit(entry: dict):
-    AUDIT.append(entry)
-    del AUDIT[:-500]
+    audit_log.record(entry)
 
 
 # ---------------------------------------------------------------------------
@@ -3866,7 +3870,16 @@ def api_write():
 
 @app.route("/api/audit")
 def api_audit():
-    return jsonify({"entries": list(reversed(AUDIT[-200:]))})
+    return jsonify({"entries": audit_log.recent(200)})
+
+
+@app.route("/api/audit/export")
+def api_audit_export():
+    """The whole command log as CSV, oldest first, for the job file."""
+    stamp = time.strftime("%Y%m%d-%H%M%S")
+    return Response(audit_log.export_csv(), mimetype="text/csv; charset=utf-8",
+                    headers={"Content-Disposition":
+                             f'attachment; filename="bacpro-command-log-{stamp}.csv"'})
 
 
 # ---------------------------------------------------------------------------
