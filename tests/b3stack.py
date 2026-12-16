@@ -94,15 +94,17 @@ class B3Stack:
     # ------------------------------------------- client side (to a device)
     def read(self, address, objid: str, prop: str, array_index=None):
         """ReadProperty to *address* ("127.0.0.1:port"); returns the decoded
-        value, or the bacpypes3 error object if the device answered with one."""
+        value, or the bacpypes3 error object if the device answered with one
+        (bacpypes3's Error/Reject/Abort derive from BaseException)."""
         return self.call(self._read, address, objid, prop, array_index)
 
     async def _read(self, address, objid, prop, array_index):
+        from bacpypes3.apdu import ErrorRejectAbortNack
         from bacpypes3.pdu import Address
         try:
             return await self.app.read_property(Address(address), objid, prop,
                                                 array_index)
-        except Exception as exc:  # noqa: BLE001 - the error is the result
+        except (Exception, ErrorRejectAbortNack) as exc:  # noqa: BLE001 - the result
             return exc
 
     def rpm(self, address, parameter_list):
@@ -114,11 +116,12 @@ class B3Stack:
     def write(self, address, objid: str, prop: str, value, priority=None,
               array_index=None):
         async def go():
+            from bacpypes3.apdu import ErrorRejectAbortNack
             from bacpypes3.pdu import Address
             try:
                 return await self.app.write_property(Address(address), objid, prop,
                                                      value, array_index, priority)
-            except Exception as exc:  # noqa: BLE001 - the error is the result
+            except (Exception, ErrorRejectAbortNack) as exc:  # noqa: BLE001 - the result
                 return exc
         return self.call(go)
 

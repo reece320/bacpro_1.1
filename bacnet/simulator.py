@@ -63,6 +63,16 @@ from .constants import ANALOG_TYPES, VALUE_TYPES  # noqa: F401  (re-exported)
 
 
 
+def _scalar_kind(obj_type: int) -> str:
+    """The application datatype of an object's Present_Value: REAL for analog,
+    ENUMERATED for binary (BACnetBinaryPV), Unsigned for multi-state."""
+    if obj_type in (0, 1, 2):
+        return "real"
+    if obj_type in (13, 14, 19):
+        return "unsigned"
+    return "enum"
+
+
 def _point(obj_type: int, instance: int, name: str, description: str,
            pv, units: Optional[int] = None, jitter: float = 0.0,
            states: Optional[list] = None, flags: Optional[list] = None,
@@ -696,6 +706,11 @@ class BacnetSimulator:
                              error_class=error_class, code=code)
             return
 
+        # ReadProperty-ACK: propertyValue [3] is constructed, so every value,
+        # a single REAL as much as a list, sits between opening and closing
+        # tag 3.  The simulator used to wrap only lists; bacpypes3 refused
+        # every scalar reply (invalid-tag) while bacpro's own lenient decoder
+        # accepted it, so bacpro-vs-simulator tests never noticed.
         body = self._encode_value(value, kind)
         out = (
             bytes([0x30, invoke, 0x0C])
@@ -704,7 +719,7 @@ class BacnetSimulator:
         )
         if index is not None:
             out += enc.ctx_uint(2, index)
-        out += body
+        out += enc.ctx_opening(3) + body + enc.ctx_closing(3)
         self._send(out, addr, owner)
 
     def _target_device(self, route):
@@ -1006,7 +1021,7 @@ class BacnetSimulator:
             if active is not None:
                 if obj_type in (0, 1, 2):
                     return round(float(active), 2), "real"
-                return int(active), "enum"
+                return int(active), _scalar_kind(obj_type)
             if obj_type in (0, 1, 2):
                 base = float(point["pv"])
                 jitter = float(point["jitter"])
@@ -1015,17 +1030,15 @@ class BacnetSimulator:
                 if point.get("units") == 98:  # percent: keep within 0-100
                     value = max(0.0, min(100.0, value))
                 return round(value, 2), "real"
-            if obj_type == 19:
-                return int(point["pv"]), "unsigned"
-            return int(point["pv"]), "enum"
+            return int(point["pv"]), _scalar_kind(obj_type)
         if prop == P_PRIORITY_ARRAY and obj_type in COMMANDABLE:
             prio = point.get("prio") or [None] * 16
             if index is None:
-                return list(prio), "prio_list"
+                return list(prio), "prio_list:" + _scalar_kind(obj_type)
             if index == 0:
                 return len(prio), "unsigned"
             if 1 <= index <= len(prio):
-                return prio[index - 1], "prio_value"
+                return prio[index - 1], "prio_value:" + _scalar_kind(obj_type)
             return None, None
         if prop in (P_ACTIVE_TEXT, P_INACTIVE_TEXT) and point.get("texts"):
             return point["texts"][0 if prop == P_ACTIVE_TEXT else 1], "string"
@@ -1044,6 +1057,8 @@ class BacnetSimulator:
     # ------------------------------------------------------------------
     @staticmethod
     def _encode_value(value, kind: str) -> bytes:
+        """The bare application-tagged value(s).  The caller wraps them:
+        [3] in a ReadProperty-ACK, [4] in a ReadPropertyMultiple-ACK result."""
         if kind == "string":
             return enc.enc_string(value)
         if kind == "real":
@@ -1059,27 +1074,19 @@ class BacnetSimulator:
         if kind == "bits":
             return enc.enc_bitstring(value)
         if kind == "objid_list":
-            out = b"\x3e"  # opening tag 3
-            for item in value:
-                out += enc.enc_objid(item[0], item[1])
-            return out + b"\x3f"
-        if kind == "prio_list":
-            out = b"\x3e"
-            for item in value:
-                if item is None:
-                    out += enc.enc_null()
-                else:
-                    out += enc.enc_real(float(item)) if isinstance(item, float) else enc.enc_unsigned(int(item))
-            return out + b"\x3f"
-        if kind == "prio_value":
+            return b"".join(enc.enc_objid(item[0], item[1]) for item in value)
+        if kind.startswith("prio_list:"):
+            # Each slot in the datatype of the object's Present_Value.
+            scalar = kind.split(":", 1)[1]
+            return b"".join(enc.enc_null() if item is None
+                            else BacnetSimulator._encode_value(item, scalar)
+                            for item in value)
+        if kind.startswith("prio_value:"):
             if value is None:
                 return enc.enc_null()
-            return enc.enc_real(float(value)) if isinstance(value, float) else enc.enc_unsigned(int(value))
+            return BacnetSimulator._encode_value(value, kind.split(":", 1)[1])
         if kind == "string_list":
-            out = b"\x3e"
-            for item in value:
-                out += enc.enc_string(item)
-            return out + b"\x3f"
+            return b"".join(enc.enc_string(item) for item in value)
         return enc.enc_null()
 
     def _send(self, apdu: bytes, addr, device=None):
