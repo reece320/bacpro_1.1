@@ -503,6 +503,10 @@ class BacnetClient:
         self.socks: list[dict] = []
         self.sock = None
         self._sock_lock = threading.RLock()
+        # Set (by the server's port watch) while another program on this PC
+        # is bound to our BACnet port: replies to the 47808 receiver may then
+        # be delivered to that program, so no request leaves from it.
+        self.shared_receiver = False
         self._open_sockets(self.local_ip, port)
 
         self._pending: dict[int, dict] = {}
@@ -1446,10 +1450,14 @@ class BacnetClient:
         # trusting: trying it first means a write costs one round trip instead
         # of walking the whole ladder.  It stays first only for a few minutes,
         # so a device that moves is re-learned rather than stuck.
+        recv = next((e for e in self.socks if e.get("role") == "recv"), None)
+        shared = recv["sock"] if (recv and self.shared_receiver) else None
+
         pinned = False
         winner = route.get("winner")
         if (winner and time.time() - winner.get("at", 0) < 300
-                and same_device(winner["dest"], winner.get("kwargs") or {})):
+                and same_device(winner["dest"], winner.get("kwargs") or {})
+                and (shared is None or winner.get("sock") is not shared)):
             add(winner.get("sock"), tuple(winner["dest"]), dict(winner["kwargs"]))
             pinned = bool(plan)
 
@@ -1463,13 +1471,18 @@ class BacnetClient:
         # read.  After it: the socket that heard the device, the receiver
         # (some stacks only answer requests sourced from 47808), then every
         # adapter in turn for a multi-homed host.
+        #
+        # While another program shares the port (``shared_receiver``) the
+        # receiver is left out: its replies go to <IP>:47808, which Windows
+        # delivers to the program bound to that address.  bacpro never sees
+        # them, and that program gets a Complex-ACK under an invoke ID bacpro
+        # chose -- one it may match to a request of its own.
         sources = [self._sender_for(host)]
         if route.get("local_port"):
             for entry in self.socks:
                 if entry.get("port") == route["local_port"]:
                     sources.append(entry["sock"])
                     break
-        recv = next((e for e in self.socks if e.get("role") == "recv"), None)
         sources.append(recv["sock"] if recv else self.sock)
         for entry in self.socks:
             if entry.get("role") == "send" and not entry.get("loopback"):
@@ -1478,6 +1491,8 @@ class BacnetClient:
         for sock in sources:
             if sock is not None and all(sock is not u for u in unique):
                 unique.append(sock)
+        if shared is not None and any(sock is not shared for sock in unique):
+            unique = [sock for sock in unique if sock is not shared]
         sources = unique
         base = sources[0] if sources else self.sock
 

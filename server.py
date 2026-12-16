@@ -217,7 +217,12 @@ def _check_port() -> None:
     client = ip_client
     if not getattr(client, "bind_fallback", False):
         PORT_STATE["owners"] = []
+        # bacpro holds the port; another program may hold it too, on a
+        # specific address (a BMS server on this PC).  Then no request may
+        # leave from bacpro's receiver (BacnetClient._send_plan).
+        client.shared_receiver = bool(_port_sharers())
         return
+    client.shared_receiver = False
     if client.reclaim_port():
         PORT_STATE.update(owners=[], reclaimed_at=time.time())
         return
