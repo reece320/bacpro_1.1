@@ -76,3 +76,26 @@ def test_valid_binary_values_still_write(server, api, bsim, value, expected):
     got = server.link_read(_addr(bsim), 5, 101, PV, device=1001)
     assert int(bool(got)) == expected
     server.link_write(_addr(bsim), 5, 101, PV, None, priority=8, device=1001)
+
+
+@pytest.mark.parametrize("payload", [
+    {"value": 5.0, "priority": 6},
+    {"relinquish": True, "priority": 6},
+], ids=["write", "relinquish"])
+def test_priority_6_is_refused(server, api, bsim, payload):
+    """135 clause 19.2: priority 6 is the device's own minimum on/off slot."""
+    server.load_device(_addr(bsim), 1001, refresh=True)
+    since = len(bsim.write_log)
+    res = api.post("/api/write", json=_body(bsim, **payload))
+    assert res.status_code == 400, res.get_json()
+    assert "reserved" in res.get_json()["error"]
+    assert _sent(bsim, since) == []
+
+
+def test_default_priority_is_never_6():
+    import settings
+    try:
+        assert settings.update(write_priority=6)["write_priority"] == 8
+        assert settings.update(write_priority=7)["write_priority"] == 7
+    finally:
+        settings.reset()

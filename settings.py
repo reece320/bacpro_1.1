@@ -126,6 +126,14 @@ def _clean_poll(raw):
 
 # ------------------------------------------------------------------------ spec
 # key -> (cleaner, default).  Order here is the order the UI receives them in.
+RESERVED_PRIORITY = 6
+
+
+def _clean_priority(raw):
+    value = _as_int(raw, DEFAULT_PRIORITY, MIN_DEFAULT_PRIORITY, MAX_PRIORITY)
+    return DEFAULT_PRIORITY if value == RESERVED_PRIORITY else value
+
+
 SPEC = {
     # what to walk
     "enabled_types": (_clean_types, list(DEFAULT_ENABLED)),
@@ -142,9 +150,8 @@ SPEC = {
     # writes
     # The *default* can never be a life-safety slot (1-2); a one-off write at
     # 1 or 2 is still possible from the drawer, behind its own confirmation.
-    "write_priority": (lambda v: _as_int(v, DEFAULT_PRIORITY, MIN_DEFAULT_PRIORITY,
-                                         MAX_PRIORITY),
-                       DEFAULT_PRIORITY),
+    # Nor priority 6: the device's own minimum on/off slot (clause 19.2).
+    "write_priority": (lambda v: _clean_priority(v), DEFAULT_PRIORITY),
     # Kept for old settings files but always True: the write confirmation
     # cannot be switched off.
     "write_confirm": (lambda v: True, True),

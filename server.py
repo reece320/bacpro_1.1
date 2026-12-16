@@ -638,6 +638,11 @@ def parse_address(value: str) -> tuple[str, int]:
 MAX_DEVICE_INSTANCE = 4194302
 DEFAULT_WRITE_PRIORITY = 8          # ASHRAE 135 Table 19-1: manual operator
 LIFE_SAFETY_PRIORITIES = (1, 2)     # Table 19-1: manual / automatic life safety
+# Clause 19.2 / Table 19-1: priority 6 is the device's own minimum on/off
+# slot.  The device writes it itself to hold a binary output for its minimum
+# time; an operator command there, or a NULL that releases it, defeats the
+# equipment protection.  Refused for writes and relinquishes alike.
+RESERVED_PRIORITY = 6
 
 
 def parse_instance_ranges(raw: str) -> list[tuple[int, int]]:
@@ -3311,6 +3316,10 @@ def api_write():
 
     if priority is not None and not 1 <= priority <= 16:
         return jsonify({"error": "priority must be 1-16"}), 400
+    if priority == RESERVED_PRIORITY:
+        return jsonify({"error": "Priority 6 is reserved for the device's own "
+                                 "minimum on/off timing and is never written "
+                                 "or relinquished by bacpro. Use priority 8."}), 400
     if priority in LIFE_SAFETY_PRIORITIES and body.get("confirm_life_safety") is not True:
         # ASHRAE 135 Table 19-1: 1 = manual life safety, 2 = automatic life
         # safety.  Writing or releasing one overrides fire/smoke logic, so the

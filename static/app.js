@@ -2451,6 +2451,9 @@ async function loadDevice(refresh) {
       Array.from({ length: 16 }, (_, i) => {
         const p = i + 1;
         const sel = p === Number(cfg("write_priority")) ? " selected" : "";
+        // Priority 6 is the device's own minimum on/off slot (135 clause
+        // 19.2): shown so the list is complete, never selectable.
+        if (p === 6) return '<option value="6" disabled>6 — minimum on/off (reserved)</option>';
         const label = p === 8 ? "8 — operator" : String(p);
         return `<option value="${p}"${sel}>${label}</option>`;
       }).join("") +
@@ -2462,7 +2465,8 @@ async function loadDevice(refresh) {
       '<div class="cmd-hold" id="cmdHold" hidden>Holding your entered value — live ' +
       'polling will not overwrite it. <button class="link-btn" id="cmdReset">use live value</button></div>' +
       '<div class="warn-note">Writes go to the live device. Priority 8 is the normal ' +
-      "operator level; 1–2 override safety logic. Relinquish writes NULL to release " +
+      "operator level; 1–2 override safety logic; 6 is reserved for the device. " +
+      "Relinquish writes NULL to release " +
       "the slot and return the point to automatic control.</div>";
     section.appendChild(form);
 
