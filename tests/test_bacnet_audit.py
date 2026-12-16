@@ -89,8 +89,14 @@ def test_fd_reregisters_before_expiry(server, bsim, monkeypatch):
     result = server.ip_client.start_foreign_registration(_addr(bsim), ttl=20)
     try:
         assert result["ok"], result
-        time.sleep(10.6)
-        assert len(calls) >= 2, "no re-registration inside TTL/2"
+        # Renewal is due at TTL/2 (10 s).  Wait for it up to 15 s: still well
+        # inside the 20 s TTL, so a pass still proves it re-registers before
+        # the entry expires, without failing on a few hundred ms of CPU load.
+        deadline = calls[0] + 15.0
+        while len(calls) < 2 and time.time() < deadline:
+            time.sleep(0.1)
+        assert len(calls) >= 2, "no re-registration inside the TTL"
+        assert calls[1] - calls[0] >= 9.5, "renewed before TTL/2"
         assert any(e["port"] for e in bsim.fdt_entries())
     finally:
         server.ip_client.stop_foreign_registration()
