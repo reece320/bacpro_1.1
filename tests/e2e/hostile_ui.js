@@ -15,6 +15,19 @@ const check = (id, ok, detail) =>
   page.on("pageerror", (e) => errors.push(String(e)));
   page.on("dialog", async (d) => { errors.push("dialog: " + d.message()); await d.dismiss(); });
 
+  // The Modbus writer renders before the link is up, so wait for the
+  // connection itself and, if it never comes, report what the app said.
+  async function waitModbusConnected(timeout) {
+    try {
+      await page.waitForFunction(() => /Disconnect/.test(
+        (document.querySelector("#modConnectBtn") || {}).textContent || ""), null, { timeout });
+    } catch (err) {
+      const toasts = await page.locator(".toast").allInnerTexts().catch(() => []);
+      throw new Error(`Modbus connect did not complete in ${timeout} ms; app said: ` +
+        (toasts.join(" | ") || "nothing"));
+    }
+  }
+
   // Every payload carries data-xss on the element it would create and bumps
   // window.__xss if its handler runs.  Give onerror/onload a moment to fire.
   async function clean(id) {
@@ -110,8 +123,7 @@ const check = (id, ok, detail) =>
     await page.fill("#modHost", "127.0.0.1");
     await page.fill("#modPort", String(mbPort));
     await page.click("#modConnectBtn");
-    await page.waitForFunction(() => /Disconnect/.test(
-      (document.querySelector("#modConnectBtn") || {}).textContent || ""), null, { timeout: 10000 });
+    await waitModbusConnected(10000);
     await page.fill("#modScanStart", "1");
     await page.fill("#modScanEnd", "2");
     await page.click("#modScanBtn");

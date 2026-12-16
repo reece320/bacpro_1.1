@@ -25,6 +25,19 @@ async function api(path, body) {
   const dialogs = [];
   page.on("dialog", async (d) => { dialogs.push(d.message()); await d.dismiss(); });
   const confirmCard = () => page.locator(".confirm-card");
+  // The Modbus writer renders before the link is up, so wait for the
+  // connection itself and, if it never comes, report what the app said.
+  async function waitModbusConnected(timeout) {
+    try {
+      await page.waitForFunction(() => /Disconnect/.test(
+        (document.querySelector("#modConnectBtn") || {}).textContent || ""), null, { timeout });
+    } catch (err) {
+      const toasts = await page.locator(".toast").allInnerTexts().catch(() => []);
+      throw new Error(`Modbus connect did not complete in ${timeout} ms; app said: ` +
+        (toasts.join(" | ") || "nothing"));
+    }
+  }
+
   async function cardText(slot) {
     const c = page.locator(`[data-confirm-slot="${slot}"] .confirm-card`);
     await c.waitFor({ timeout: 5000 });
@@ -128,6 +141,7 @@ async function api(path, body) {
     await page.fill("#modHost", "127.0.0.1");
     await page.fill("#modPort", String(mbPort));
     await page.click("#modConnectBtn");
+    await waitModbusConnected(10000);
     await page.locator("#modWriteBtn").waitFor({ timeout: 10000 });
     await page.waitForTimeout(500);
     await page.fill("#modWriteAddress", "12");
