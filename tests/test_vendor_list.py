@@ -40,7 +40,7 @@ def test_unknown_and_missing_ids():
 def test_matches_tsharks_copy_of_the_list():
     if not shutil.which("tshark"):
         testenv.pytest_skip("tshark not installed")
-    out = subprocess.run(["tshark", "-G", "values"], capture_output=True, text=True,
+    out = subprocess.run(["tshark", "-G", "values"], capture_output=True, text=True, encoding="utf-8", errors="replace",
                          timeout=120, check=True).stdout
     theirs = {}
     for line in out.splitlines():

@@ -194,7 +194,7 @@ def results(app_base, hostile_bacnet, hostile_modbus):
     out = subprocess.run(
         ["node", os.path.join(ROOT, "tests/e2e/hostile_ui.js"), app_base,
          f"127.0.0.1:{hostile_bacnet.port}", str(HOSTILE_INSTANCE), str(hostile_modbus)],
-        capture_output=True, text=True, timeout=240, cwd=ROOT)
+        capture_output=True, text=True, encoding="utf-8", errors="replace", timeout=240, cwd=ROOT)
     rows = [json.loads(line) for line in out.stdout.splitlines() if line.startswith("{")]
     assert rows, (out.stdout[-2000:], out.stderr[-2000:])
     return rows

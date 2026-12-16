@@ -203,7 +203,7 @@ def test_tshark_reads_the_same_text_and_code_page():
             ["tshark", "-r", path, "-d", "udp.port==47808,bvlc", "-T", "fields",
              "-E", "separator=|", "-e", "bacapp.string_character_set",
              "-e", "bacapp.code_page", "-e", "bacapp.object_name"],
-            capture_output=True, text=True, timeout=60, check=True)
+            capture_output=True, text=True, encoding="utf-8", errors="replace", timeout=60, check=True)
     rows = [line.split("|") for line in out.stdout.splitlines() if line.strip()]
     assert len(rows) == len(apdus), out.stdout
     for apdu, (charset, page, name) in zip(apdus, rows):

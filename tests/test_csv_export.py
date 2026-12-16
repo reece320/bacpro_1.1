@@ -32,7 +32,7 @@ def _csv(rows):
     script = ("const csv = require(process.argv[1]);"
               "process.stdout.write(JSON.stringify(csv.text(JSON.parse(process.argv[2]))));")
     out = subprocess.run([NODE, "-e", script, os.path.join(ROOT, "static", "csv.js"),
-                          json.dumps(rows)], capture_output=True, text=True, check=True)
+                          json.dumps(rows)], capture_output=True, text=True, encoding="utf-8", errors="replace", check=True)
     return json.loads(out.stdout)
 
 

@@ -29,7 +29,7 @@ def _eslint():
     if not npm:
         return exe, None
     try:
-        root = subprocess.run([npm, "root", "-g"], capture_output=True, text=True,
+        root = subprocess.run([npm, "root", "-g"], capture_output=True, text=True, encoding="utf-8", errors="replace",
                               timeout=30).stdout.strip()
     except Exception:  # noqa: BLE001
         return exe, None
@@ -54,7 +54,7 @@ def test_front_end_scripts_have_no_undefined_names():
                 '           "no-dupe-keys": "error", "no-unreachable": "error" } }];\n')
         out = subprocess.run([exe, "--no-warn-ignored", "-c", config, "-f", "json"]
                              + [os.path.join(ROOT, s) for s in SCRIPTS],
-                             capture_output=True, text=True, timeout=120, cwd=ROOT)
+                             capture_output=True, text=True, encoding="utf-8", errors="replace", timeout=120, cwd=ROOT)
     report = json.loads(out.stdout or "[]")
     errors = [f"{os.path.relpath(f['filePath'], ROOT)}:{m['line']} {m['message']}"
               for f in report for m in f["messages"] if m.get("severity") == 2]

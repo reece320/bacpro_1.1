@@ -137,7 +137,7 @@ def e2e_results(live_app):
                                  headers={"content-type": "application/json"})
     urllib.request.urlopen(req, timeout=5)
     out = subprocess.run(["node", os.path.join(ROOT, "tests/e2e/ui_guards.js"), base,
-                          str(mb_port)], capture_output=True, text=True, timeout=180,
+                          str(mb_port)], capture_output=True, text=True, encoding="utf-8", errors="replace", timeout=180,
                          cwd=ROOT)
     rows = [json.loads(line) for line in out.stdout.splitlines() if line.startswith("{")]
     assert rows, out.stderr[-2000:]
@@ -174,7 +174,7 @@ def test_ui_e2e(e2e_results, check_id):
 def polish_results(live_app):
     base, _ = live_app
     out = subprocess.run(["node", os.path.join(ROOT, "tests/e2e/ui_polish.js"), base],
-                         capture_output=True, text=True, timeout=180, cwd=ROOT)
+                         capture_output=True, text=True, encoding="utf-8", errors="replace", timeout=180, cwd=ROOT)
     rows = [json.loads(line) for line in out.stdout.splitlines() if line.startswith("{")]
     assert rows, out.stderr[-2000:]
     return rows
