@@ -20,6 +20,11 @@ async function api(path, body) {
   const page = await browser.newPage({ viewport: { width: 1500, height: 940 } });
   const errors = [];
   page.on("pageerror", (e) => errors.push(String(e)));
+  // A Content-Security-Policy violation is logged, not thrown: it counts as
+  // a page error, so a policy that blocks part of the console fails here.
+  page.on("console", (m) => {
+    if (/Content Security Policy/i.test(m.text())) errors.push("CSP: " + m.text());
+  });
   const inDevice = async () => (await page.locator("#deviceTabs").count()) > 0;
   const drawerOpen = () => page.$eval("#drawer", (d) => !d.hidden);
 

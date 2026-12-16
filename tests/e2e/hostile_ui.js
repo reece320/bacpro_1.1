@@ -13,6 +13,11 @@ const check = (id, ok, detail) =>
   const page = await browser.newPage({ viewport: { width: 1500, height: 940 } });
   const errors = [];
   page.on("pageerror", (e) => errors.push(String(e)));
+  // A Content-Security-Policy violation is logged, not thrown: it counts as
+  // a page error, so a policy that blocks part of the console fails here.
+  page.on("console", (m) => {
+    if (/Content Security Policy/i.test(m.text())) errors.push("CSP: " + m.text());
+  });
   page.on("dialog", async (d) => { errors.push("dialog: " + d.message()); await d.dismiss(); });
 
   // The Modbus writer renders before the link is up, so wait for the

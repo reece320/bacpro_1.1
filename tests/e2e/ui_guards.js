@@ -20,6 +20,11 @@ async function api(path, body) {
   const page = await browser.newPage({ viewport: { width: 1400, height: 900 }, acceptDownloads: true });
   const errors = [];
   page.on("pageerror", (e) => errors.push(String(e)));
+  // A Content-Security-Policy violation is logged, not thrown: it counts as
+  // a page error, so a policy that blocks part of the console fails here.
+  page.on("console", (m) => {
+    if (/Content Security Policy/i.test(m.text())) errors.push("CSP: " + m.text());
+  });
   // Writes are confirmed in an inline card (.confirm-card), never a browser
   // dialog.  Any native dialog during a write is itself a failure.
   const dialogs = [];

@@ -146,10 +146,38 @@ def refuse_forged_requests():
     return None
 
 
+# The second line against script injection (vigilant 1.8.8): the page may run
+# only bacpro's own script files, so markup a device slips into a property
+# cannot execute even if a renderer forgets to escape it (N4).  The UI sets
+# inline style attributes, which cannot run script, so styles may be inline.
+# CSV and log exports are blob: downloads, which the policy does not govern.
+CONTENT_SECURITY_POLICY = "; ".join([
+    "default-src 'self'",
+    "script-src 'self'",
+    "style-src 'self' 'unsafe-inline'",
+    "img-src 'self' data: blob:",
+    "connect-src 'self'",
+    "object-src 'none'",
+    "base-uri 'none'",
+    "form-action 'self'",
+    "frame-ancestors 'none'",
+])
+
+SECURITY_HEADERS = {
+    "Content-Security-Policy": CONTENT_SECURITY_POLICY,
+    "X-Content-Type-Options": "nosniff",
+    "X-Frame-Options": "DENY",              # no other page may frame the console
+    "Referrer-Policy": "no-referrer",
+    "Cross-Origin-Resource-Policy": "same-origin",
+}
+
+
 @app.after_request
 def add_no_cache_headers(response):
     if request.path == "/" or request.path.endswith((".js", ".css", ".svg", ".html")):
         response.headers["Cache-Control"] = "no-store, max-age=0"
+    for name, value in SECURITY_HEADERS.items():
+        response.headers.setdefault(name, value)
     return response
 
 

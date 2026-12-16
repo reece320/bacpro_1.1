@@ -18,6 +18,11 @@ const unmute = (name) => fs.rmSync(path.join(flagDir, `${name}.mute`), { force: 
   const page = await browser.newPage({ viewport: { width: 1500, height: 940 } });
   const errors = [];
   page.on("pageerror", (e) => errors.push(String(e)));
+  // A Content-Security-Policy violation is logged, not thrown: it counts as
+  // a page error, so a policy that blocks part of the console fails here.
+  page.on("console", (m) => {
+    if (/Content Security Policy/i.test(m.text())) errors.push("CSP: " + m.text());
+  });
   page.on("dialog", async (d) => { errors.push("dialog: " + d.message()); await d.dismiss(); });
 
   const rowText = (inst) => page.locator(`.sum-row[data-inst="${inst}"]`).innerText()
