@@ -1528,7 +1528,7 @@ async function loadDevice(refresh) {
       }
     });
     const scan = $("#sumScan");
-    if (scan) scan.addEventListener("click", () => startScan());
+    if (scan) scan.addEventListener("click", () => discover());
     const exp = $("#sumExport");
     if (exp) exp.addEventListener("click", exportInventory);
   }
