@@ -52,6 +52,23 @@ def test_write_address_not_masked(api, mconnected, address):
     assert mconnected.requests == before
 
 
+def test_tcp_unit_255_is_the_direct_device_address(api, mconnected):
+    """MB-TCP 4.4.1: a device addressed by IP alone is sent unit 0xFF; some
+    TCP devices answer nothing else.  It used to be refused as reserved."""
+    mconnected.add_unit(255)
+    res = api.post("/api/modbus/read", json={"function": 3, "unit": 255,
+                                             "address": 0, "count": 2})
+    assert res.status_code == 200, res.get_json()
+    assert res.get_json()["unit"] == 255
+
+
+def test_rtu_refuses_unit_255():
+    from modbus import api as mapi
+    with pytest.raises(mapi.BadRequest):
+        mapi._check_unit(255, tcp=False)
+    assert mapi._check_unit(255, tcp=True) == 255
+
+
 def test_write_block_must_fit_address_space(api, mconnected):
     before = mconnected.requests
     res = api.post("/api/modbus/write", json={"kind": "registers", "address": 65530,
@@ -60,9 +77,10 @@ def test_write_block_must_fit_address_space(api, mconnected):
     assert mconnected.requests == before
 
 
-@pytest.mark.parametrize("unit", [0, 248, 255, 300, -1, "x"])
+@pytest.mark.parametrize("unit", [0, 248, 254, 256, 300, -1, "x"])
 def test_unit_id_validation(api, mconnected, unit):
-    """MB-07 -- MB-SL 2.2: 1..247; 0 is broadcast (refused); 248..255 reserved."""
+    """MB-07 -- MB-SL 2.2: 1..247; 0 is broadcast (refused); 248..254 reserved.
+    255 is legal on Modbus/TCP (MB-TCP 4.4.1); see test_tcp_unit_255."""
     before = _writes(mconnected)
     res = api.post("/api/modbus/write", json={"kind": "register", "unit": unit,
                                               "address": 5, "value": 111})

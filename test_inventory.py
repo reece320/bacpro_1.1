@@ -200,7 +200,13 @@ def test_scan_engine():
                     networks=None, global_broadcast=True, unicast_only=False):
         return [dict(iam) for iam in fake_iams]
 
+    # Phase 2 runs on a background thread; hold it until the phase-1 rows
+    # have been inspected, or an instant fake finishes first (a flaky test).
+    import threading
+    phase1_seen = threading.Event()
+
     def fake_summary(address, iam):
+        phase1_seen.wait(3)
         instance = iam["device_instance"]
         port = iam.get("port")
         if instance == 1002:
@@ -229,6 +235,7 @@ def test_scan_engine():
               all(row["status"] == "probing" for row in job["devices"]))
         check("I-Am max APDU is carried into the row",
               job["devices"][0]["max_apdu_from_iam"] == 480)
+        phase1_seen.set()
 
         deadline = time.time() + 6
         payload = job

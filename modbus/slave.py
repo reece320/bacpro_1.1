@@ -98,9 +98,14 @@ class SlaveCore:
         """
         return self.units.get(unit)
 
-    def _check(self, start: int, count: int, size: int, function: int):
+    def _check(self, start: int, count: int, size: int, function: int,
+               limit: int | None = None):
+        """MB-AP 6.x request checks, in the order the standard's diagrams
+        give them: quantity first (exception 03), then address (02)."""
+        if limit is not None and not 1 <= count <= limit:
+            raise mc.ModbusException(function, 0x03)
         if count < 1 or start < 0 or start + count > size:
-            if self.strict_address:
+            if self.strict_address or start + count > size:
                 raise mc.ModbusException(function, 0x02)
 
     def handle_pdu(self, unit: int, pdu: bytes) -> bytes:
@@ -113,6 +118,12 @@ class SlaveCore:
                 return self._dispatch(unit, function, pdu)
             except mc.ModbusException as exc:
                 return bytes([(function | 0x80) & 0xFF, exc.code & 0xFF])
+            except (struct.error, IndexError, ValueError):
+                # A truncated or malformed request: answer "illegal data
+                # value" rather than let the connection's thread die.
+                if self._unit(unit) is None:
+                    return b""
+                return bytes([(function | 0x80) & 0xFF, 0x03])
 
     def _dispatch(self, unit: int, function: int, pdu: bytes) -> bytes:
         data = self._unit(unit)
@@ -122,7 +133,7 @@ class SlaveCore:
         if function in (mc.FC_READ_COILS, mc.FC_READ_DISCRETE_INPUTS):
             start, count = struct.unpack(">HH", pdu[1:5])
             source = data.coils if function == mc.FC_READ_COILS else data.discrete
-            self._check(start, count, len(source), function)
+            self._check(start, count, len(source), function, mc.MAX_READ_BITS)
             nbytes = (count + 7) // 8
             packed = bytearray(nbytes)
             for i in range(count):
@@ -133,7 +144,7 @@ class SlaveCore:
         if function in (mc.FC_READ_HOLDING_REGISTERS, mc.FC_READ_INPUT_REGISTERS):
             start, count = struct.unpack(">HH", pdu[1:5])
             source = data.holding if function == mc.FC_READ_HOLDING_REGISTERS else data.input
-            self._check(start, count, len(source), function)
+            self._check(start, count, len(source), function, mc.MAX_READ_REGISTERS)
             body = b"".join(struct.pack(">H", source[start + i] & 0xFFFF)
                             for i in range(count))
             return bytes([function, len(body)]) + body
@@ -149,14 +160,19 @@ class SlaveCore:
                 if object_id not in objects:
                     raise mc.ModbusException(function, 0x02)
                 selected = [(object_id, objects[object_id])]
-            elif read_code == 1:
-                selected = [(k, objects[k]) for k in (0x00, 0x01, 0x02)]
-            elif read_code in (2, 3):
-                selected = sorted(objects.items())
+            elif read_code in (1, 2, 3):
+                # Stream access starts at object_id; an id outside the
+                # category restarts at 0 (MB-AP 6.21).
+                wanted = sorted(k for k in objects
+                                if k <= (0x02 if read_code == 1 else 0x7F))
+                if object_id not in wanted:
+                    object_id = 0
+                selected = [(k, objects[k]) for k in wanted if k >= object_id]
             else:
                 raise mc.ModbusException(function, 0x03)
+            # 0x82: regular identification, stream and individual access.
             body = bytearray([function, mc.MEI_READ_DEVICE_ID, read_code,
-                              0x81, 0x00, 0x00, len(selected)])
+                              0x82, 0x00, 0x00, len(selected)])
             for obj_id, value in selected:
                 raw = str(value).encode("utf-8")[:245]
                 body += bytes([obj_id, len(raw)]) + raw
@@ -164,9 +180,9 @@ class SlaveCore:
 
         if function == mc.FC_WRITE_SINGLE_COIL:
             address, value = struct.unpack(">HH", pdu[1:5])
-            self._check(address, 1, len(data.coils), function)
             if value not in (0x0000, 0xFF00):
                 raise mc.ModbusException(function, 0x03)
+            self._check(address, 1, len(data.coils), function)
             data.coils[address] = 1 if value == 0xFF00 else 0
             self.writes.append({"unit": unit, "type": "coil", "address": address,
                                 "value": data.coils[address], "time": time.time()})
@@ -182,10 +198,11 @@ class SlaveCore:
 
         if function == mc.FC_WRITE_MULTIPLE_COILS:
             start, count, nbytes = struct.unpack(">HHB", pdu[1:6])
-            self._check(start, count, len(data.coils), function)
             body = pdu[6:6 + nbytes]
-            if len(body) != nbytes:
+            if (not 1 <= count <= mc.MAX_WRITE_BITS or nbytes != (count + 7) // 8
+                    or len(body) != nbytes):
                 raise mc.ModbusException(function, 0x03)
+            self._check(start, count, len(data.coils), function)
             for i in range(count):
                 data.coils[start + i] = 1 if body[i // 8] & (1 << (i % 8)) else 0
             self.writes.append({"unit": unit, "type": "coils", "address": start,
@@ -194,10 +211,11 @@ class SlaveCore:
 
         if function == mc.FC_WRITE_MULTIPLE_REGISTERS:
             start, count, nbytes = struct.unpack(">HHB", pdu[1:6])
-            self._check(start, count, len(data.holding), function)
             body = pdu[6:6 + nbytes]
-            if len(body) != nbytes or nbytes != count * 2:
+            if (not 1 <= count <= mc.MAX_WRITE_REGISTERS or nbytes != count * 2
+                    or len(body) != nbytes):
                 raise mc.ModbusException(function, 0x03)
+            self._check(start, count, len(data.holding), function)
             for i in range(count):
                 data.holding[start + i] = struct.unpack(">H", body[i * 2:i * 2 + 2])[0]
             self.writes.append({"unit": unit, "type": "registers", "address": start,
@@ -225,7 +243,9 @@ class ModbusTcpSlave(SlaveCore):
         server = socket.socket(socket.AF_INET, socket.SOCK_STREAM)
         server.setsockopt(socket.SOL_SOCKET, socket.SO_REUSEADDR, 1)
         server.bind((self.host, self.port))
-        server.listen(8)
+        # A scan opens 32 connections at once; a backlog of 8 overflowed and
+        # the kernel dropped SYNs, so live units read as absent.
+        server.listen(socket.SOMAXCONN)
         server.settimeout(0.3)
         self._server = server
         self._running = True
@@ -254,10 +274,14 @@ class ModbusTcpSlave(SlaveCore):
                     continue          # idle keep-alive, nothing pending
                 if len(header) < 7:
                     break
-                transaction, _proto, length, unit = struct.unpack(">HHHB", header)
-                body = self._recv_exact(conn, max(0, length - 1))
+                transaction, proto, length, unit = struct.unpack(">HHHB", header)
+                if not 2 <= length <= 254:
+                    break           # not Modbus/TCP: the stream is unusable
+                body = self._recv_exact(conn, length - 1)
                 if body is None or len(body) < length - 1:
                     break
+                if proto != 0:
+                    continue        # MB-TCP 3.1.3: not a Modbus frame, ignore
                 response = self.handle_pdu(unit, body)
                 if not response:
                     continue
@@ -379,27 +403,55 @@ class ModbusRtuSlave(SlaveCore):
         self._thread = threading.Thread(target=self._loop, daemon=True)
         self._thread.start()
 
+    @staticmethod
+    def _request_length(head: bytes):
+        """Total RTU request length from its first octets, or None if unknown.
+
+        FC 1-6: unit, function, 4 octets, CRC = 8.  FC 15/16: 7 + byte count
+        + CRC.  FC 43: unit, function, MEI, code, object id, CRC = 7.  (Every
+        frame used to be read as at least 8 octets, so an FC 43 request swallowed
+        the first octet of the next frame.)
+        """
+        function = head[1]
+        if function in (mc.FC_WRITE_MULTIPLE_COILS, mc.FC_WRITE_MULTIPLE_REGISTERS):
+            return 9 + head[6] if len(head) >= 7 else None
+        if function == mc.FC_READ_DEVICE_IDENTIFICATION:
+            return 7
+        if 1 <= function <= 6:
+            return 8
+        return None
+
     def _loop(self):
+        buffer = b""
         while self._running:
-            head = self.serial.read(7)
-            if len(head) < 7:
+            chunk = self.serial.read(256 if not buffer else 1)
+            if chunk:
+                buffer += chunk
+            elif not buffer:
                 continue
-            function = head[1]
-            if function in (mc.FC_WRITE_MULTIPLE_COILS, mc.FC_WRITE_MULTIPLE_REGISTERS):
-                nbytes = head[6]
-                rest = self.serial.read(nbytes + 2)
-                frame = head + rest
-            else:
-                rest = self.serial.read(1)
-                frame = head + rest
-            try:
-                unit, pdu = mc.parse_rtu(frame)
-            except mc.ModbusError:
-                continue
-            response = self.handle_pdu(unit, pdu)
-            if not response:
-                continue
-            self.serial.write(mc.append_crc(bytes([unit]) + response))
+            while len(buffer) >= 2:
+                need = self._request_length(buffer)
+                if need is None:
+                    if len(buffer) < 7 and buffer[1] in (mc.FC_WRITE_MULTIPLE_COILS,
+                                                         mc.FC_WRITE_MULTIPLE_REGISTERS):
+                        break
+                    if chunk:
+                        break        # unknown function: wait for the line to go quiet
+                    frame, buffer = buffer, b""
+                elif len(buffer) < need:
+                    if not chunk:
+                        buffer = b""  # t3.5 of silence mid-frame: discard it
+                    break
+                else:
+                    frame, buffer = buffer[:need], buffer[need:]
+                try:
+                    unit, pdu = mc.parse_rtu(frame)
+                except mc.ModbusError:
+                    buffer = b""     # lost sync: drop to the next silent gap
+                    break
+                response = self.handle_pdu(unit, pdu)
+                if response and unit != 0:   # MB-SL 2.1: no reply to broadcast
+                    self.serial.write(mc.append_crc(bytes([unit]) + response))
 
     def stop(self):
         self._running = False

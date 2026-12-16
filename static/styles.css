@@ -356,6 +356,10 @@ table.points thead th.sorted .sort-arrow { opacity: 1; }
 .pv { font-family: var(--mono); font-size: 12.5px; font-weight: 600; text-align: right; font-variant-numeric: tabular-nums; }
 .units { font-size: 10.5px; color: var(--ink-3); text-align: left; padding-left: 4px !important; }
 .spark { width: 96px; height: 22px; display: block; }
+/* With the point drawer open the table has ~700 px: drop the sparkline
+   column so Status (the column that matters) is never clipped. */
+.shell.drawer-open table.points .col-trend { display: none; }
+@media (max-width: 1180px) { table.points .col-trend { display: none; } }
 .spark path { fill: none; stroke: var(--blue); stroke-width: 1.4; }
 .spark path.alarm { stroke: var(--red); }
 .status-badge {
@@ -399,6 +403,9 @@ table.points thead th.sorted .sort-arrow { opacity: 1; }
   background: #fff; border: 1px solid var(--line); border-radius: 6px; padding: 8px 10px;
 }
 .audit-time { font-family: var(--mono); font-size: 10.5px; color: var(--ink-3); }
+button.alarm-row { width: 100%; text-align: left; font: inherit; color: inherit; cursor: pointer; }
+button.alarm-row:hover { border-color: #c9d6e1; background: #f9fbfd; }
+button.alarm-row:focus-visible { outline: 2px solid var(--blue); outline-offset: 1px; }
 .audit-main { font-size: 12px; }
 .audit-main b { font-weight: 650; }
 .audit-sub { font-size: 10.5px; color: var(--ink-3); margin-top: 1px; }

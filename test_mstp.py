@@ -39,7 +39,10 @@ def test_framing():
     frame = build_frame(FRAME_DATA_EXPECTING_REPLY, 5, 1, payload)
     check("preamble 55 FF", frame[:2] == b"\x55\xff", frame[:2])
     check("frame type byte", frame[2] == FRAME_DATA_EXPECTING_REPLY, frame[2])
-    check("length = data + 2", frame[5:7] == (len(payload) + 2).to_bytes(2, "big"), frame[5:7])
+    check("length = data octets only (clause 9.3)",
+          frame[5:7] == len(payload).to_bytes(2, "big"), frame[5:7])
+    check("frame = 8 header octets + data + 2 CRC octets",
+          len(frame) == 8 + len(payload) + 2, len(frame))
     parsed = parse_frame(frame)
     check("round-trip type", parsed[0] == FRAME_DATA_EXPECTING_REPLY, parsed[0])
     check("round-trip dest/src", (parsed[1], parsed[2]) == (5, 1), parsed[1:3])
@@ -50,9 +53,15 @@ def test_framing():
     corrupt[-1] ^= 0xFF
     check("corrupt frame flagged", parse_frame(bytes(corrupt))[0] in ("bad-crc", "bad-length"))
 
-    # Reference values from bacnet-stack src/bacnet/datalink/crc.c
-    check("header CRC (BACnet std)", crc_header(bytes([0x00, 0x10, 0x05, 0x00, 0x02])) == 0x73,
-          hex(crc_header(bytes([0x00, 0x10, 0x05, 0x00, 0x02]))))
+    # Reference vector (ASHRAE 135 Annex G, bacnet-stack crc unit test): a
+    # Token from 0x05 to 0x10 -- header 00 10 05 00 00 -- has CRC register
+    # 0x73, transmitted complemented as 0x8C.
+    check("header CRC (BACnet std)", crc_header(bytes([0x00, 0x10, 0x05, 0x00, 0x00])) == 0x8C,
+          hex(crc_header(bytes([0x00, 0x10, 0x05, 0x00, 0x00]))))
+    token = build_frame(0x00, 0x10, 0x05)
+    check("Token frame is 55 FF 00 10 05 00 00 8C",
+          token == bytes([0x55, 0xFF, 0x00, 0x10, 0x05, 0x00, 0x00, 0x8C]), token.hex(" "))
+    check("zero-length frame carries no data CRC", parse_frame(token)[4] == 8, parse_frame(token))
     check("data CRC (BACnet std)", crc_data(bytes([0x01, 0x22, 0x30])) == 0xBD10,
           hex(crc_data(bytes([0x01, 0x22, 0x30]))))
     check("data CRC alias", crc16(bytes([0x01, 0x22, 0x30])) == 0xBD10)

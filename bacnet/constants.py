@@ -35,42 +35,71 @@ OBJECT_TYPES = {
     31: "Timer",
     32: "Access Credential",
     33: "Access Point",
-    34: "Access Zone",
+    # 34-65 per ASHRAE 135-2020 Clause 21 BACnetObjectType (checked against
+    # bacpypes3).  This block was shifted and partly invented: Integer Value
+    # showed as "Lift", BitString Value as "Channel", and Network Port,
+    # Lighting Output and Channel -- in every current controller -- were
+    # unnamed.
+    34: "Access Rights",
     35: "Access User",
-    36: "Access Rights",
-    37: "Access Schedule",
-    38: "Web Service",
-    39: "Channel",
-    40: "Lighting Output",
-    41: "Binary Lighting Output",
-    42: "Network Port",
-    43: "Elevator Group",
-    44: "Escalator",
-    45: "Lift",
-    46: "Stage",
-    47: "Direction",
+    36: "Access Zone",
+    37: "Credential Data Input",
+    38: "Network Security",
+    39: "BitString Value",
+    40: "CharacterString Value",
+    41: "Date Pattern Value",
+    42: "Date Value",
+    43: "DateTime Pattern Value",
+    44: "DateTime Value",
+    45: "Integer Value",
+    46: "Large Analog Value",
+    47: "OctetString Value",
+    48: "Positive Integer Value",
+    49: "Time Pattern Value",
+    50: "Time Value",
+    51: "Notification Forwarder",
+    52: "Alert Enrollment",
+    53: "Channel",
+    54: "Lighting Output",
+    55: "Binary Lighting Output",
+    56: "Network Port",
+    57: "Elevator Group",
+    58: "Escalator",
+    59: "Lift",
+    60: "Staging",
+    61: "Audit Log",
+    62: "Audit Reporter",
+    63: "Color",
+    64: "Color Temperature",
 }
 
-# Object types that actually carry a present-value, and therefore status-flags.
-# Calendar, File, Program, Schedule, Trend Log, Trend Log Multiple, Event Log,
-# Notification Class, Event Enrollment, Network Port and the access-control
-# types do not.  Asking one of those for a present-value costs a round trip
-# that comes back as unknown-property -- or, on a controller that silently
-# drops inapplicable requests, a full timeout.  On a real site controller with
-# 64 Files and 79 Trend Logs that was 648 wasted requests and over a minute.
+# Object types that carry a Present_Value, per the object definitions in
+# ASHRAE 135-2020 Clause 12.  File, Program, Trend Log, Trend Log Multiple,
+# Event Log, Notification Class, Event Enrollment, Structured View, Averaging,
+# Network Port, the access-control types without a value, Elevator Group,
+# Escalator, Lift and the audit types do not.  Asking one of those for a
+# present-value costs a round trip that comes back as unknown-property -- or,
+# on a controller that silently drops inapplicable requests, a full timeout.
+# On a real site controller with 64 Files and 79 Trend Logs that was 648
+# wasted requests and over a minute.  Schedule (17) does carry one: it is the
+# value the schedule is commanding right now.
 VALUE_TYPES = {
-    0, 1, 2, 3, 4, 5, 11, 12, 13, 14, 18, 19, 21, 22, 23, 24, 28, 29,
-    30, 31, 33, 34, 35, 36, 37, 38, 39, 40, 41,
+    0, 1, 2, 3, 4, 5, 7, 11, 12, 13, 14, 17, 19, 21, 22, 23, 24, 26, 28,
+    30, 31, 37, 39, 40, 41, 42, 43, 44, 45, 46, 47, 48, 49, 50, 53, 54, 55,
+    60, 63, 64,
 }
 
-# Of those, the ones whose present-value is a REAL and which carry engineering
-# units.  Binary and multi-state objects have no units property.
-ANALOG_TYPES = {0, 1, 2, 12, 18, 23, 24}
+# Of those, the ones whose present-value is numeric and which carry an
+# Engineering Units property.  Binary and multi-state objects have none.
+ANALOG_TYPES = {0, 1, 2, 12, 23, 24, 45, 46, 48}
 
 # Short labels for table badges
 OBJECT_SHORT = {
     0: "AI", 1: "AO", 2: "AV", 3: "BI", 4: "BO", 5: "BV",
-    8: "DEV", 13: "MSI", 14: "MSO", 19: "MSV", 20: "TL",
+    6: "CAL", 8: "DEV", 10: "FILE", 12: "LOOP", 13: "MSI", 14: "MSO",
+    15: "NC", 16: "PRG", 17: "SCH", 19: "MSV", 20: "TL", 23: "ACC",
+    40: "CSV", 45: "IV", 46: "LAV", 48: "PIV", 53: "CH", 54: "LO", 55: "BLO",
+    56: "NP",
 }
 
 PROPERTIES = {

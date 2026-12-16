@@ -123,11 +123,14 @@ def main():
         with client._pending_lock:
             client._pending[ack[1]] = slot
         split = len(service_data) // 2
-        client._handle_segment(bytes([0x38, ack[1], 0, 1]) + service_data[:split], addr)
+        # Clause 20.1.5: type|SEG|MOR, invoke, sequence, proposed window,
+        # service-ACK choice -- repeated in every segment -- then the data.
+        # MOR (0x04) is set on every segment but the last.
+        client._handle_segment(bytes([0x3C, ack[1], 0, 1, 0x0E]) + service_data[:split], addr)
         check("partial segment is not accepted", not slot["event"].is_set())
-        client._handle_segment(bytes([0x38, ack[1], 1, 1]) + service_data[split:], addr)
+        client._handle_segment(bytes([0x38, ack[1], 1, 1, 0x0E]) + service_data[split:], addr)
         check("segmented response is reassembled", slot["event"].is_set()
-              and bool(slot["value"]["rpm"]), slot["value"])
+              and bool((slot["value"] or {}).get("rpm")), slot["value"])
         with client._pending_lock:
             client._pending.pop(ack[1], None)
 

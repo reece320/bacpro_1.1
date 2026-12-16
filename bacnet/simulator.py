@@ -48,6 +48,8 @@ P_OBJECT_LIST = 76
 P_MAX_APDU = 62
 P_SEGMENTATION = 107
 P_NUMBER_OF_STATES = 74
+P_ACTIVE_TEXT = 4
+P_INACTIVE_TEXT = 46
 P_STATE_TEXT = 110
 P_POLARITY = 84
 P_DATABASE_REVISION = 155
@@ -63,8 +65,11 @@ from .constants import ANALOG_TYPES, VALUE_TYPES  # noqa: F401  (re-exported)
 
 def _point(obj_type: int, instance: int, name: str, description: str,
            pv, units: Optional[int] = None, jitter: float = 0.0,
-           states: Optional[list] = None, flags: Optional[list] = None) -> dict:
+           states: Optional[list] = None, flags: Optional[list] = None,
+           texts: Optional[tuple] = None) -> dict:
+    """``texts`` is a binary object's (Active_Text, Inactive_Text)."""
     return {
+        "texts": texts,
         "type": obj_type,
         "instance": instance,
         "name": name,
@@ -152,9 +157,12 @@ def _build_routed_devices(net: int) -> dict[int, dict]:
             _point(0, 3, "Static Pressure", "Duct static pressure", 312.0, 53, 4.0),
             _point(1, 1, "Damper Position", "Damper command", 45.0, 98, 1.5),
             _point(2, 1, "Cooling Setpoint", "Occupied cooling setpoint", 23.0, 62),
-            _point(3, 1, "Fan Status", "Supply fan proof", 1),
-            _point(4, 1, "Fan Command", "Supply fan command", 1),
-            _point(5, 1, "Occupied", "Occupancy flag", 1),
+            _point(3, 1, "Fan Status", "Supply fan proof", 1,
+                   texts=("Proven", "No Flow")),
+            _point(4, 1, "Fan Command", "Supply fan command", 1,
+                   texts=("Start", "Stop")),
+            _point(5, 1, "Occupied", "Occupancy flag", 1,
+                   texts=("Occupied", "Unoccupied")),
             _point(19, 1, "Operating Mode", "Unit operating mode", 1,
                    states=["Off", "Fan Only", "Cooling", "Heating"]),
         ]
@@ -195,10 +203,12 @@ def _build_devices(large_points: int = 0, site_device: bool = False) -> dict[int
         _point(3, 1, "Supply Fan Status", "Fan proof switch", 1),
         _point(3, 2, "Filter Alarm", "Dirty filter switch", 1, flags=[1, 0, 0, 0]),
         _point(3, 3, "Freeze Stat", "Low limit freeze protection", 0),
-        _point(4, 1, "Supply Fan Command", "Fan start/stop command", 1),
+        _point(4, 1, "Supply Fan Command", "Fan start/stop command", 1,
+               texts=("Start", "Stop")),
         _point(4, 2, "Alarm Horn", "Alarm output", 0),
         _point(5, 1, "Fan Enable Flag", "Software enable flag", 1),
-        _point(5, 2, "Night Setback Flag", "Unoccupied setback active", 0),
+        _point(5, 2, "Night Setback Flag", "Unoccupied setback active", 0,
+               texts=("Setback", "Normal")),
         _point(13, 1, "Fan Speed Stage", "Physical fan speed input", 2,
                states=["Off", "Low", "Medium", "High"]),
         _point(14, 1, "Damper Mode", "Damper position command", 2,
@@ -310,6 +320,7 @@ class BacnetSimulator:
     max_props_per_object = 0
     silent_unknown_property = False
     latency = 0.0
+    max_apdu = 1476                 # 480 on MS/TP
 
     def __init__(self, port: int = DEMO_PORT, large_points: int = 0,
                  refuse_whole_array: bool = False,
@@ -630,19 +641,19 @@ class BacnetSimulator:
                 continue
             if not self._owns(device, route):
                 continue
-            # Standard I-Am (ASHRAE 135 clause 16.9.2): the device identifier
-            # is context tag 0, and the three trailing fields are context tags
-            # 1, 2 and 3.  Emitting the standard form here matters: an earlier
-            # build emitted a hand-rolled untagged variant, which let a broken
-            # I-Am decoder pass every test while real devices stayed invisible.
+            # Standard I-Am (ASHRAE 135 clause 16.9.2 / 21).  I-Am-Request is a
+            # SEQUENCE of untagged fields, so every one is *application*
+            # tagged: ObjectIdentifier, Unsigned max-APDU in octets (1476, not
+            # the 4-bit size code 5), ENUMERATED segmentation and Unsigned
+            # vendor.  This used to send ``11 05`` (an application BOOLEAN and
+            # a stray octet), ``21 03`` (Unsigned) and ``32`` (Signed), which
+            # only decoded because the BOOLEAN decoder was wrong as well.
             apdu_out = (
                 bytes([0x10, 0x00])                       # unconfirmed I-Am
-                + bytes([0xC4])                           # application tag 12, 4 octets
-                + struct.pack(">I", (8 << 22) | inst)
-                + bytes([0x11, 0x05])                     # [1] max APDU = 1476
-                + bytes([0x21, 0x03])                     # [2] segmented-both
-                + bytes([0x32])                           # [3] vendor, 2 octets
-                + struct.pack(">H", device["vendor_id"])
+                + enc.enc_objid(8, inst)                  # C4 + object identifier
+                + enc.enc_unsigned(self.max_apdu)         # 22 05 C4
+                + enc.enc_enum(3)                         # 91 03  no-segmentation (135 21)
+                + enc.enc_unsigned(device["vendor_id"])   # 22 03 E7
             )
             self._send(apdu_out, addr, device)
 
@@ -869,7 +880,9 @@ class BacnetSimulator:
         if prop == P_LOCATION:
             return device["location"], "string"
         if prop == P_MAX_APDU:
-            return 1024, "unsigned"
+            # The same value the I-Am announces: a device whose Device object
+            # contradicts its own I-Am is not one bacpro should be tested on.
+            return self.max_apdu, "unsigned"
         if prop == P_SEGMENTATION:
             return 3, "enum"
         if prop == P_DATABASE_REVISION:
@@ -946,6 +959,8 @@ class BacnetSimulator:
             if 1 <= index <= len(prio):
                 return prio[index - 1], "prio_value"
             return None, None
+        if prop in (P_ACTIVE_TEXT, P_INACTIVE_TEXT) and point.get("texts"):
+            return point["texts"][0 if prop == P_ACTIVE_TEXT else 1], "string"
         if prop == P_NUMBER_OF_STATES and point["states"]:
             return len(point["states"]), "unsigned"
         if prop == P_STATE_TEXT and point["states"]:

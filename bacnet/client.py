@@ -59,38 +59,67 @@ BVLC_RESULT_CODES = {
 DEFAULT_PORT = 47808
 DEMO_PORT = 47809
 
+# Confirmed-Request header (clause 20.1.2).  Octet 0 carries the PDU type and
+# the segmented-response-accepted (SA) bit; without SA a conformant device
+# never segments and answers a reply that does not fit in one APDU with
+# Abort segmentation-not-supported -- so a whole object list or a wide
+# ReadPropertyMultiple was refused by every real controller.  Octet 1 gives
+# the maximum segments accepted (B'110' = 64) and the maximum APDU accepted
+# (B'0101' = 1476 octets, the B/IP maximum).
+MAX_SEGMENTS_ACCEPTED = 64
+SEGMENT_WINDOW = 16          # largest actual-window-size this client grants
+CONFIRMED_REQUEST = 0x02     # PDU type 0, SA = 1
+MAX_SEGS_MAX_APDU = (0b110 << 4) | 0b0101
+
+
+# MS/TP: no segmented replies (the MS/TP client does not reassemble), and
+# max-APDU code 3 = 480 octets, the most a 501-octet MS/TP frame can carry.
+MSTP_SEGS_APDU = 0b0011
+
+
+def confirmed_header(invoke: int, service: int,
+                     segs_apdu: int = MAX_SEGS_MAX_APDU) -> bytes:
+    """The four octets that open every Confirmed-Request APDU we send.
+
+    Octet 1 is the PDU type with the segmented-response-accepted bit set only
+    when *segs_apdu* advertises segments (clause 20.1.2.4)."""
+    pdu = CONFIRMED_REQUEST if segs_apdu & 0x70 else 0x00
+    return bytes([pdu, segs_apdu & 0x7F, invoke & 0xFF, service & 0xFF])
+
 
 def parse_iam(apdu: bytes):
     """Decode an I-Am APDU into ``(instance, max_apdu, segmentation, vendor)``.
 
-    ASHRAE 135 clause 16.9.2 defines I-Am as
+    ASHRAE 135 clause 16.9.2 (ASN.1 in clause 21) defines I-Am as
 
         I-Am-Request ::= SEQUENCE {
-            deviceIdentifier        [0] BACnetObjectIdentifier,
-            maxAPDULengthAccepted   [1] Unsigned,
-            segmentationSupported   [2] Segmentation,
-            vendorID                [3] Unsigned }
+            iAmDeviceIdentifier     BACnetObjectIdentifier,
+            maxAPDULengthAccepted   Unsigned,
+            segmentationSupported   BACnetSegmentation,
+            vendorID                Unsigned16 }
 
-    so the object identifier arrives as a tagged 4-octet value.  In practice it
-    is seen as application tag 12 (octet 0xC4, what bacpypes3 and most gateways
-    send) or as context tag 0 (octet 0x0C, the literal clause 16.9.2 form).
+    The fields are untagged in the ASN.1, so on the wire every one is
+    *application* tagged: the object identifier arrives as application tag 12
+    (octet 0xC4, what bacpypes3 and every conformant device sends).  A few
+    hand-rolled stacks send context tag 0 (octet 0x0C) instead.
     Reading four raw octets from apdu[2] folds the tag octet into the object
     identifier: 0xC4020003 decodes as object type 784 instead of device type 8,
     the frame is thrown away, and *no real device is ever discovered*.  That was
     the bug behind "bacpro finds nothing on any site".
 
-    The three trailing fields are seen in the wild both context-tagged (as the
-    standard specifies) and application-tagged (bacpypes and several gateways
-    do this), so they are decoded by tag rather than by fixed offset.
+    The three trailing fields are application-tagged in the standard; a few
+    stacks context-tag them, so they are decoded by tag rather than by fixed
+    offset.  maxAPDULengthAccepted is a length in octets (1476), not the 4-bit
+    size code of a confirmed-request header.
     """
     if len(apdu) < 6:
         return None
     pos = 2
     first = apdu[pos]
     # The device identifier carries one tag octet before its four value octets.
-    # Two encodings exist in the wild: application tag 12 (0xC4, used by
-    # bacpypes3 and many gateways) and context tag 0 (0x0C, as clause 16.9.2
-    # specifies).  Both must be skipped; reading from apdu[2] instead of
+    # Two encodings exist in the wild: application tag 12 (0xC4, the standard
+    # form) and context tag 0 (0x0C, some hand-rolled stacks).  Both must be
+    # skipped; reading from apdu[2] instead of
     # apdu[3] folds the tag octet into the object identifier and every real
     # device is discarded -- the bug that made bacpro find nothing on site.
     if (first & 0xF8) == 0xC0 or (first & 0xF8) == 0x08:
@@ -141,12 +170,18 @@ def parse_iam(apdu: bytes):
 def parse_complex_ack(apdu: bytes) -> dict:
     """Decode a ReadProperty ComplexACK into {object_type, object_instance,
     property, value}."""
+    if len(apdu) < 3 or apdu[2] != 0x0C:
+        raise ValueError("not a ReadProperty-ACK")
     offset = 3
     tag, context, length, offset = enc.read_tag(apdu, offset)
+    if not (context and tag == 0 and length == 4):
+        raise ValueError("ReadProperty-ACK without an object identifier")
     obj_raw = struct.unpack(">I", apdu[offset:offset + 4])[0]
     offset += 4
     tag, context, length, offset = enc.read_tag(apdu, offset)
-    prop_id = apdu[offset]
+    # The property identifier is an Unsigned of 1-4 octets: property 300 is
+    # 0x01 0x2C.  Reading one octet labelled it property 1.
+    prop_id = int.from_bytes(apdu[offset:offset + length], "big")
     offset += length
     if offset < len(apdu):
         tag2, ctx2, len2, off2 = enc.read_tag(apdu, offset)
@@ -162,9 +197,15 @@ def parse_complex_ack(apdu: bytes) -> dict:
 
 
 RPM_SERVICE = 0x0E
+PROP_OBJECT_NAME = 77
 
 
-def encode_rpm(invoke: int, specs) -> bytes:
+def enc_object_name() -> int:
+    """Object_Name: required on every object, so a safe reachability probe."""
+    return PROP_OBJECT_NAME
+
+
+def encode_rpm(invoke: int, specs, segs_apdu: int = MAX_SEGS_MAX_APDU) -> bytes:
     """Build a ReadPropertyMultiple Confirmed-Request.
 
     ``specs`` is ``[(obj_type, instance, [prop_id | (prop_id, index), ...]), ...]``.
@@ -172,7 +213,7 @@ def encode_rpm(invoke: int, specs) -> bytes:
     the whole point: a B-BC with 3,000 points otherwise costs three round trips
     per point instead of one.
     """
-    apdu = bytes([0x00, 0x05, invoke, RPM_SERVICE])
+    apdu = confirmed_header(invoke, RPM_SERVICE, segs_apdu)
     # No opening tag around the body.  ReadPropertyMultiple-Request is a
     # SEQUENCE whose only element is an untagged SEQUENCE OF, so the service
     # data starts straight at the first ReadAccessSpecification.  Wrapping it
@@ -806,10 +847,11 @@ class BacnetClient:
             self._handle_iam(apdu, addr, info, via, local_port)
             return
 
-        if pdu_type == 0x30 and (apdu[0] & 0x08) and len(apdu) >= 4:
-            # Segmented ComplexACK: the service choice is replaced by a sequence
-            # number and window size, and the payload arrives over several APDUs.
-            self._handle_segment(apdu, addr)
+        if pdu_type == 0x30 and (apdu[0] & 0x08):
+            # Segmented ComplexACK (clause 20.1.5): sequence number and proposed
+            # window size sit between the invoke ID and the service-ACK choice,
+            # and the service data arrives over several APDUs.
+            self._handle_segment(apdu, addr, info)
             return
 
         if pdu_type in (0x20, 0x30, 0x50, 0x60, 0x70) and len(apdu) >= 2:
@@ -817,6 +859,8 @@ class BacnetClient:
             with self._pending_lock:
                 slot = self._pending.get(invoke)
             if slot is None:
+                return
+            if not self._reply_matches(slot, addr, info, apdu):
                 return
             if pdu_type == 0x20:  # SimpleACK (WriteProperty success)
                 slot["value"] = {"ok": True}
@@ -847,49 +891,127 @@ class BacnetClient:
                     f"Request aborted by device ({abort_text(reason)})")
             slot["event"].set()
 
-    def _handle_segment(self, apdu: bytes, addr):
-        """Accumulate one segment of a segmented ComplexACK and acknowledge it.
+    @staticmethod
+    def _reply_matches(slot: dict, addr, info, apdu: bytes) -> bool:
+        """Is this APDU the answer to the request held in *slot*?
 
-        The last segment is recognised by asking the request's own parser whether
-        the buffer is now a complete APDU.  BACnet has no explicit "final
-        segment" flag -- the receiver is expected to know the shape of what it
-        asked for -- and for RPM the closing tags make that unambiguous.
+        A transaction is identified by the peer *and* the invoke ID (ASHRAE
+        135 5.4), not by the invoke ID alone.  Invoke IDs wrap every 255
+        requests, and a parallel point load wraps them in seconds, so a late
+        reply from device A for an ID that has since been reused for device B
+        was accepted as B's value.  The reply must come from the address the
+        request went to, carry the routed device's SNET/SADR when the request
+        carried DNET/DADR, and (for an ACK or Error) name the same service.
         """
-        invoke, seq, window = apdu[1], apdu[2], apdu[3]
-        payload = apdu[4:]
+        dest = slot.get("dest")
+        if dest is None:
+            return True                        # a hand-built slot (tests)
+        kwargs = slot.get("kwargs") or {}
+        if kwargs.get("dnet") is not None:
+            if info is None or info.get("snet") != kwargs["dnet"]:
+                return False
+            if bytes(info.get("sadr") or b"") != bytes(kwargs.get("dadr") or b""):
+                return False
+        else:
+            try:
+                if (str(addr[0]), int(addr[1])) != (str(dest[0]), int(dest[1])):
+                    return False
+            except (TypeError, ValueError, IndexError):
+                return False
+        pdu_type = apdu[0] & 0xF0 if apdu else 0
+        service = slot.get("service")
+        if service is not None and pdu_type in (0x20, 0x30, 0x50):
+            at = 4 if (pdu_type == 0x30 and apdu[0] & 0x08) else 2
+            if len(apdu) > at and apdu[at] != service:
+                return False
+        return True
+
+    def _handle_segment(self, apdu: bytes, addr, info=None):
+        """Receive one segment of a segmented ComplexACK (ASHRAE 135 5.4.4).
+
+        Header (clause 20.1.5): type|SEG|MOR, invoke ID, sequence number,
+        proposed window size, service-ACK choice -- the service choice is
+        repeated in *every* segment and is not part of the service data.  The
+        last segment is the one with MOR (more-follows) clear.
+
+        Windowing follows the requesting-user state machine: the first segment
+        is acknowledged at once with the actual window size, later segments
+        are acknowledged at the end of each window and on the last one, and a
+        segment out of order is discarded with a negative SegmentACK naming
+        the last one received in order.  Every SegmentACK goes back exactly the
+        way the request went -- same socket, same destination, same DNET/DADR
+        -- or a router cannot deliver it and the server gives up.
+        """
+        if len(apdu) < 5:
+            return
+        more = bool(apdu[0] & 0x04)
+        invoke, seq, proposed, service = apdu[1], apdu[2], apdu[3], apdu[4]
+        payload = apdu[5:]
         with self._pending_lock:
             slot = self._pending.get(invoke)
-            if slot is None:
+            if slot is None or not self._reply_matches(slot, addr, info, apdu):
                 return
             buf = slot.get("segments")
             if buf is None:
-                buf = slot["segments"] = {"next": 0, "data": b""}
-        if seq == buf["next"]:
-            buf["data"] += payload
-            buf["next"] = seq + 1
-        elif seq > buf["next"]:
-            # Out of order: re-acknowledge the last good segment and wait.
-            self._send_segment_ack(addr, invoke, buf["next"] - 1, 1)
+                if seq != 0:
+                    return                    # not the start of a response
+                window = max(1, min(proposed or 1, SEGMENT_WINDOW))
+                buf = slot["segments"] = {"next": 0, "data": bytearray(),
+                                          "count": 0, "window": window,
+                                          "start": 0, "service": service}
+            slot["last_rx"] = time.time()
+            expected = buf["next"]
+            if seq != expected:
+                last = (expected - 1) & 0xFF
+                buf["start"] = last
+                ack = (invoke, last, buf["window"], True)
+                complete = False
+            else:
+                buf["data"] += payload
+                buf["next"] = (seq + 1) & 0xFF
+                buf["count"] += 1
+                complete = not more
+                if buf["count"] == 1 or complete or \
+                        ((seq - buf["start"]) & 0xFF) >= buf["window"]:
+                    buf["start"] = seq
+                    ack = (invoke, seq, buf["window"], False)
+                else:
+                    ack = None
+                if buf["count"] > MAX_SEGMENTS_ACCEPTED:
+                    slot["error"] = BacnetError(
+                        "Segmented reply exceeded the segments this client accepts")
+                    slot["event"].set()
+                    return
+        if ack:
+            self._send_segment_ack(slot, *ack)
+        if not complete:
             return
-
-        self._send_segment_ack(addr, invoke, seq, 1)
-
-        parser = slot.get("segment_parser")
-        if parser is None:
-            return
+        data = bytes(buf["data"])
         try:
-            result = parser(buf["data"])
-        except Exception:  # noqa: BLE001 - incomplete buffer, keep waiting
-            return
-        slot["value"] = result
+            if buf["service"] == RPM_SERVICE:
+                slot["value"] = {"rpm": parse_rpm_ack(data)}
+            else:
+                slot["value"] = parse_complex_ack(
+                    bytes([0x30, invoke, buf["service"]]) + data)
+        except Exception as exc:  # noqa: BLE001
+            slot["error"] = BacnetError(f"Malformed segmented ComplexACK: {exc}")
         slot["event"].set()
 
-    def _send_segment_ack(self, addr, invoke: int, seq: int, window: int):
-        # SegmentACK: PDU type 4, server bit clear (we are the client),
-        # negative-ack clear, then invoke-id / sequence-number / window-size.
-        ack = bytes([0x40, invoke & 0xFF, seq & 0xFF, window & 0xFF])
+    def _send_segment_ack(self, slot: dict, invoke: int, seq: int, window: int,
+                          nak: bool = False):
+        """SegmentACK-PDU (clause 20.1.6), sent the way the request went."""
+        # PDU type 4, negative-ACK bit, server bit clear (we are the client).
+        ack = bytes([0x40 | (0x02 if nak else 0x00), invoke & 0xFF,
+                     seq & 0xFF, window & 0xFF])
+        kwargs = slot.get("kwargs") or {}
+        sock = slot.get("sock") or self.sock
+        dest = slot.get("dest")
+        if dest is None:
+            return
+        npdu = self._npdu(ack, dnet=kwargs.get("dnet"), dadr=kwargs.get("dadr"),
+                          hop=kwargs.get("hop", 255))
         try:
-            self.sock.sendto(self._bvlc(BVLC_UNICAST, self._npdu(ack)), addr)
+            sock.sendto(self._bvlc(BVLC_UNICAST, npdu), tuple(dest))
         except OSError:
             pass
 
@@ -1023,12 +1145,24 @@ class BacnetClient:
     def _send_plan(self, address, device=None) -> tuple:
         """Ordered list of ``(socket, destination, npdu_kwargs)`` to try.
 
-        The order is deliberate.  A routed or relayed device is tried with its
-        routing information first, because a bare unicast to a router is not
-        merely suboptimal -- it is dropped without a reply.  A plain device is
-        tried on the socket that heard it, then on 47808 (some stacks only
-        accept requests sourced from the well-known port), then out of every
-        adapter in turn for a multi-homed host.
+        One rule governs the whole ladder: **every rung reaches the same
+        device.**  Only the *source* socket may change from rung to rung (the
+        one that heard the device, the well-known 47808 receiver, then each
+        adapter for a multi-homed host).  The destination never does:
+
+        * A B/IP address is an IP address *and* a UDP port (Annex J.1).  The
+          same host on 47808 is a different BACnet node, so a request for a
+          device that answered from :47809 is never re-sent to :47808.
+        * A BBMD relays broadcasts only (Annex J.4.5).  A plain unicast sent to
+          a BBMD is processed by the BBMD itself, and a BBMD that is also a
+          controller wrote its own object and reported success.  A relayed
+          device is reached at its own B/IP address.
+        * Behind a router the IP is the *router's*.  A request without
+          DNET/DADR is answered by the router as itself, so a routed device is
+          only ever addressed with its DNET/DADR (ASHRAE 135 6.2.2).  Network
+          numbers are unique in the internetwork, so a routed request may go
+          through the BBMD as well as the router: either way it lands on the
+          one device that DNET/DADR names.
 
         Returns ``(plan, pinned)``.  ``pinned`` is true when the first rung is
         the route that last worked for this device, in which case the caller
@@ -1052,58 +1186,55 @@ class BacnetClient:
             seen.add(marker)
             plan.append((sock, dest, kwargs))
 
+        snet, sadr = route.get("snet"), route.get("sadr")
+        via = route.get("via")
+        routed = snet is not None and bool(sadr)
+        routing = {"dnet": snet, "dadr": sadr} if routed else {}
+
+        def same_device(dest, kwargs) -> bool:
+            if routed:
+                return (kwargs.get("dnet") == snet
+                        and bytes(kwargs.get("dadr") or b"") == bytes(sadr))
+            return tuple(dest) == (host, port) and kwargs.get("dnet") is None
+
         # A route that has already carried a confirmed request is worth
         # trusting: trying it first means a write costs one round trip instead
         # of walking the whole ladder.  It stays first only for a few minutes,
         # so a device that moves is re-learned rather than stuck.
-        snet, sadr = route.get("snet"), route.get("sadr")
-        via = route.get("via")
-        # Behind a router the IP is the *router's*.  A request without
-        # DNET/DADR is answered by the router as itself -- and a router that is
-        # also a controller owns objects with the same identifiers (AO 1, AV 1)
-        # as the devices behind it.  Falling back to a plain unicast once the
-        # routed rung timed out wrote the router's own AO 1 and reported
-        # success.  A routed device is therefore only ever addressed with its
-        # DNET/DADR (ASHRAE 135 6.2.2), and a non-routed rung is never pinned.
-        behind_router = snet is not None and bool(sadr) and not via
-
         pinned = False
         winner = route.get("winner")
-        if winner and time.time() - winner.get("at", 0) < 300:
-            if not behind_router or (winner.get("kwargs") or {}).get("dnet") is not None:
-                add(winner.get("sock"), tuple(winner["dest"]), dict(winner["kwargs"]))
-                pinned = bool(plan)
+        if (winner and time.time() - winner.get("at", 0) < 300
+                and same_device(winner["dest"], winner.get("kwargs") or {})):
+            add(winner.get("sock"), tuple(winner["dest"]), dict(winner["kwargs"]))
+            pinned = bool(plan)
 
-        # Prefer the socket that heard the device.
-        preferred = None
+        # Source sockets, best first: the one that heard the device, then the
+        # well-known 47808 receiver (some stacks only answer requests sourced
+        # from it), then every adapter in turn for a multi-homed host.
+        sources = []
         if route.get("local_port"):
             for entry in self.socks:
                 if entry.get("port") == route["local_port"]:
-                    preferred = entry["sock"]
+                    sources.append(entry["sock"])
                     break
         recv = next((e for e in self.socks if e.get("role") == "recv"), None)
-        base = preferred or (recv["sock"] if recv else self.sock)
-
-        if via:
-            # Behind a BBMD: address the device, send to the BBMD.
-            add(base, tuple(via), {"dnet": snet, "dadr": sadr, "snet": 0})
-            add(base, tuple(via), {"dnet": snet, "dadr": sadr, "snet": 0,
-                                   "hop": 1})
-        if snet is not None and sadr:
-            # Behind a router: the IP is the router, the DNET is where the
-            # device lives.
-            add(base, (host, port), {"dnet": snet, "dadr": sadr, "snet": 0})
-            add(base, (host, port), {"dnet": snet, "dadr": sadr, "snet": 0,
-                                     "hop": 1})
-        if behind_router:
-            return plan, pinned
-
-        add(base, (host, port), {})
-        if port != DEFAULT_PORT:
-            add(base, (host, DEFAULT_PORT), {})
+        sources.append(recv["sock"] if recv else self.sock)
         for entry in self.socks:
             if entry.get("role") == "send" and not entry.get("loopback"):
-                add(entry["sock"], (host, port), {})
+                sources.append(entry["sock"])
+        base = sources[0]
+
+        if routed:
+            if via:
+                # Relayed by a BBMD from a remote network: the BBMD side is the
+                # path that works across NAT; the router's own address second.
+                add(base, tuple(via), dict(routing))
+            add(base, (host, port), dict(routing))
+            add(base, (host, port), dict(routing, hop=1))
+            return plan, pinned
+
+        for sock in sources:
+            add(sock, (host, port), {})
         return plan, pinned
 
     def _record_attempt(self, address, strategy: str, ok: bool, ms: float) -> None:
@@ -1131,20 +1262,37 @@ class BacnetClient:
         return "direct unicast"
 
     def _transact(self, build_apdu, address, timeout: float, retries: int,
-                  label: str, segment_parser=None, device=None):
+                  label: str, segment_parser=None, device=None,
+                  write: bool = False):
         """Send a confirmed request, walking the route ladder until one answers.
 
         Returns the slot value: ``{"ok": True}`` for a SimpleACK, the parsed
         ComplexACK, or ``{"rpm": [...]}`` for ReadPropertyMultiple.  Raises the
-        last error if every strategy and retry fails.
+        device's Error/Reject/Abort, or a timeout once every rung is spent.
+
+        Any answer from the device ends the transaction (ASHRAE 135 5.4: one
+        request, one transaction).  Every rung reaches the same device (see
+        ``_send_plan``), so an Error-PDU on one rung is the device's verdict on
+        all of them; walking on re-sent a refused write once per rung and made
+        every unknown-property cost a round trip per rung.
+
+        ``write`` marks a request with side effects.  Once a route has carried
+        a confirmed request it is the only one used, with the whole timeout,
+        so a slow device is waited for rather than written to again from a
+        second socket.  (``segment_parser`` is accepted for compatibility;
+        segmented replies are reassembled by service choice.)
         """
         last_error: Optional[Exception] = None
         plan, pinned = self._send_plan(address, device)
         if not plan:
             plan = [(self.sock, tuple(address), {})]
             pinned = False
+        if write and pinned:
+            plan = plan[:1]
 
-        for attempt in range(max(0, retries) + 1):
+        attempts_left = max(0, retries) + 1
+        while attempts_left > 0:
+            attempts_left -= 1
             # The ladder must not multiply the timeout.  A silent device with
             # four candidate routes has to cost the same wall-clock as one with
             # a single route, or a scan of 500 devices becomes unusable.  Each
@@ -1153,77 +1301,119 @@ class BacnetClient:
             # The exception is a pinned rung: it has already answered, so it
             # gets the whole timeout and only falls back to the ladder if it
             # goes quiet.
+            #
+            # Every rung reaches the same device, so a rung whose share ran out
+            # keeps listening: its late reply is as good as any other, and a
+            # device that takes 1.2 s of a 2 s timeout is not written off just
+            # because its first rung was only given 1 s.
             deadline = time.time() + timeout
-            for index, (sock, dest, kwargs) in enumerate(plan):
-                invoke = self._next_invoke()
-                slot = {"event": threading.Event(), "value": None,
-                        "error": None}
-                if segment_parser is not None:
-                    slot["segment_parser"] = segment_parser
-                with self._pending_lock:
-                    self._pending[invoke] = slot
-
-                apdu = build_apdu(invoke)
-                npdu = self._npdu(apdu, expecting_reply=True, **kwargs)
-                frame = self._bvlc(BVLC_UNICAST, npdu)
-                strategy = self._strategy_name(kwargs)
-                started = time.time()
-                try:
-                    sock.sendto(frame, dest)
-                except OSError as exc:
+            answered = threading.Event()
+            outstanding: list[tuple] = []        # (invoke, slot, rung, strategy, started)
+            winner = None
+            requeue = False
+            try:
+                for index, (sock, dest, kwargs) in enumerate(plan):
+                    invoke = self._next_invoke()
+                    apdu = build_apdu(invoke)
+                    slot = {"event": answered, "value": None, "error": None,
+                            "sock": sock, "dest": tuple(dest),
+                            "kwargs": dict(kwargs),
+                            "service": apdu[3] if len(apdu) > 3 else None}
                     with self._pending_lock:
-                        self._pending.pop(invoke, None)
-                    last_error = BacnetError(f"Send failed: {exc}")
-                    self._record_attempt(address, strategy, False,
-                                         (time.time() - started) * 1000)
-                    continue
+                        self._pending[invoke] = slot
 
-                remaining = max(0.0, deadline - time.time())
-                if pinned and index == 0:
-                    wait = remaining
-                else:
-                    rungs_left = max(1, len(plan) - index)
-                    wait = remaining if rungs_left == 1 else max(0.25,
-                                                                 remaining / rungs_left)
-                if slot["event"].wait(wait):
-                    with self._pending_lock:
-                        self._pending.pop(invoke, None)
-                    self._record_attempt(address, strategy, True,
-                                         (time.time() - started) * 1000)
-                    if slot["error"]:
-                        last_error = slot["error"]
-                        # A Reject or Abort is the device answering the service
-                        # itself -- definitive for this address, so do not spend
-                        # another rung (and another 250 ms) asking the same
-                        # question a different way.  A plain Error PDU is left
-                        # to walk the ladder: on a routed segment it can mean
-                        # "wrong DNET on this rung", which the next rung fixes.
-                        message = str(slot["error"]).lower()
-                        if "reject" in message or "abort" in message:
-                            break
+                    npdu = self._npdu(apdu, expecting_reply=True, **kwargs)
+                    frame = self._bvlc(BVLC_UNICAST, npdu)
+                    strategy = self._strategy_name(kwargs)
+                    started = time.time()
+                    try:
+                        sock.sendto(frame, dest)
+                    except OSError as exc:
+                        with self._pending_lock:
+                            self._pending.pop(invoke, None)
+                        last_error = BacnetError(f"Send failed: {exc}")
+                        self._record_attempt(address, strategy, False,
+                                             (time.time() - started) * 1000)
                         continue
-                    self._pin_route(address, sock, dest, kwargs, device)
-                    result = slot["value"]
-                    if isinstance(result, dict) and result.get("ok"):
-                        return result
-                    return result
+                    outstanding.append((invoke, slot, (sock, dest, kwargs),
+                                        strategy, started))
 
+                    remaining = max(0.0, deadline - time.time())
+                    if (pinned and index == 0) or index == len(plan) - 1:
+                        wait = remaining
+                    else:
+                        rungs_left = max(1, len(plan) - index)
+                        wait = max(0.25, remaining / rungs_left)
+                    if self._wait_reply(answered, [o[1] for o in outstanding],
+                                        wait, timeout):
+                        winner = next((o for o in outstanding
+                                       if o[1]["value"] is not None
+                                       or o[1]["error"] is not None), None)
+                        if winner is not None:
+                            break
+                    last_error = BacnetTimeout(
+                        f"No reply from {address[0]}:{address[1]} for {label} "
+                        f"({strategy})")
+                    if pinned and index == 0:
+                        # The pinned route has gone quiet.  Drop it and walk
+                        # the full ladder on the next pass rather than trust it.
+                        self._clear_pin(address, device)
+                        if write:
+                            # The write went out on the route that worked and
+                            # may have been executed: never re-send it on
+                            # another socket on the strength of a lost reply.
+                            break
+                        requeue = True
+                        break
+            finally:
                 with self._pending_lock:
-                    self._pending.pop(invoke, None)
+                    for invoke, *_rest in outstanding:
+                        self._pending.pop(invoke, None)
+
+            if winner is not None:
+                _invoke, slot, (sock, dest, kwargs), strategy, started = winner
+                self._record_attempt(address, strategy, True,
+                                     (time.time() - started) * 1000)
+                # The device answered on this rung, so it is reachable this way
+                # whatever it said.
+                self._pin_route(address, sock, dest, kwargs, device)
+                if slot["error"]:
+                    raise slot["error"]
+                return slot["value"]
+            for _invoke, _slot, _rung, strategy, started in outstanding:
                 self._record_attempt(address, strategy, False,
                                      (time.time() - started) * 1000)
-                last_error = BacnetTimeout(
-                    f"No reply from {address[0]}:{address[1]} for {label} "
-                    f"({strategy})"
-                )
-                if pinned and index == 0:
-                    # The pinned route has gone quiet.  Drop it and walk the
-                    # full ladder on the next pass rather than trusting it.
-                    self._clear_pin(address, device)
-                    plan, pinned = self._send_plan(address, device)
-                    deadline = time.time() + timeout
+            if write:
+                break
+            if requeue:
+                plan, pinned = self._send_plan(address, device)
+                if plan:
+                    attempts_left += 1      # a stale pin is not an attempt
 
         raise last_error or BacnetTimeout(f"{label} timed out")
+
+    @staticmethod
+    def _wait_reply(event: threading.Event, slots: list, wait: float,
+                    segment_timeout: float) -> bool:
+        """Wait for a reply; keep waiting while a segmented one is arriving.
+
+        A segmented ComplexACK can legitimately take longer than one APDU
+        timeout to arrive in full.  Each segment restarts the clock (the
+        segment timeout of clause 5.4), so a long object list is not cut off
+        mid-transfer while a silent device still times out on schedule.
+        """
+        if event.wait(wait):
+            return True
+        while True:
+            receiving = [s for s in slots if s.get("segments") is not None]
+            if not receiving:
+                return event.is_set()
+            quiet = time.time() - max(s.get("last_rx", 0) for s in receiving)
+            left = max(0.25, segment_timeout) - quiet
+            if left <= 0:
+                return event.is_set()
+            if event.wait(left):
+                return True
 
     def _resolve_route_key(self, address, device=None):
         """The key of the route actually stored for this device/address."""
@@ -1273,7 +1463,7 @@ class BacnetClient:
             slot = {"event": threading.Event(), "value": None, "error": None}
             with self._pending_lock:
                 self._pending[invoke] = slot
-            apdu = bytes([0x00, 0x05, invoke, 0x0C])
+            apdu = confirmed_header(invoke, 0x0C)
             apdu += enc.ctx_objid(0, 8, instance)
             apdu += enc.ctx_uint(1, 77)          # object-name
             frame = self._bvlc(BVLC_UNICAST,
@@ -1775,7 +1965,7 @@ class BacnetClient:
         timeout = self.timeout if timeout is None else timeout
 
         def build(invoke):
-            apdu = bytes([0x00, 0x05, invoke, 0x0C])  # Confirmed-Request, ReadProperty
+            apdu = confirmed_header(invoke, 0x0C)  # ReadProperty
             apdu += enc.ctx_objid(0, obj_type, instance)
             apdu += enc.ctx_uint(1, prop_id)
             if array_index is not None:
@@ -1833,11 +2023,30 @@ class BacnetClient:
                        prop_id: int, value, priority=None,
                        array_index=None, timeout=None, retries: int = 0,
                        device: Optional[int] = None):
-        """Write a property.  ``value=None`` relinquishes the priority slot."""
+        """Write a property.  ``value=None`` relinquishes the priority slot.
+
+        A write is sent exactly once, on a route the device has already
+        answered on.  When no route is pinned yet, a ReadProperty of the
+        target's Object_Name finds one first (a read is safe to try on several
+        sockets; a write is not).  A device that does not answer that read is
+        not written at all.  A write whose reply is lost is never re-sent: it
+        may already have been executed.
+        """
         timeout = self.timeout if timeout is None else timeout
+        _plan, pinned = self._send_plan(address, device)
+        if not pinned:
+            try:
+                self.read_property(address, obj_type, instance,
+                                   enc_object_name(), timeout=timeout,
+                                   retries=0, device=device)
+            except BacnetTimeout as exc:
+                raise BacnetTimeout(
+                    f"{exc}. The device did not answer, so nothing was written.")
+            except BacnetError:
+                pass        # it answered (with an error): the route is pinned
 
         def build(invoke):
-            apdu = bytes([0x00, 0x05, invoke, 0x0F])
+            apdu = confirmed_header(invoke, 0x0F)
             apdu += enc.ctx_objid(0, obj_type, instance)
             apdu += enc.ctx_uint(1, prop_id)
             if array_index is not None:
@@ -1847,7 +2056,13 @@ class BacnetClient:
                 apdu += enc.ctx_uint(4, priority)
             return apdu
 
-        self._transact(build, address, timeout, retries,
-                       f"WriteProperty {obj_type}:{instance} property {prop_id}",
-                       device=device)
+        try:
+            self._transact(build, address, timeout, 0,
+                           f"WriteProperty {obj_type}:{instance} property {prop_id}",
+                           device=device, write=True)
+        except BacnetTimeout as exc:
+            raise BacnetTimeout(
+                f"{exc}. The write was sent once and its reply was lost: the "
+                f"device may have applied it. Read the value back before "
+                f"writing again.")
         return True

@@ -111,7 +111,9 @@ def test_live_scan():
         # one, a broken decoder still passed every test while real devices were
         # invisible on site -- so check the fields, not just the instance.
         first = client.who_is(targets=target, timeout=1.2)[0]
-        check("I-Am carries the right max APDU", first.get("max_apdu") == 5,
+        # maxAPDULengthAccepted is a length in octets (16.9.2), not the 4-bit
+        # size code of a confirmed-request header.
+        check("I-Am carries the right max APDU", first.get("max_apdu") == 1476,
               first.get("max_apdu"))
         check("I-Am carries the right segmentation", first.get("segmentation") == 3,
               first.get("segmentation"))
@@ -654,8 +656,9 @@ def test_rpm_encoding():
     from bacnet.client import encode_rpm
 
     ours = encode_rpm(1, [(8, 777, [77, 70])])
-    # Header 00 05 invoke service, then the service body.
-    check("RPM header is a confirmed request", ours[:3] == bytes([0x00, 0x05, 0x01]), ours[:3].hex())
+    # Header: type 0 with SA set (segmented replies accepted), 64 segments /
+    # 1476 octets, invoke, service (135 20.1.2), then the service body.
+    check("RPM header is a confirmed request", ours[:3] == bytes([0x02, 0x65, 0x01]), ours[:3].hex())
     check("RPM service choice is 0x0E", ours[3] == 0x0E, hex(ours[3]))
     check("RPM body has no outer opening tag", ours[4] != 0x0E, hex(ours[4]))
 

@@ -39,6 +39,9 @@ class TcpTransport(ModbusTransport):
         self.timeout = timeout
         self._sock: socket.socket | None = None
         self._lock = threading.Lock()
+        # Set when the slave refused, reset or closed the connection (rather
+        # than simply not answering in time): a scan re-asks those units.
+        self.peer_closed = False
 
     def _connect(self):
         if self._sock is not None:
@@ -48,7 +51,33 @@ class TcpTransport(ModbusTransport):
         sock.setsockopt(socket.IPPROTO_TCP, socket.TCP_NODELAY, 1)
         self._sock = sock
 
-    def exchange(self, adu: bytes) -> bytes:
+    # MBAP Length counts the unit id plus the PDU (MB-TCP 3.1.3): at least a
+    # unit and a function code, at most a unit and a 253-octet PDU.
+    MBAP_MIN_LENGTH = 2
+    MBAP_MAX_LENGTH = 254
+
+    def _read_frame(self, deadline: float):
+        """One MBAP frame, or ``None`` if *deadline* passes before it starts.
+
+        A frame that starts but does not finish, or whose header is not a
+        Modbus header (protocol id 0, sane length), leaves the stream out of
+        step: that raises, and the caller drops the connection.
+        """
+        header = self._recv_until(7, deadline)
+        if not header:
+            return None
+        if len(header) < 7:
+            raise mc.ModbusError("timed out mid-frame waiting for the slave")
+        txn, proto, length, _unit = struct.unpack(">HHHB", header)
+        if proto != 0 or not self.MBAP_MIN_LENGTH <= length <= self.MBAP_MAX_LENGTH:
+            raise mc.ModbusError(
+                f"not a Modbus/TCP reply (protocol id {proto}, length {length})")
+        body = self._recv_until(length - 1, deadline + self.timeout)
+        if len(body) < length - 1:
+            raise mc.ModbusError("connection closed mid-frame")
+        return txn, header + body
+
+    def exchange(self, adu: bytes, timeout: float | None = None) -> bytes:
         """Send one ADU and return the reply carrying the same transaction id.
 
         Modbus Messaging on TCP/IP 3.1.3: the transaction identifier pairs a
@@ -59,23 +88,18 @@ class TcpTransport(ModbusTransport):
         nothing stale can be left in the stream (the next call reconnects).
         """
         want = struct.unpack(">H", adu[:2])[0]
+        wait = self.timeout if timeout is None else float(timeout)
         with self._lock:
             try:
                 self._connect()
                 self._sock.sendall(adu)
-                deadline = time.monotonic() + self.timeout
+                deadline = time.monotonic() + wait
                 while True:
-                    header = self._recv_exact(7)
-                    if len(header) < 7:
-                        raise mc.ModbusError("connection closed before MBAP header")
-                    txn, _proto, length, _unit = struct.unpack(">HHHB", header)
-                    body = self._recv_exact(max(0, length - 1))
-                    if len(body) < max(0, length - 1):
-                        raise mc.ModbusError("connection closed mid-frame")
-                    if txn == want:
-                        return header + body
-                    if time.monotonic() >= deadline:
+                    frame = self._read_frame(deadline)
+                    if frame is None:
                         raise mc.ModbusError("timed out waiting for the slave")
+                    if frame[0] == want:
+                        return frame[1]
             except (mc.ModbusError, OSError):
                 self.close()
                 raise
@@ -87,59 +111,57 @@ class TcpTransport(ModbusTransport):
         header lets a master have many requests in flight on one socket.  A
         unit sweep therefore costs one round trip rather than four, and a unit
         that does not exist costs one timeout rather than four.
+
+        Every reply that arrives before the deadline is collected.  (This used
+        to give up at the first 250 ms without a byte, whatever timeout was
+        asked for, so a gateway answering in 300 ms read as absent.)
         """
         if not adus:
             return []
-        deadline = time.monotonic() + (timeout if timeout is not None else self.timeout)
+        wait = self.timeout if timeout is None else float(timeout)
+        wanted = {struct.unpack(">H", adu[:2])[0] for adu in adus if len(adu) >= 2}
+        results: dict[int, bytes] = {}
         with self._lock:
-            self._connect()
+            self.peer_closed = False
             try:
+                self._connect()
                 self._sock.sendall(b"".join(adus))
-            except OSError:
-                self.close()
-                return [None] * len(adus)
-            wanted = {}
-            for adu in adus:
-                if len(adu) >= 2:
-                    wanted[struct.unpack(">H", adu[:2])[0]] = None
-            results: dict[int, bytes] = {}
-            while len(results) < len(wanted):
-                remaining = deadline - time.monotonic()
-                if remaining <= 0:
-                    break
-                try:
-                    self._sock.settimeout(min(remaining, 0.25))
-                    header = self._recv_exact(7)
-                except (socket.timeout, OSError):
-                    if time.monotonic() >= deadline:
+                deadline = time.monotonic() + wait
+                while len(results) < len(wanted):
+                    frame = self._read_frame(deadline)
+                    if frame is None:
                         break
-                    continue
-                if len(header) < 7:
-                    break
-                txn, _proto, length, _unit = struct.unpack(">HHHB", header)
-                body = self._recv_exact(max(0, length - 1))
-                if len(body) < max(0, length - 1):
-                    break
-                if txn in wanted:
-                    results[txn] = header + body
-            try:
-                self._sock.settimeout(self.timeout)
-            except OSError:
-                pass
+                    if frame[0] in wanted:
+                        results[frame[0]] = frame[1]
+            except (mc.ModbusError, OSError) as exc:
+                if isinstance(exc, OSError) or "closed" in str(exc):
+                    self.peer_closed = True
+                self.close()
         return [results.get(struct.unpack(">H", a[:2])[0]) if len(a) >= 2 else None
                 for a in adus]
 
-    def _recv_exact(self, count: int) -> bytes:
+    def _recv_until(self, count: int, deadline: float) -> bytes:
+        """Up to *count* octets, stopping at *deadline* or end of stream."""
         chunks = bytearray()
         while len(chunks) < count:
+            remaining = deadline - time.monotonic()
+            if remaining <= 0:
+                break
+            self._sock.settimeout(remaining)
             try:
                 chunk = self._sock.recv(count - len(chunks))
             except socket.timeout:
-                raise mc.ModbusError("timed out waiting for the slave")
-            if not chunk:
                 break
+            if not chunk:
+                self.peer_closed = True
+                if chunks:
+                    break
+                raise mc.ModbusError("connection closed by the slave")
             chunks.extend(chunk)
         return bytes(chunks)
+
+    def _recv_exact(self, count: int) -> bytes:
+        return self._recv_until(count, time.monotonic() + self.timeout)
 
     def close(self):
         if self._sock is not None:
@@ -167,6 +189,9 @@ class RtuTransport(ModbusTransport):
 
         self.port = port
         self.baudrate = int(baudrate)
+        self.parity = str(parity).upper()[:1] or "N"
+        self.stopbits = int(stopbits)
+        self.bytesize = int(bytesize)
         self.timeout = timeout
         self._serial = serial.Serial(
             port=port, baudrate=int(baudrate), bytesize=int(bytesize),
@@ -198,30 +223,69 @@ class RtuTransport(ModbusTransport):
             return 0.00175
         return (3.5 * 11) / baudrate
 
-    def exchange(self, adu: bytes) -> bytes:
+    def exchange(self, adu: bytes, timeout: float | None = None) -> bytes:
+        wait = getattr(self, "timeout", 1.0) if timeout is None else float(timeout)
         with self._lock:
             # Honour the silent interval before starting a new frame.
             time.sleep(getattr(self, "_frame_gap", 0.004))
             self._serial.reset_input_buffer()
             self._serial.write(adu)
             self._serial.flush()
-            head = self._read_exact(3)
+            deadline = time.monotonic() + max(0.05, wait)
+            head = self._read_exact(3, deadline)
             if len(head) < 3:
                 raise mc.ModbusError("timed out waiting for the slave")
+            # Once the reply has started, its octets follow back to back; give
+            # the rest a fresh allowance rather than whatever was left.
+            deadline = max(deadline, time.monotonic() + max(0.05, wait))
             function = head[1]
             if function & 0x80:
-                tail = self._read_exact(2)
+                tail = self._read_exact(2, deadline)
             elif function in (mc.FC_READ_COILS, mc.FC_READ_DISCRETE_INPUTS,
                               mc.FC_READ_HOLDING_REGISTERS, mc.FC_READ_INPUT_REGISTERS):
-                tail = self._read_exact(head[2] + 2)
+                tail = self._read_exact(head[2] + 2, deadline)
+            elif function == mc.FC_READ_DEVICE_IDENTIFICATION:
+                tail = self._read_device_id_tail(head, deadline)
             else:
-                tail = self._read_exact(5)
+                tail = self._read_exact(5, deadline)
             return head + tail
 
-    def _read_exact(self, count: int) -> bytes:
+    def _read_device_id_tail(self, head: bytes, deadline: float) -> bytes:
+        """FC 43/14 replies are variable length (MB-AP 6.21): the fixed part,
+        then ``count`` objects of (id, length, value), then the CRC.  Reading
+        a fixed eight octets cut every identification reply short."""
+        if head[2] != mc.MEI_READ_DEVICE_ID:
+            return self._read_exact(2, deadline)      # not ours: let CRC fail
+        fixed = self._read_exact(5, deadline)         # code, conf, more, next, n
+        out = bytearray(fixed)
+        if len(fixed) < 5:
+            return bytes(out)
+        for _ in range(fixed[4]):
+            obj = self._read_exact(2, deadline)
+            out += obj
+            if len(obj) < 2:
+                return bytes(out)
+            value = self._read_exact(obj[1], deadline)
+            out += value
+            if len(value) < obj[1]:
+                return bytes(out)
+        out += self._read_exact(2, deadline)
+        return bytes(out)
+
+    def _read_exact(self, count: int, deadline: float | None = None) -> bytes:
         chunks = bytearray()
-        deadline = time.time() + max(0.05, self.timeout)
-        while len(chunks) < count and time.time() < deadline:
+        if deadline is None:
+            deadline = time.monotonic() + max(0.05, getattr(self, "timeout", 1.0))
+        while len(chunks) < count:
+            remaining = deadline - time.monotonic()
+            if remaining <= 0:
+                break
+            try:
+                # The port's own timeout would otherwise block a 0.3 s scan
+                # probe for the connection's full timeout.
+                self._serial.timeout = remaining
+            except Exception:  # noqa: BLE001
+                pass
             chunk = self._serial.read(count - len(chunks))
             if chunk:
                 chunks.extend(chunk)
@@ -234,7 +298,10 @@ class RtuTransport(ModbusTransport):
             pass
 
     def describe(self) -> dict:
-        return {"kind": "rtu", "port": self.port, "baudrate": self.baudrate}
+        return {"kind": "rtu", "port": self.port, "baudrate": self.baudrate,
+                "framing": f"{getattr(self, 'bytesize', 8)}"
+                           f"{getattr(self, 'parity', 'N')}"
+                           f"{getattr(self, 'stopbits', 1)}"}
 
 
 class ModbusMaster:
@@ -264,7 +331,8 @@ class ModbusMaster:
             return self._transaction
 
     def _exchange_pdu(self, pdu: bytes, unit: int | None = None,
-                      retries: int | None = None) -> bytes:
+                      retries: int | None = None,
+                      timeout: float | None = None) -> bytes:
         # Never mask: unit 300 & 0xFF is unit 44, a different device.  The
         # codec refuses anything outside 0..255.
         unit = self.unit if unit is None else int(unit)
@@ -279,7 +347,10 @@ class ModbusMaster:
             started = time.perf_counter()
             try:
                 with self._exchange_lock:
-                    raw = self.transport.exchange(adu)
+                    if timeout is None:
+                        raw = self.transport.exchange(adu)
+                    else:
+                        raw = self.transport.exchange(adu, timeout=timeout)
                 if self.transport.kind == "tcp":
                     _txn, reply_unit, response = mc.parse_mbap(raw)
                 else:
@@ -354,13 +425,21 @@ class ModbusMaster:
     # Reads
     # ------------------------------------------------------------------
     def read(self, function: int, address: int, count: int,
-             unit: int | None = None):
+             unit: int | None = None, timeout: float | None = None,
+             retries: int | None = None):
         pdu = mc.build_read_request(function, address, count)
-        response = self._exchange_pdu(pdu, unit)
+        response = self._exchange_pdu(pdu, unit, retries=retries, timeout=timeout)
         values = mc.parse_response(response)
-        if len(values) < count:
+        # MB-AP 6.1-6.4: the byte count is exactly ceil(N/8) for bits and 2N
+        # for registers.  Any other size is a reply to some other request (a
+        # gateway mix-up) and its values must not be shown against these
+        # addresses.
+        bits = function in (mc.FC_READ_COILS, mc.FC_READ_DISCRETE_INPUTS)
+        expected = (count + 7) // 8 if bits else 2 * count
+        if response[1] != expected:
             raise mc.ModbusError(
-                f"slave returned {len(values)} values, {count} were requested")
+                f"slave returned {response[1]} data bytes for {count} "
+                f"{'bits' if bits else 'registers'}; {expected} were expected")
         return values[:count]
 
     def read_coils(self, address: int, count: int = 1, unit: int | None = None):
@@ -412,20 +491,40 @@ class ModbusMaster:
                                    object_id: int = 0,
                                    timeout: float | None = None) -> dict:
         """Read Device Identification (FC 43 / MEI 14) for one unit."""
-        pdu = mc.build_device_id_request(read_code, object_id)
-        raw = self._exchange_pdu(pdu, unit)
-        return mc.parse_device_id_response(raw)
+        # Stream access (codes 1-3) may need several transactions: the slave
+        # sets More Follows and names the next object id (MB-AP 6.21).
+        objects: dict[int, str] = {}
+        result = None
+        next_object = object_id
+        for _ in range(16):
+            pdu = mc.build_device_id_request(read_code, next_object)
+            raw = self._exchange_pdu(pdu, unit, timeout=timeout)
+            result = mc.parse_device_id_response(raw)
+            objects.update(result["objects"])
+            if read_code == 4 or not result["more"] or result["next_object"] in objects:
+                break
+            next_object = result["next_object"]
+        result["objects"] = objects
+        result["named"] = {mc.DEVICE_ID_OBJECTS.get(k, f"Object{k}"): v
+                           for k, v in objects.items()}
+        return result
 
     # The four probes are sent as one burst on TCP.  Whichever answers first
     # tells us the unit is alive; FC 43/14 additionally tells us *what* it is,
     # which is what makes a scan result useful rather than just a number.
-    def _probe_pdus(self) -> list[tuple[str, bytes]]:
-        return [
-            ("identity", mc.build_device_id_request(1, 0)),
-            ("holding", mc.build_read_request(mc.FC_READ_HOLDING_REGISTERS, 0, 2)),
-            ("input", mc.build_read_request(mc.FC_READ_INPUT_REGISTERS, 0, 2)),
-            ("coils", mc.build_read_request(mc.FC_READ_COILS, 0, 8)),
-        ]
+    DEFAULT_PROBE = (mc.FC_READ_HOLDING_REGISTERS, 0, 2)
+
+    def _probe_pdus(self, probe=None) -> list[tuple[str, bytes]]:
+        """The burst sent to each unit.  The operator's probe register, when
+        one is given, goes first in place of holding register 0."""
+        function, address, count = probe or self.DEFAULT_PROBE
+        pdus = [("identity", mc.build_device_id_request(1, 0)),
+                ("probe", mc.build_read_request(function, address, count))]
+        if (function, address) != (mc.FC_READ_INPUT_REGISTERS, 0):
+            pdus.append(("input", mc.build_read_request(mc.FC_READ_INPUT_REGISTERS, 0, 2)))
+        if (function, address) != (mc.FC_READ_COILS, 0):
+            pdus.append(("coils", mc.build_read_request(mc.FC_READ_COILS, 0, 8)))
+        return pdus
 
     @staticmethod
     def _exception_status(code: int) -> tuple[bool, str]:
@@ -444,7 +543,7 @@ class ModbusMaster:
             return True, "busy"
         return True, "exception"
 
-    def probe_unit(self, unit: int, timeout: float = 0.4) -> dict:
+    def probe_unit(self, unit: int, timeout: float = 0.4, probe=None) -> dict:
         """Identify one unit id with a single round trip where possible."""
         started = time.perf_counter()
         result = {
@@ -454,14 +553,17 @@ class ModbusMaster:
         }
 
         if self.transport.kind == "tcp":
-            pdus = self._probe_pdus()
+            pdus = self._probe_pdus(probe)
             adus = [mc.build_mbap(self._next_transaction(), unit, pdu) for _name, pdu in pdus]
             try:
                 raws = self.transport.exchange_many(adus, timeout=timeout)
             except Exception as exc:  # noqa: BLE001
                 result["error"] = str(exc)
+                result["connection_failed"] = True
                 result["ms"] = round((time.perf_counter() - started) * 1000)
                 return result
+            if not any(raws) and getattr(self.transport, "peer_closed", False):
+                result["connection_failed"] = True
             first_error = None
             for index, ((name, pdu), raw) in enumerate(zip(pdus, raws)):
                 # Log the probe like any other transaction, so a sweep shows up
@@ -524,9 +626,14 @@ class ModbusMaster:
             result["ms"] = round((time.perf_counter() - started) * 1000)
             return result
 
-        # Serial: one request at a time, because the bus is shared.
+        # Serial: one request at a time, because the bus is shared.  The
+        # probe's own timeout applies and an absent unit is asked once: with
+        # the connection's 2 s timeout and a retry, a 247-unit sweep of a
+        # quiet line took 17 minutes.
+        function, address, count = probe or self.DEFAULT_PROBE
         try:
-            values = self.read(mc.FC_READ_HOLDING_REGISTERS, 0, 2, unit=unit)
+            values = self.read(function, address, count, unit=unit,
+                               timeout=timeout, retries=0)
             result.update(online=True, response="data", status="online", values=values)
         except mc.ModbusException as exc:
             online, status = self._exception_status(exc.code)
@@ -550,7 +657,8 @@ class ModbusMaster:
         self.timeout = timeout
         started = time.time()
         try:
-            values = self.read(function, address, count, unit=unit)
+            values = self.read(function, address, count, unit=unit,
+                               timeout=timeout, retries=0)
             return {"unit": unit, "online": True, "response": "data",
                     "values": values, "ms": round((time.time() - started) * 1000)}
         except mc.ModbusException as exc:
@@ -572,12 +680,12 @@ class ModbusMaster:
         transport = TcpTransport(info["host"], info["port"], timeout=self.timeout)
         return ModbusMaster(transport, unit=self.unit, timeout=self.timeout, retries=0)
 
-    def _probe_isolated(self, unit, timeout, identify):
+    def _probe_isolated(self, unit, timeout, identify, probe=None):
         master = self._spawn()
         if master is None:
-            return self.probe_unit(unit, timeout)
+            return self.probe_unit(unit, timeout, probe)
         try:
-            return master.probe_unit(unit, timeout)
+            return master.probe_unit(unit, timeout, probe)
         finally:
             # Carry the probe's frames back to the master the panel is bound
             # to; the throwaway connection is about to be closed and its log
@@ -595,15 +703,16 @@ class ModbusMaster:
         gateway.  On a serial bus the sweep is sequential by physics.
         """
         units = list(range(1, 248)) if units is None else list(units)
+        probe = (function, address, count)
         results: list[dict] = []
         if self.transport.kind == "rtu":
             for unit in units:
-                results.append(self.probe_unit(unit, timeout))
+                results.append(self.probe_unit(unit, timeout, probe))
             return results
 
-        with ThreadPoolExecutor(max_workers=max(1, workers)) as pool:
+        with ThreadPoolExecutor(max_workers=max(1, min(workers, len(units) or 1))) as pool:
             futures = {
-                pool.submit(self._probe_isolated, unit, timeout, identify): unit
+                pool.submit(self._probe_isolated, unit, timeout, identify, probe): unit
                 for unit in units
             }
             for future in as_completed(futures):
@@ -612,7 +721,19 @@ class ModbusMaster:
                 except Exception as exc:  # noqa: BLE001
                     results.append({"unit": futures[future], "online": False,
                                     "response": "error", "status": "error",
-                                    "error": str(exc)})
+                                    "error": str(exc), "connection_failed": True})
+        # Many PLCs and gateways accept only a handful of TCP connections at
+        # once and refuse or reset the rest.  A refused probe says nothing
+        # about the unit, so ask those again one at a time on the master's own
+        # connection instead of reporting them absent.
+        retry = [r["unit"] for r in results if r.get("connection_failed")]
+        if retry:
+            by_unit = {r["unit"]: r for r in results}
+            for unit in retry:
+                again = self.probe_unit(unit, timeout, probe)
+                again["retried"] = True
+                by_unit[unit] = again
+            results = list(by_unit.values())
         results.sort(key=lambda item: item["unit"])
         return results
 

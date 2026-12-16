@@ -13,6 +13,13 @@ Two rules matter and are easy to get wrong:
 * ``read_tag`` returns the offset of the *value*, not of the next tag.  A
   caller that does ``data[offset]`` and then ``offset += length`` is only
   correct when ``length == 1``.
+* An *application-tagged* BOOLEAN has no contents octet at all: the value is
+  the tag's length/value/type field (clause 20.2.3), so TRUE is ``0x11`` and
+  FALSE is ``0x10``.  ``read_tag`` therefore reports a length of 0 for it and
+  ``decode_app`` takes the value from the tag octet.  Reading the next octet
+  as the value turned every FALSE into TRUE and shifted the rest of the list.
+* Tag numbers above 14 are carried in an extra octet after the initial one
+  (clause 20.2.1.2); constructed values such as BACnetPropertyStates use them.
 """
 from __future__ import annotations
 
@@ -46,29 +53,35 @@ CTX_PRIORITY = 4
 # ---------------------------------------------------------------------------
 # Encoding
 # ---------------------------------------------------------------------------
+def _initial(tag: int, context: bool, lvt: int) -> bytes:
+    """Initial octet, plus the extended tag-number octet for tags above 14."""
+    if not 0 <= tag <= 254:
+        raise ValueError(f"tag number {tag} out of range 0-254")
+    flag = 0x08 if context else 0
+    if tag <= 14:
+        return bytes([(tag << 4) | flag | lvt])
+    return bytes([0xF0 | flag | lvt, tag])
+
+
 def tag_header(tag: int, context: bool, length: int) -> bytes:
-    """Encode a tag header for *length* octets of content."""
-    base = (tag << 4) | (0x08 if context else 0)
+    """Encode a tag header for *length* octets of content (clause 20.2.1)."""
     if length <= 4:
-        return bytes([base | length])
+        return _initial(tag, context, length)
     if length <= 253:
-        return bytes([base | 5, length])
+        return _initial(tag, context, 5) + bytes([length])
     if length <= 0xFFFF:
-        return bytes([base | 5, 254]) + struct.pack(">H", length)
-    return bytes([base | 5, 255]) + struct.pack(">I", length)
+        return _initial(tag, context, 5) + bytes([254]) + struct.pack(">H", length)
+    return _initial(tag, context, 5) + bytes([255]) + struct.pack(">I", length)
 
 
 def _min_unsigned(value: int) -> bytes:
+    """Minimum-octet big-endian unsigned (clause 20.2.4); never masked."""
     value = int(value)
     if value < 0:
         raise ValueError("unsigned value cannot be negative")
-    if value < 0x100:
-        return bytes([value])
-    if value < 0x10000:
-        return struct.pack(">H", value)
-    if value < 0x1000000:
-        return value.to_bytes(3, "big")
-    return struct.pack(">I", value & 0xFFFFFFFF)
+    if value >= 1 << 64:
+        raise ValueError(f"unsigned value {value} does not fit in 64 bits")
+    return value.to_bytes(max(1, (value.bit_length() + 7) // 8), "big")
 
 
 def enc_null() -> bytes:
@@ -76,7 +89,14 @@ def enc_null() -> bytes:
 
 
 def enc_bool(value: bool) -> bytes:
-    return tag_header(BOOLEAN, False, 1) + bytes([1 if value else 0])
+    """Application-tagged BOOLEAN: the value is the LVT field, no contents
+    octet (clause 20.2.3).  TRUE is ``0x11``, FALSE is ``0x10``."""
+    return _initial(BOOLEAN, False, 1 if value else 0)
+
+
+def ctx_bool(tag: int, value: bool) -> bytes:
+    """Context-tagged BOOLEAN: one contents octet, unlike the application form."""
+    return tag_header(tag, True, 1) + bytes([1 if value else 0])
 
 
 def enc_unsigned(value: int) -> bytes:
@@ -84,15 +104,19 @@ def enc_unsigned(value: int) -> bytes:
     return tag_header(UNSIGNED, False, len(body)) + body
 
 
-def enc_signed(value: int) -> bytes:
-    body = b"\x00"
-    for size in (1, 2, 3, 4):
+def _min_signed(value: int) -> bytes:
+    """Minimum-octet two's-complement (clause 20.2.5)."""
+    value = int(value)
+    for size in range(1, 9):
         try:
-            body = int(value).to_bytes(size, "big", signed=True)
+            return value.to_bytes(size, "big", signed=True)
         except OverflowError:
             continue
-        if int.from_bytes(body, "big", signed=True) == int(value):
-            break
+    raise ValueError(f"signed value {value} does not fit in 64 bits")
+
+
+def enc_signed(value: int) -> bytes:
+    body = _min_signed(value)
     return tag_header(SIGNED, False, len(body)) + body
 
 
@@ -168,12 +192,12 @@ def ctx_null(tag: int) -> bytes:
 
 def ctx_opening(tag: int) -> bytes:
     """Opening tag: the low three bits are 6, never an extended length."""
-    return bytes([(tag << 4) | 0x08 | 6])
+    return _initial(tag, True, 6)
 
 
 def ctx_closing(tag: int) -> bytes:
     """Closing tag: the low three bits are 7, never an extended length."""
-    return bytes([(tag << 4) | 0x08 | 7])
+    return _initial(tag, True, 7)
 
 
 # ---------------------------------------------------------------------------
@@ -183,22 +207,39 @@ def read_tag(data: bytes, offset: int):
     """Parse one tag header.
 
     Returns ``(tag_number, is_context, length, value_offset)`` where
-    ``value_offset`` is the index of the first content octet.
+    ``value_offset`` is the index of the first content octet.  Opening and
+    closing tags report length 6 and 7.  An application-tagged BOOLEAN reports
+    length 0 because it has no contents octet; its value is the LVT field of
+    the initial octet, which ``decode_app`` reads.
     """
-    if offset >= len(data):
+    end = len(data)
+    if offset >= end:
         raise ValueError("tag header past end of buffer")
     initial = data[offset]
     offset += 1
     tag = initial >> 4
     context = bool(initial & 0x08)
     length = initial & 0x07
+    if tag == 0x0F:                                   # extended tag number
+        if offset >= end:
+            raise ValueError("extended tag number past end of buffer")
+        tag = data[offset]
+        offset += 1
+    if not context and tag == BOOLEAN:
+        return tag, context, 0, offset
     if length == 5:
+        if offset >= end:
+            raise ValueError("extended length past end of buffer")
         ext = data[offset]
         offset += 1
         if ext == 254:
+            if offset + 2 > end:
+                raise ValueError("extended length past end of buffer")
             length = struct.unpack(">H", data[offset:offset + 2])[0]
             offset += 2
         elif ext == 255:
+            if offset + 4 > end:
+                raise ValueError("extended length past end of buffer")
             length = struct.unpack(">I", data[offset:offset + 4])[0]
             offset += 4
         else:
@@ -211,7 +252,9 @@ def decode_app(tag: int, data: bytes, offset: int, length: int):
     if tag == NULL:
         return None, offset
     if tag == BOOLEAN:
-        return bool(data[offset]), offset + length
+        # No contents octet (clause 20.2.3): the value is the LVT field of the
+        # initial octet, which for tag 1 always sits just before ``offset``.
+        return bool(data[offset - 1] & 0x07), offset
     if tag == UNSIGNED:
         return int.from_bytes(data[offset:offset + length], "big"), offset + length
     if tag == SIGNED:
@@ -240,13 +283,19 @@ def decode_app(tag: int, data: bytes, offset: int, length: int):
     if tag == ENUMERATED:
         return int.from_bytes(data[offset:offset + length], "big"), offset + length
     if tag == DATE:
+        # X'FF' in any octet means "unspecified" (clause 20.2.12); it is not
+        # the year 2155 or month 255.
         year, month, day, weekday = data[offset:offset + 4]
-        return {"year": 1900 + year, "month": month, "day": day,
-                "weekday": weekday}, offset + 4
+        return {"year": None if year == 0xFF else 1900 + year,
+                "month": None if month == 0xFF else month,
+                "day": None if day == 0xFF else day,
+                "weekday": None if weekday == 0xFF else weekday}, offset + 4
     if tag == TIME:
         hour, minute, second, hundredths = data[offset:offset + 4]
-        return {"hour": hour, "minute": minute, "second": second,
-                "hundredths": hundredths}, offset + 4
+        return {"hour": None if hour == 0xFF else hour,
+                "minute": None if minute == 0xFF else minute,
+                "second": None if second == 0xFF else second,
+                "hundredths": None if hundredths == 0xFF else hundredths}, offset + 4
     if tag == OBJECTIDENTIFIER:
         value = struct.unpack(">I", data[offset:offset + 4])[0]
         return {"type": value >> 22, "instance": value & 0x3FFFFF}, offset + 4
@@ -375,7 +424,7 @@ def decode_write_value(data: bytes, offset: int, obj_type: int):
                 nxt = p2
         return _coerce(value), nxt
 
-    if length == 0:
+    if length == 0 and (context or tag == NULL):
         return None, voff
 
     if context:
@@ -403,6 +452,16 @@ def encode_write_value(obj_type: int, value, state_text=None) -> bytes:
             lowered = value.strip().lower()
             value = lowered in ("1", "true", "on", "yes", "active")
         body = enc_enum(1 if value else 0)
+    elif obj_type in (24, 54):                       # pulse converter, lighting output
+        body = enc_real(float(value))
+    elif obj_type == 45:                             # integer value: INTEGER
+        body = enc_signed(int(value))
+    elif obj_type == 46:                             # large analog value: Double
+        body = enc_double(float(value))
+    elif obj_type == 48:                             # positive integer value
+        body = enc_unsigned(int(value))
+    elif obj_type == 40:                             # characterstring value
+        body = enc_string(str(value))
     elif obj_type in (13, 14, 19):                   # multi-state
         if isinstance(value, str) and state_text:
             for index, label in enumerate(state_text, start=1):

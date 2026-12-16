@@ -17,6 +17,7 @@ from urllib.parse import urlsplit
 from flask import Flask, jsonify, request, send_from_directory
 
 from bacnet import BacnetClient, BacnetSimulator, MstpClient, MstpTransport
+from bacnet.mstp import MSTP_BAUD_RATES
 from bacnet import firewall, netinfo
 from bacnet.client import DEMO_PORT, BacnetError, BacnetTimeout
 from bacnet.constants import (
@@ -28,7 +29,7 @@ import inventory as inv
 import settings
 
 APP_NAME = "bacpro"
-APP_VERSION = "1.8.1"
+APP_VERSION = "1.9.0"
 
 
 def _data_dir() -> str:
@@ -97,6 +98,10 @@ def refuse_forged_requests():
       ``Sec-Fetch-Site: cross-site`` and send an Origin that is not this
       server (``null`` from a sandboxed frame).  The console's own calls, a
       typed URL, curl and scripts send neither and pass.
+    * Nor from another port on this machine: a page served by some other
+      local dev server is ``same-site`` (ports do not count), and an <img>
+      GET from it carries no Origin -- enough to start /api/discover, a
+      network-wide Who-Is.  Only ``same-origin`` and ``none`` are the console.
     """
     try:
         hostname = urlsplit("//" + (request.host or "")).hostname
@@ -106,7 +111,7 @@ def refuse_forged_requests():
         return jsonify({"error": "bacpro only answers on localhost"}), 403
     if not request.path.startswith("/api/"):
         return None
-    if request.headers.get("Sec-Fetch-Site") == "cross-site":
+    if request.headers.get("Sec-Fetch-Site") in ("cross-site", "same-site"):
         return jsonify({"error": "cross-site request refused"}), 403
     origin = request.headers.get("Origin")
     if origin is not None:
@@ -243,6 +248,29 @@ def _missed(key: str, count: int = 1) -> None:
     with _LIVENESS_GUARD:
         entry = _LIVENESS.setdefault(key, {"misses": 0, "heard": 0.0})
         entry["misses"] += max(1, count)
+
+
+def liveness_mark(key: str) -> tuple:
+    """Snapshot to pass to ``silent_since`` once a sweep has finished."""
+    with _LIVENESS_GUARD:
+        entry = _LIVENESS.get(key) or {"misses": 0, "heard": 0.0}
+        return (time.time(), entry["misses"])
+
+
+def silent_since(key: str, mark: tuple) -> bool:
+    """Did a sweep that started at *mark* hear nothing, and time out at least once?
+
+    The console's "showing last values" flag must not depend on how long the
+    sweep happened to take.  ``device_silent`` needs two seconds of silence,
+    and an offline poll that gives up quickly (as it should) used to finish
+    inside those two seconds and report every timed-out value as fresh.
+    """
+    started, misses = mark
+    with _LIVENESS_GUARD:
+        entry = _LIVENESS.get(key)
+        if not entry:
+            return False
+        return entry["heard"] < started and entry["misses"] > misses
 
 
 def device_silent(key: str) -> bool:
@@ -2174,19 +2202,21 @@ def load_device(address, inst: int, refresh: bool = False,
         # Analog tab does not re-read ninety binary values over a slow MS/TP
         # link.
         subset = [o for o in meta["objects"] if o["type"] in only_types]
+        mark = liveness_mark(key)
         fresh = {(o["type"], o["instance"]): o
                  for o in read_live_batch(address, subset, device=inst)}
         live_objects = []
         for o in meta["objects"]:
             updated = fresh.get((o["type"], o["instance"]))
             live_objects.append(dict(updated) if updated else dict(o))
-        stale = device_silent(key)
+        stale = device_silent(key) or silent_since(key, mark)
         meta["objects"] = [dict(o) for o in live_objects]
         if not stale:
             meta["loaded_at"] = time.time()
     else:
+        mark = liveness_mark(key)
         live_objects = read_live_batch(address, meta["objects"], device=inst)
-        stale = device_silent(key)
+        stale = device_silent(key) or silent_since(key, mark)
         # Keep the cache in step with what the operator is now looking at, so
         # the next poll shows the refreshed values instead of the pre-refresh
         # ones it was holding.
@@ -3212,9 +3242,38 @@ def api_priority():
         if not isinstance(values, list):
             values = []
         values = (values + [None] * 16)[:16]
-        return jsonify({"priority_array": json_safe(values)})
+        payload = {"priority_array": json_safe(values)}
+        if obj_type in (3, 4, 5):
+            payload.update(binary_texts(address, obj_type, instance, device, timeout))
+        return jsonify(payload)
     except Exception as exc:  # noqa: BLE001
         return jsonify({"error": str(exc)}), 502
+
+
+# Active_Text / Inactive_Text of binary objects, read once per object when its
+# drawer opens.  They are optional properties, so they stay out of the walk:
+# a controller that times out on unknown properties would make every walk pay
+# for them.  One bounded best-effort read per opened point costs nothing.
+BINARY_TEXT: dict = {}
+ACTIVE_TEXT, INACTIVE_TEXT = 4, 46
+
+
+def binary_texts(address, obj_type, instance, device, timeout) -> dict:
+    key = (_dev_key(address, device), obj_type, instance)
+    if key not in BINARY_TEXT:
+        texts = {}
+        try:
+            got = read_props(address, obj_type, instance, [INACTIVE_TEXT, ACTIVE_TEXT],
+                             timeout=min(timeout, 1.0), device=device, budget=1.5)
+            for prop, name in ((ACTIVE_TEXT, "active_text"),
+                               (INACTIVE_TEXT, "inactive_text")):
+                value = got.get(prop)
+                if isinstance(value, str) and value.strip():
+                    texts[name] = value.strip()
+        except Exception:  # noqa: BLE001 - labels are a nicety, never an error
+            pass
+        BINARY_TEXT[key] = texts
+    return dict(BINARY_TEXT[key])
 
 
 @app.route("/api/write", methods=["POST"])
@@ -3526,8 +3585,17 @@ def api_mstp_connect():
 
     if not port:
         return jsonify({"error": "serial port is required"}), 400
+    if baud not in MSTP_BAUD_RATES:
+        # Clause 9.2.3: an MS/TP node runs at one of these rates only; any
+        # other rate garbles every frame on the trunk for everyone.
+        rates = ", ".join(str(r) for r in MSTP_BAUD_RATES)
+        return jsonify({"error": f"MS/TP baud rate must be one of {rates}"}), 400
     if not 0 <= mac <= 127:
-        return jsonify({"error": "MAC address must be 0-127"}), 400
+        return jsonify({"error": "MAC address must be 0-127 (a master node)"}), 400
+    if mac > max_master:
+        return jsonify({"error": f"Our MAC ({mac}) must not exceed Max Master "
+                                 f"({max_master}), or no master would ever pass "
+                                 "the token to us"}), 400
 
     disconnect_mstp()
     try:
@@ -3552,7 +3620,8 @@ def api_mstp_connect():
         "error": None,
     })
     time.sleep(0.8)  # let the token state machine settle
-    return jsonify({"connected": True, "status": transport.status()})
+    return jsonify({"connected": True, "port": port, "baud": baud,
+                    "status": transport.status()})
 
 
 @app.route("/api/mstp/disconnect", methods=["POST"])

@@ -1,7 +1,9 @@
 """BACnet MS/TP data link layer (ASHRAE 135 clause 9) over RS-485.
 
-Implements a master node: frame codec with CRC-16, token passing, Poll-For-
-Master discovery of the successor, and confirmed-request/response exchange.
+Implements a master node: the clause 9.3 frame codec (header CRC-8, data
+CRC-16), the clause 9.5.6 master state machine (token passing, Poll-For-Master
+successor discovery, lost-token recovery by time slot, Reply Postponed), and
+confirmed-request/response exchange.
 
 The transport is deliberately serial-library agnostic: anything with
 ``read``/``write``/``in_waiting``/``flush`` works, which lets the test suite
@@ -26,8 +28,26 @@ FRAME_REPLY_POSTPONED = 0x07
 PREAMBLE = b"\x55\xff"
 BROADCAST_MAC = 0xFF
 
-T_NO_TOKEN = 0.6
-T_POLL_TIMEOUT = 0.12
+# Largest Data field of a standard (non-COBS) frame, clause 9.3.  An NPDU this
+# size carries an APDU of 480 octets, which is why MS/TP's max-APDU is 480.
+MAX_DATA = 501
+
+# Clause 9.5.3 timing, in seconds.  Where the standard gives a range the value
+# sits inside it with room for a USB RS-485 adapter's latency.
+T_NO_TOKEN = 0.500           # silence after which the token is presumed lost
+T_SLOT = 0.010               # per-address slot when claiming a lost token
+T_USAGE_TIMEOUT = 0.060      # 20-100 ms: successor must start using the token
+T_REPLY_TIMEOUT = 0.300      # 255-300 ms: reply (or Reply Postponed) deadline
+T_FRAME_ABORT = 0.100        # 60 bit times-100 ms: gap that aborts a frame
+N_POLL = 50                  # token passes between maintenance Poll-For-Master
+N_RETRY_TOKEN = 1
+N_MIN_OCTETS = 4             # octets that prove another node is transmitting
+N_MAX_INFO_FRAMES = 1
+
+# Kept for callers that imported the old names.
+T_POLL_TIMEOUT = T_USAGE_TIMEOUT
+
+MSTP_BAUD_RATES = (9600, 19200, 38400, 57600, 76800, 115200)
 
 
 class MstpError(Exception):
@@ -39,7 +59,9 @@ class MstpTimeout(MstpError):
 
 
 # ---------------------------------------------------------------------------
-# CRC-16 (BACnet uses the X.25 / CCITT reflected polynomial)
+# CRCs (clause 9.4 / Annex G).  Verified against the bacnet-stack unit test:
+# a Token from 0x05 to 0x10 has header CRC register 0x73, transmitted as 0x8C,
+# and CRC-16 is the X.25 polynomial (check value 0x906E for "123456789").
 # ---------------------------------------------------------------------------
 def _crc_header_step(data: int, crc: int) -> int:
     """One octet of the MS/TP header CRC (BACnet clause 9.4.2)."""
@@ -78,19 +100,38 @@ def crc16(data: bytes) -> int:
 
 
 def build_frame(frame_type: int, dest: int, src: int, data: bytes = b"") -> bytes:
-    length = len(data) + 2
-    header = bytes([frame_type, dest & 0xFF, src & 0xFF,
-                    (length >> 8) & 0xFF, length & 0xFF])
-    header_crc = crc_header(header)
-    body = header + bytes([header_crc])
-    data_crc = crc_data(data)
-    return PREAMBLE + body + data + bytes([data_crc & 0xFF, (data_crc >> 8) & 0xFF])
+    """Encode one MS/TP frame (ASHRAE 135 clause 9.3).
+
+    Preamble 55 FF, frame type, destination, source, Length (two octets, MSB
+    first, the length of the *Data field only*), header CRC, then -- only when
+    Length is non-zero -- the data and its CRC-16, least significant octet
+    first.  A Token is therefore eight octets: ``55 FF 00 DA SA 00 00 HC``.
+
+    Counting the data CRC in Length, and sending a data CRC on a zero-length
+    frame, made every frame unreadable to real MS/TP devices: a controller
+    took the CRC for data and the next frame's preamble for the CRC.
+    """
+    data = bytes(data)
+    if len(data) > MAX_DATA:
+        raise MstpError(f"MS/TP data field of {len(data)} octets exceeds {MAX_DATA}")
+    header = bytes([frame_type & 0xFF, dest & 0xFF, src & 0xFF,
+                    (len(data) >> 8) & 0xFF, len(data) & 0xFF])
+    frame = PREAMBLE + header + bytes([crc_header(header)])
+    if data:
+        data_crc = crc_data(data)
+        frame += data + bytes([data_crc & 0xFF, (data_crc >> 8) & 0xFF])
+    return frame
 
 
 def parse_frame(buffer: bytes):
-    """Parse one frame from the start of *buffer*.
+    """Parse one frame from the start of *buffer* (clause 9.5.4 receive rules).
 
-    Returns (frame_type, dest, src, data, consumed) or None if incomplete.
+    Returns ``(frame_type, dest, src, data, consumed)``, ``None`` while the
+    frame is incomplete, or ``(error, dest, src, b"", consumed)`` with error
+    ``"bad-crc"`` / ``"bad-length"``.  A bad header CRC resynchronises one octet
+    after the preamble, as the receive state machine does; a frame too long
+    for a standard data field is skipped whole (its Length is trustworthy
+    once the header CRC has passed).
     """
     start = buffer.find(PREAMBLE)
     if start < 0:
@@ -102,17 +143,21 @@ def parse_frame(buffer: bytes):
     dest = buffer[offset + 1]
     src = buffer[offset + 2]
     length = (buffer[offset + 3] << 8) | buffer[offset + 4]
-    header_crc = buffer[offset + 5]
-    if crc_header(buffer[offset:offset + 5]) != header_crc:
-        return ("bad-crc", dest, src, b"", start + 2)
-    if length < 2 or length > 1500:
-        return ("bad-length", dest, src, b"", start + 2)
-    end = offset + 6 + length
+    if crc_header(buffer[offset:offset + 5]) != buffer[offset + 5]:
+        return ("bad-crc", dest, src, b"", start + 1)
+    header_end = offset + 6
+    if length == 0:
+        return (frame_type, dest, src, b"", header_end)
+    end = header_end + length + 2
     if len(buffer) < end:
         return None
-    data = buffer[offset + 6:end - 2]
+    if length > MAX_DATA:
+        # A COBS-encoded extended frame (types 32-127) or a corrupt length:
+        # either way not something this node can take; skip it whole.
+        return ("bad-length", dest, src, b"", end)
+    data = buffer[header_end:header_end + length]
     data_crc = buffer[end - 2] | (buffer[end - 1] << 8)
-    if data and crc_data(data) != data_crc:
+    if crc_data(data) != data_crc:
         return ("bad-crc", dest, src, b"", end)
     return (frame_type, dest, src, data, end)
 
@@ -138,15 +183,36 @@ def npdu_to_apdu(npdu: bytes) -> Optional[bytes]:
     return npdu[offset:] if offset < len(npdu) else None
 
 
-def apdu_to_npdu(apdu: bytes) -> bytes:
-    return bytes([0x01, 0x00]) + apdu
+def apdu_to_npdu(apdu: bytes, expecting_reply: bool = False) -> bytes:
+    """NPCI for a local MS/TP APDU.  A confirmed request sets the
+    data-expecting-reply bit (clause 6.2.2), which is what entitles the
+    responder to answer inside Treply_delay or send Reply Postponed."""
+    return bytes([0x01, 0x04 if expecting_reply else 0x00]) + apdu
 
 
 # ---------------------------------------------------------------------------
 # Master node
 # ---------------------------------------------------------------------------
 class MstpTransport:
-    """A BACnet MS/TP master node on one serial port."""
+    """A BACnet MS/TP master node on one serial port (ASHRAE 135 clause 9.5.6).
+
+    One thread owns the port and runs the master state machine: IDLE, USE_TOKEN,
+    WAIT_FOR_REPLY, DONE_WITH_TOKEN, PASS_TOKEN, POLL_FOR_MASTER and NO_TOKEN.
+    The rules that keep a tool from disrupting a live trunk:
+
+    * The token is presumed lost only after Tno_token of *silence on the wire*
+      (no octet from anyone), plus Tslot per address below ours.  Hearing other
+      masters pass the token among themselves is not silence: a node that has
+      not been polled yet waits to be polled; it never generates a second
+      token.
+    * A reply is awaited for Treply_timeout (300 ms), not seconds.  Holding the
+      token silently longer lets another master declare it lost and generate a
+      second one.
+    * Reply Postponed releases the token; the answer arrives later as a Data
+      Not Expecting Reply frame when the responder holds the token.
+    * Only frames addressed to this node (or broadcast) are taken, and a reply
+      must come from the node the request went to.
+    """
 
     def __init__(self, serial_port, mac: int = 1, max_master: int = 127,
                  device_instance: int = 999999, name: str = "bacpro"):
@@ -161,12 +227,27 @@ class MstpTransport:
         self._buffer = b""
         self._lock = threading.Lock()
 
+        # Silence timer: the last octet seen on the wire, either direction.
+        self._rx_at = time.monotonic()
+        self._tx_at = 0.0
+        self._rx_octets = 0           # running count, for EventCount checks
+        self._partial_at = 0.0
+
         self._have_token = False
-        self._last_token = 0.0
-        self._token_time = 0.0
-        self._ns = (mac % self.max_master) + 1
-        self._info_frames = 0
-        self._max_info_frames = 1
+        self._ns = mac                # next station (unknown == TS)
+        self._ps = mac                # poll station
+        self._token_count = N_POLL    # poll for a successor on the first token
+        self._frame_count = 0
+        self._sole_master = False
+        self._max_info_frames = N_MAX_INFO_FRAMES
+        try:
+            baud = int(getattr(serial_port, "baudrate", 38400) or 38400)
+        except (TypeError, ValueError):
+            baud = 38400
+        # Tturnaround: 40 bit times between the last octet heard and our first.
+        self._turnaround = 40.0 / max(1200, baud)
+
+        self._pending = None          # frame read by a token state for IDLE
 
         self._requests: list[dict] = []
         self._request_lock = threading.Lock()
@@ -177,6 +258,7 @@ class MstpTransport:
         self.stats = {
             "tokens": 0, "frames_sent": 0, "frames_received": 0,
             "crc_errors": 0, "timeouts": 0, "polls": 0,
+            "postponed": 0, "tokens_generated": 0, "frames_not_for_us": 0,
         }
 
     # -- lifecycle ---------------------------------------------------------
@@ -184,7 +266,7 @@ class MstpTransport:
         if self._running:
             return
         self._running = True
-        self._last_token = time.time()
+        self._rx_at = time.monotonic()
         self._thread = threading.Thread(target=self._run, daemon=True)
         self._thread.start()
 
@@ -192,124 +274,401 @@ class MstpTransport:
         self._running = False
         if self._thread:
             self._thread.join(timeout=1.0)
+        with self._request_lock:
+            pending = list(self._requests)
+            self._requests.clear()
+        for request in pending:
+            request["error"] = MstpError("MS/TP transport stopped")
+            request["event"].set()
         try:
             self.serial.close()
         except Exception:
             pass
 
     # -- low level I/O -----------------------------------------------------
-    def _read_bytes(self, timeout: float) -> bytes:
-        deadline = time.time() + timeout
-        chunk = b""
-        while time.time() < deadline:
-            try:
-                waiting = getattr(self.serial, "in_waiting", 0)
-            except Exception:
-                waiting = 0
-            if waiting:
-                try:
-                    chunk += self.serial.read(waiting)
-                except Exception:
-                    break
+    def _silence(self) -> float:
+        return time.monotonic() - max(self._rx_at, self._tx_at)
+
+    def _pump(self) -> int:
+        """Move whatever the port has into the buffer; return octets read."""
+        try:
+            waiting = getattr(self.serial, "in_waiting", 0)
+        except Exception:
+            waiting = 0
+        if not waiting:
+            return 0
+        try:
+            chunk = self.serial.read(waiting)
+        except Exception:
+            return 0
+        if chunk:
+            self._buffer += chunk
+            self._rx_at = time.monotonic()
+            self._rx_octets += len(chunk)
+            if len(self._buffer) > 8192:
+                self._buffer = self._buffer[-2048:]
+        return len(chunk or b"")
+
+    def _next_frame(self):
+        """One complete frame from the buffer, or None.  Applies Tframe_abort."""
+        while True:
+            parsed = parse_frame(self._buffer)
+            if parsed is None:
+                if self._buffer and self._buffer.find(PREAMBLE) >= 0:
+                    # A frame has started.  If the line has gone quiet in the
+                    # middle of it for Tframe_abort, it is never finishing.
+                    if time.monotonic() - self._rx_at >= T_FRAME_ABORT:
+                        self._buffer = self._buffer[self._buffer.find(PREAMBLE) + 1:]
+                        self.stats["crc_errors"] += 1
+                        continue
+                elif len(self._buffer) > 1:
+                    self._buffer = self._buffer[-1:]    # keep a possible 0x55
+                return None
+            frame_type, dest, src, data, consumed = parsed
+            self._buffer = self._buffer[consumed:]
+            if frame_type in ("bad-crc", "bad-length"):
+                self.stats["crc_errors"] += 1
                 continue
-            if chunk:
-                break
-            time.sleep(0.003)
-        return chunk
+            if src == self.mac:
+                continue        # our own frame echoed back by the adapter
+            self.stats["frames_received"] += 1
+            return frame_type, dest, src, data
 
     def _read_frame(self, timeout: float):
-        deadline = time.time() + timeout
-        while time.time() < deadline:
-            parsed = parse_frame(self._buffer)
-            if parsed:
-                frame_type, dest, src, data, consumed = parsed
-                self._buffer = self._buffer[consumed:]
-                if frame_type in ("bad-crc", "bad-length"):
-                    self.stats["crc_errors"] += 1
-                    continue
-                return frame_type, dest, src, data
-            self._buffer += self._read_bytes(0.02)
-            if len(self._buffer) > 4096:
-                self._buffer = self._buffer[-1024:]
-        return None
+        """Wait up to *timeout* for a frame (used outside the state machine)."""
+        deadline = time.monotonic() + timeout
+        while True:
+            self._pump()
+            frame = self._next_frame()
+            if frame or time.monotonic() >= deadline:
+                return frame
+            time.sleep(0.001)
 
     def _send(self, frame_type: int, dest: int, data: bytes = b""):
         frame = build_frame(frame_type, dest, self.mac, data)
+        gap = self._turnaround - (time.monotonic() - self._rx_at)
+        if gap > 0:
+            time.sleep(gap)
         try:
             self.serial.write(frame)
             self.serial.flush()
         except Exception as exc:  # noqa: BLE001
             raise MstpError(f"serial write failed: {exc}") from exc
+        self._tx_at = time.monotonic()
         self.stats["frames_sent"] += 1
 
-    # -- token handling ----------------------------------------------------
+    def _next_mac(self, mac: int) -> int:
+        return (mac + 1) % (self.max_master + 1)
+
+    # -- IDLE --------------------------------------------------------------
     def _run(self):
         while self._running:
             try:
-                frame = self._read_frame(0.02)
-                if frame:
-                    self._handle_frame(frame)
-
-                now = time.time()
-                if not self._have_token and now - self._last_token > T_NO_TOKEN:
-                    # No other master on the bus: take the token ourselves.
-                    self._have_token = True
-                    self._token_time = now
-                    self._info_frames = 0
-                    self.state = "use-token"
-
-                if self._have_token:
-                    if now - self._token_time > 5.0:
-                        self._pass_token()
-                    else:
-                        self._service_requests()
-            except Exception:
+                self._pump()
+                frame, self._pending = self._pending, None
+                if frame is None:
+                    frame = self._next_frame()
+                if frame is not None:
+                    self._idle_frame(frame)
+                elif self._silence() >= T_NO_TOKEN:
+                    self._no_token()
+                else:
+                    time.sleep(0.001)
+                self._expire_requests()
+            except Exception:  # noqa: BLE001 - never let the bus thread die
                 self.state = "error"
                 time.sleep(0.05)
 
-    def _handle_frame(self, frame):
+    def _idle_frame(self, frame):
+        """IDLE state: react to one frame (clause 9.5.6.2)."""
         frame_type, dest, src, data = frame
-        self.stats["frames_received"] += 1
-
-        if frame_type == FRAME_TOKEN and dest == self.mac:
-            self._have_token = True
-            self._last_token = time.time()
-            self._token_time = time.time()
-            self._info_frames = 0
-            self.stats["tokens"] += 1
-            self.state = "use-token"
+        if dest not in (self.mac, BROADCAST_MAC):
+            self.stats["frames_not_for_us"] += 1
             return
-
+        if frame_type == FRAME_TOKEN and dest == self.mac:
+            self.stats["tokens"] += 1
+            self._hold_token("use")
+            return
         if frame_type == FRAME_POLL_FOR_MASTER and dest == self.mac:
             self._send(FRAME_REPLY_TO_POLL, src)
             return
-
         if frame_type == FRAME_TEST_REQUEST and dest == self.mac:
             self._send(FRAME_TEST_RESPONSE, src, data)
             return
-
         if frame_type in (FRAME_DATA_EXPECTING_REPLY, FRAME_DATA_NOT_EXPECTING_REPLY):
-            apdu = npdu_to_apdu(data)
-            if not apdu:
-                return
-            self._handle_apdu(apdu, src)
+            self._deliver(frame_type, dest, src, data)
 
-    def _handle_apdu(self, apdu: bytes, src: int):
+    def _deliver(self, frame_type, dest, src, data) -> bool:
+        """Hand a data frame to the APDU layer; True if it answered a request."""
+        apdu = npdu_to_apdu(data)
+        if not apdu:
+            return False
+        pdu_type = apdu[0] & 0xF0
+        if (frame_type == FRAME_DATA_EXPECTING_REPLY and dest == self.mac
+                and pdu_type == 0x00 and len(apdu) >= 4):
+            # A confirmed request to us.  This node is a client: answer at once
+            # with Reject unrecognized-service rather than leave the requester
+            # waiting out its timeout.
+            self._send(FRAME_DATA_NOT_EXPECTING_REPLY, src,
+                       apdu_to_npdu(bytes([0x60, apdu[2], 9])))
+            return False
+        return self._handle_apdu(apdu, src, dest)
+
+    # -- token holder: USE_TOKEN .. PASS_TOKEN ------------------------------
+    def _hold_token(self, state: str):
+        """Run the token-holding states until the token is passed or dropped."""
+        self._have_token = True
+        self._frame_count = 0
+        try:
+            while self._running and state != "idle":
+                if state == "use":
+                    state = self._use_token()
+                elif state == "done":
+                    state = self._done_with_token()
+                elif state == "pass":
+                    state = self._pass_token_state()
+                elif state == "poll":
+                    state = self._poll_for_master_state()
+                else:
+                    state = "idle"
+        finally:
+            self._have_token = False
+            self.state = "idle"
+
+    def _use_token(self) -> str:
+        self.state = "use-token"
+        self._expire_requests()
+        if self._frame_count >= self._max_info_frames:
+            return "done"
+        request = self._take_request()
+        if request is None:
+            self._frame_count = self._max_info_frames
+            return "done"
+        expecting = request["expecting_reply"] and request["dest"] != BROADCAST_MAC
+        frame_type = (FRAME_DATA_EXPECTING_REPLY if expecting
+                      else FRAME_DATA_NOT_EXPECTING_REPLY)
+        try:
+            self._send(frame_type, request["dest"],
+                       apdu_to_npdu(request["apdu"], expecting))
+        except MstpError as exc:
+            self._fail(request, exc)
+            return "done"
+        self._frame_count += 1
+        if not expecting:
+            self._finish(request)
+            request["event"].set()
+            return "done"
+        return self._wait_for_reply(request)
+
+    def _wait_for_reply(self, request) -> str:
+        """WAIT_FOR_REPLY: Treply_timeout of silence ends it (clause 9.5.6.4)."""
+        self.state = "wait-reply"
+        while self._running:
+            self._pump()
+            frame = self._next_frame()
+            if frame is None:
+                if self._silence() >= T_REPLY_TIMEOUT:
+                    self.stats["timeouts"] += 1
+                    self._fail(request, MstpTimeout(
+                        f"no MS/TP reply from MAC {request['dest']} within "
+                        f"{int(T_REPLY_TIMEOUT * 1000)} ms"))
+                    self._frame_count = self._max_info_frames
+                    return "done"
+                time.sleep(0.001)
+                continue
+            frame_type, dest, src, data = frame
+            if dest != self.mac:
+                # Another node is talking: possibly a second token.  Drop ours
+                # and synchronise with the network; the request stays pending
+                # until its own timeout in case the answer still comes.
+                self.stats["frames_not_for_us"] += 1
+                self._pending = frame
+                return "idle"
+            if frame_type == FRAME_REPLY_POSTPONED:
+                self.stats["postponed"] += 1
+                request["postponed"] = True
+                return "done"
+            if frame_type in (FRAME_DATA_NOT_EXPECTING_REPLY,
+                              FRAME_DATA_EXPECTING_REPLY):
+                self._deliver(frame_type, dest, src, data)
+                return "done"
+            if frame_type == FRAME_TEST_RESPONSE:
+                return "done"
+            self._pending = frame
+            return "idle"       # token / poll addressed to us: unexpected
+        return "idle"
+
+    def _done_with_token(self) -> str:
+        """DONE_WITH_TOKEN (clause 9.5.6.5): send more, pass, or poll."""
+        self.state = "done-with-token"
+        next_this = self._next_mac(self.mac)
+        next_poll = self._next_mac(self._ps)
+        if self._frame_count < self._max_info_frames:
+            return "use"
+        if not self._sole_master and self._ns == self.mac:
+            # Next station unknown: look for one.
+            self._ps = next_this
+            self._send_pfm(self._ps)
+            return "poll"
+        if self._token_count < N_POLL - 1:
+            if self._sole_master and self._ns != next_this:
+                # Only master on the wire: keep the token, briefly yield.
+                self._frame_count = 0
+                self._token_count += 1
+                self._idle_wait(0.005)
+                return "use"
+            self._token_count += 1
+            self._send_token()
+            return "pass"
+        if next_poll == self._ns:
+            if self._sole_master:
+                self._ps = self._next_mac(self._ns)
+                self._send_pfm(self._ps)
+                self._ns = self.mac
+                self._token_count = 1
+                return "poll"
+            self._ps = self.mac
+            self._send_token()
+            self._token_count = 1
+            return "pass"
+        self._ps = next_poll                          # maintenance poll
+        self._send_pfm(self._ps)
+        return "poll"
+
+    def _pass_token_state(self) -> str:
+        """PASS_TOKEN: the successor must start transmitting within
+        Tusage_timeout; retry once, then poll for a new successor."""
+        self.state = "pass-token"
+        retries = 0
+        while self._running:
+            self._pump()
+            frame = self._next_frame()
+            if frame is not None:
+                # SawTokenUser.  Counted in whole frames rather than octets so
+                # an adapter that echoes our own Token cannot fake it.
+                self._pending = frame
+                return "idle"
+            if self._silence() > T_USAGE_TIMEOUT:
+                if retries < N_RETRY_TOKEN:
+                    retries += 1
+                    self._send_token()
+                    continue
+                # FindNewSuccessor
+                self._ps = self._next_mac(self._ns)
+                self._ns = self.mac
+                self._token_count = 0
+                self._send_pfm(self._ps)
+                return "poll"
+            time.sleep(0.001)
+        return "idle"
+
+    def _poll_for_master_state(self) -> str:
+        """POLL_FOR_MASTER: wait Tusage_timeout for Reply To Poll."""
+        self.state = "poll-for-master"
+        while self._running:
+            self._pump()
+            frame = self._next_frame()
+            if frame is not None:
+                frame_type, dest, src, _data = frame
+                if dest == self.mac and frame_type == FRAME_REPLY_TO_POLL:
+                    self._sole_master = False
+                    self._ns = src
+                    self._ps = self.mac
+                    self._token_count = 0
+                    self._send_token()
+                    return "pass"
+                self._pending = frame
+                return "idle"                          # unexpected: drop token
+            if self._silence() > T_USAGE_TIMEOUT:
+                if self._sole_master:
+                    self._frame_count = 0
+                    return "use"
+                if self._ns != self.mac:
+                    self._send_token()                 # DoneWithPFM
+                    return "pass"
+                next_poll = self._next_mac(self._ps)
+                if next_poll != self.mac:
+                    self._ps = next_poll               # SendNextPFM
+                    self._send_pfm(self._ps)
+                    continue
+                self._sole_master = True               # DeclareSoleMaster
+                self._frame_count = 0
+                return "use"
+            time.sleep(0.001)
+        return "idle"
+
+    def _no_token(self):
+        """NO_TOKEN (clause 9.5.6.7): claim the token only in our time slot."""
+        self.state = "no-token"
+        base = self._rx_octets
+        my_slot = T_NO_TOKEN + T_SLOT * self.mac
+        while self._running and self._silence() < my_slot:
+            self._pump()
+            if self._rx_octets - base > N_MIN_OCTETS:
+                self.state = "idle"
+                return                                 # someone lower spoke
+            time.sleep(0.001)
+        if not self._running:
+            return
+        quiet = self._silence()
+        ns_slot = T_NO_TOKEN + T_SLOT * (self.mac + 1)
+        mm_slot = T_NO_TOKEN + T_SLOT * (self.max_master + 1)
+        if quiet < ns_slot or quiet > mm_slot:
+            # GenerateToken: we are the lowest address still alive.
+            self.stats["tokens_generated"] += 1
+            self._ps = self._next_mac(self.mac)
+            self._ns = self.mac
+            self._token_count = 0
+            self._send_pfm(self._ps)
+            self._have_token = True
+            self._hold_token("poll")
+        else:
+            self.state = "idle"
+            time.sleep(0.001)
+
+    def _send_token(self):
+        try:
+            self._send(FRAME_TOKEN, self._ns)
+        except MstpError:
+            pass
+
+    def _send_pfm(self, mac: int):
+        self.stats["polls"] += 1
+        try:
+            self._send(FRAME_POLL_FOR_MASTER, mac)
+        except MstpError:
+            pass
+
+    def _idle_wait(self, seconds: float):
+        deadline = time.monotonic() + seconds
+        while time.monotonic() < deadline:
+            with self._request_lock:
+                if any(not r.get("sent") for r in self._requests):
+                    return
+            time.sleep(0.001)
+
+    # -- APDU layer ----------------------------------------------------------
+    def _handle_apdu(self, apdu: bytes, src: int, dest: int = None) -> bool:
         pdu_type = apdu[0] & 0xF0
 
         if pdu_type == 0x10 and len(apdu) >= 2 and apdu[1] == 0x00:
             self._record_iam(apdu, src)
-            return
+            return False
 
         if pdu_type in (0x20, 0x30, 0x50, 0x60, 0x70) and len(apdu) >= 2:
+            if dest is not None and dest != self.mac:
+                return False
             invoke = apdu[1]
             with self._request_lock:
                 for request in self._requests:
-                    if request.get("invoke") == invoke and request.get("awaiting"):
+                    if (request.get("invoke") == invoke and request.get("awaiting")
+                            and request.get("dest") == src):
                         request["response"] = apdu
                         request["awaiting"] = False
+                        self._requests.remove(request)
                         request["event"].set()
-                        return
+                        return True
+        return False
 
     def _record_iam(self, apdu: bytes, src: int):
         # Share the IP decoder: an I-Am is an I-Am whichever link it arrived
@@ -332,98 +691,45 @@ class MstpTransport:
                 "transport": "mstp",
             })
 
-    def _pass_token(self):
-        self.state = "pass-token"
-        ns = self._ns
-        found = False
-        for _ in range(min(self.max_master, 32)):
-            if ns == self.mac:
-                break
-            self.stats["polls"] += 1
-            try:
-                self._send(FRAME_POLL_FOR_MASTER, ns)
-            except MstpError:
-                break
-            deadline = time.time() + 0.15
-            while time.time() < deadline:
-                frame = self._read_frame(0.02)
-                if not frame:
-                    continue
-                ftype, fdest, fsrc, _ = frame
-                if ftype == FRAME_TOKEN and fdest == self.mac:
-                    # The token came back while we were polling: keep it.
-                    self._handle_frame(frame)
-                    self.state = "use-token"
-                    return
-                if ftype == FRAME_REPLY_TO_POLL and fsrc == ns:
-                    found = True
-                    break
-                self._handle_frame(frame)
-            if found:
-                break
-            ns = (ns + 1) % (self.max_master + 1)
-
-        if not found:
-            ns = self.mac
-        self._ns = ns if found else (ns + 1) % (self.max_master + 1)
-        if ns == self.mac:
-            self._have_token = True
-            self._token_time = time.time()
-            self._info_frames = 0
-            self.state = "use-token"
-            return
-        try:
-            self._send(FRAME_TOKEN, ns)
-        except MstpError:
-            pass
-        self._have_token = False
-        self._last_token = time.time()
-        self.state = "idle"
-
-    def _service_requests(self):
+    def _take_request(self):
         with self._request_lock:
             request = next((r for r in self._requests if not r.get("sent")), None)
             if request is not None:
                 request["sent"] = True
-                request["awaiting"] = True
+                request["sent_at"] = time.monotonic()
+                request["awaiting"] = bool(request["expecting_reply"])
                 request["invoke"] = (request["apdu"][2]
                                      if len(request["apdu"]) > 2 else None)
-        if request is None:
-            self._pass_token()
-            return
+        return request
 
-        frame_type = (FRAME_DATA_EXPECTING_REPLY if request["expecting_reply"]
-                      else FRAME_DATA_NOT_EXPECTING_REPLY)
-        try:
-            self._send(frame_type, request["dest"], apdu_to_npdu(request["apdu"]))
-        except MstpError as exc:
-            request["error"] = exc
-            request["event"].set()
-            self._finish(request)
-            return
-
-        self._info_frames += 1
-        if request["expecting_reply"]:
-            self.state = "wait-reply"
-            deadline = time.time() + request["timeout"]
-            while time.time() < deadline and self._running:
-                if request["event"].is_set():
-                    break
-                frame = self._read_frame(0.02)
-                if not frame:
-                    continue
-                self._handle_frame(frame)
-            if not request["event"].is_set():
-                request["error"] = MstpTimeout(
-                    f"no MS/TP reply from MAC {request['dest']}")
-                self.stats["timeouts"] += 1
-                request["event"].set()
-
+    def _fail(self, request, exc):
+        request["error"] = exc
+        request["awaiting"] = False
         self._finish(request)
-        if not request["event"].is_set():
+        request["event"].set()
+
+    def _expire_requests(self):
+        """A request still awaiting its answer after WAIT_FOR_REPLY ended
+        (Reply Postponed, or the token was dropped) is waited for until the
+        request's own timeout, then failed."""
+        now = time.monotonic()
+        expired = []
+        with self._request_lock:
+            for request in list(self._requests):
+                if (request.get("awaiting")
+                        and now - request["sent_at"] > request["timeout"]):
+                    self._requests.remove(request)
+                    expired.append(request)
+        for request in expired:
+            self.stats["timeouts"] += 1
+            if request.get("postponed"):
+                message = (f"MAC {request['dest']} postponed its reply and "
+                           "never sent it")
+            else:
+                message = f"no MS/TP reply from MAC {request['dest']}"
+            request["error"] = MstpTimeout(message)
+            request["awaiting"] = False
             request["event"].set()
-        if self._info_frames >= self._max_info_frames:
-            self._pass_token()
 
     def _finish(self, request):
         with self._request_lock:
@@ -439,12 +745,18 @@ class MstpTransport:
             "apdu": apdu, "dest": dest, "expecting_reply": expecting_reply,
             "timeout": timeout, "event": threading.Event(),
             "response": None, "error": None, "sent": False, "awaiting": False,
-            "invoke": None,
+            "invoke": None, "postponed": False,
         }
         with self._request_lock:
             self._requests.append(request)
-        if not request["event"].wait(timeout + 3.0):
+        # Room for a full Poll-For-Master sweep before the token comes round:
+        # on a trunk of slaves the first token takes max_master polls to find
+        # there is no other master.
+        token_wait = T_NO_TOKEN + (self.max_master + 1) * (T_USAGE_TIMEOUT + 0.01)
+        if not request["event"].wait(timeout + token_wait):
             self._finish(request)
+            if request.get("sent"):
+                raise MstpTimeout(f"no MS/TP reply from MAC {dest}")
             raise MstpTimeout("MS/TP request timed out waiting for the token")
         if request["error"]:
             raise request["error"]
@@ -456,7 +768,9 @@ class MstpTransport:
 
         apdu = bytes([0x10, 0x08])
         if low is not None and high is not None:
-            apdu += enc.ctx_objid(0, 8, low) + enc.ctx_objid(1, 8, high)
+            # Range limits are context-tagged Unsigned (clause 16.10.1), not
+            # object identifiers: an objid made device 1000 read as 33,555,432.
+            apdu += enc.ctx_uint(0, int(low)) + enc.ctx_uint(1, int(high))
         with self._iam_lock:
             self._iams.clear()
         self.request(apdu, BROADCAST_MAC, expecting_reply=False, timeout=timeout)
@@ -476,6 +790,7 @@ class MstpTransport:
             "state": self.state,
             "have_token": self._have_token,
             "next_station": self._ns,
+            "sole_master": self._sole_master,
             "stats": dict(self.stats),
         }
 
@@ -492,17 +807,20 @@ class MstpClient:
         self._invoke = (self._invoke % 255) + 1
         return self._invoke
 
+    # ``device`` is accepted for parity with BacnetClient.  On MS/TP a MAC is
+    # one device, so there is no route to choose; the server passes it on
+    # every call, and without it every MS/TP read and write raised TypeError.
     def read_property(self, mac: int, obj_type: int, instance: int,
                       prop_id: int, array_index: Optional[int] = None,
-                      timeout: float = 3.0, retries: int = 1):
+                      timeout: float = 3.0, retries: int = 1, device=None):
         from . import encoding as enc
-        from .client import (BacnetError, BacnetTimeout, apdu_failure,
-                             parse_complex_ack)
+        from .client import (MSTP_SEGS_APDU, BacnetError, BacnetTimeout,
+                             apdu_failure, confirmed_header, parse_complex_ack)
 
         last_error = None
         for _ in range(retries + 1):
             invoke = self._next_invoke()
-            apdu = bytes([0x00, 0x05, invoke, 0x0C])
+            apdu = confirmed_header(invoke, 0x0C, MSTP_SEGS_APDU)
             apdu += enc.ctx_objid(0, obj_type, instance)
             apdu += enc.ctx_uint(1, prop_id)
             if array_index is not None:
@@ -524,7 +842,7 @@ class MstpClient:
         raise last_error or BacnetTimeout("MS/TP read timed out")
 
     def read_property_multiple(self, mac: int, specs, timeout: float = 4.0,
-                               retries: int = 0):
+                               retries: int = 0, device=None):
         """ReadPropertyMultiple over MS/TP.
 
         MS/TP frames are capped at 501 octets, so a large response would have to
@@ -533,13 +851,13 @@ class MstpClient:
         ReadProperty -- which is exactly what a commissioning tool should do on
         a bus that cannot carry the big response.
         """
-        from .client import (BacnetError, BacnetTimeout, encode_rpm,
-                             parse_rpm_ack)
+        from .client import (MSTP_SEGS_APDU, BacnetError, BacnetTimeout,
+                             encode_rpm, parse_rpm_ack)
 
         last_error = None
         for _ in range(retries + 1):
             invoke = self._next_invoke()
-            apdu = encode_rpm(invoke, specs)
+            apdu = encode_rpm(invoke, specs, MSTP_SEGS_APDU)
             try:
                 response = self.transport.request(apdu, mac, True, timeout)
             except MstpError as exc:
@@ -566,7 +884,7 @@ class MstpClient:
         raise last_error or BacnetTimeout("MS/TP ReadPropertyMultiple timed out")
 
     def read_array(self, mac: int, obj_type: int, instance: int,
-                   prop_id: int, max_items: int = 512) -> list:
+                   prop_id: int, max_items: int = 512, device=None) -> list:
         count = self.read_property(mac, obj_type, instance, prop_id, array_index=0)
         if not isinstance(count, int):
             return []
@@ -576,12 +894,15 @@ class MstpClient:
     def write_property(self, mac: int, obj_type: int, instance: int,
                        prop_id: int, value, priority: Optional[int] = None,
                        array_index: Optional[int] = None,
-                       timeout: float = 3.0) -> bool:
+                       timeout: float = 3.0, device=None) -> bool:
+        """WriteProperty, sent exactly once: a write is never repeated, since
+        a lost SimpleACK does not mean the write was not applied."""
         from . import encoding as enc
-        from .client import BacnetError, apdu_failure
+        from .client import (MSTP_SEGS_APDU, BacnetError, BacnetTimeout,
+                             apdu_failure, confirmed_header)
 
         invoke = self._next_invoke()
-        apdu = bytes([0x00, 0x05, invoke, 0x0F])
+        apdu = confirmed_header(invoke, 0x0F, MSTP_SEGS_APDU)
         apdu += enc.ctx_objid(0, obj_type, instance)
         apdu += enc.ctx_uint(1, prop_id)
         if array_index is not None:
@@ -589,7 +910,18 @@ class MstpClient:
         apdu += enc.encode_write_value(obj_type, value)
         if priority is not None:
             apdu += enc.ctx_uint(4, priority)
-        response = self.transport.request(apdu, mac, True, timeout)
+        try:
+            response = self.transport.request(apdu, mac, True, timeout)
+        except MstpTimeout as exc:
+            if "waiting for the token" in str(exc):
+                raise BacnetTimeout(f"{exc}. Nothing was sent, so nothing was "
+                                    "written.") from exc
+            raise BacnetTimeout(
+                f"{exc}. The write was sent once and its reply was lost: the "
+                "device may have applied it. Read the value back before "
+                "writing again.") from exc
+        except MstpError as exc:
+            raise BacnetTimeout(str(exc)) from exc
         if not response:
             raise BacnetError("no MS/TP write response")
         pdu_type = response[0] & 0xF0

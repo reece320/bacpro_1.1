@@ -105,21 +105,40 @@ def _strict_int(raw, what: str, low: int, high: int) -> int:
     return value
 
 
-def _unit_arg(body):
-    """Per-request unit id, validated (Modbus over Serial Line 2.2).
+TCP_DIRECT_UNIT = 0xFF
+
+
+def _check_unit(raw, tcp: bool):
+    """A unit id, validated (MB-SL 2.2, MB-TCP 4.4.1).
 
     0 is the broadcast address: every slave on the line acts on it and none
     answers, so a broadcast write cannot be confirmed and is refused here.
-    248-255 are reserved.  Values are never masked to 8 bits.
+    248-255 are reserved on a serial line; on Modbus/TCP 255 is the value the
+    standard tells a client to use for a device addressed by its IP alone,
+    and some TCP devices answer nothing else.  Values are never masked.
     """
-    raw = body.get("unit")
-    if raw in (None, ""):
-        return None
     if str(raw).strip() == "0":
         raise BadRequest("unit 0 is the Modbus broadcast address: every device on "
                          "the line would act on it and none can confirm. Use the "
-                         "unit id of one device (1-247).")
-    return _strict_int(raw, "unit id", 1, 247)
+                         "unit id of one device (1-247, or 255 for a Modbus/TCP "
+                         "device addressed directly).")
+    if tcp and str(raw).strip() == str(TCP_DIRECT_UNIT):
+        return TCP_DIRECT_UNIT
+    try:
+        return _strict_int(raw, "unit id", 1, 247)
+    except BadRequest:
+        if tcp:
+            raise BadRequest(f"unit id must be 1-247, or 255 for a Modbus/TCP device "
+                             f"addressed directly; got {raw!r}") from None
+        raise
+
+
+def _unit_arg(body):
+    """Per-request unit id, validated against the connected transport."""
+    raw = body.get("unit")
+    if raw in (None, ""):
+        return None
+    return _check_unit(raw, STATE.get("kind") == "tcp")
 
 
 def _bad(exc):
@@ -210,7 +229,7 @@ def register(app, audit=None):
         body = request.get_json(silent=True) or {}
         mode = str(body.get("mode", "tcp")).lower()
         try:
-            unit = _strict_int(body.get("unit", 1), "unit id", 1, 247)
+            unit = _check_unit(body.get("unit", 1), mode != "rtu")
             timeout = float(body.get("timeout", 2.0) or 2.0)
             if not 0.05 <= timeout <= 30:
                 raise BadRequest("timeout must be 0.05-30 s")
@@ -228,6 +247,7 @@ def register(app, audit=None):
                         BadRequest(f"timeout must be a number of seconds"))
 
         _disconnect()
+        transport = None
         try:
             if mode == "rtu":
                 port = str(body.get("serial_port", "")).strip()
@@ -241,7 +261,8 @@ def register(app, audit=None):
                     bytesize=bytesize,
                     timeout=timeout,
                 )
-                target = f"{port} @ {transport.baudrate} {transport.parity}{transport.bytesize}{transport.stopbits}"
+                target = (f"{port} @ {transport.baudrate} "
+                          f"{transport.bytesize}{transport.parity}{transport.stopbits}")
                 kind = "rtu"
             else:
                 host = str(body.get("host", "127.0.0.1")).strip() or "127.0.0.1"
@@ -250,6 +271,13 @@ def register(app, audit=None):
                 target = f"{host}:{port}"
                 kind = "tcp"
         except Exception as exc:  # noqa: BLE001
+            # Release the port: a serial port left open by a failed connect
+            # makes every retry fail with "access denied" on Windows.
+            if transport is not None:
+                try:
+                    transport.close()
+                except Exception:  # noqa: BLE001
+                    pass
             STATE["error"] = str(exc)
             return jsonify({"error": f"could not open connection: {exc}"}), 502
 
@@ -277,15 +305,28 @@ def register(app, audit=None):
         except RuntimeError as exc:
             return jsonify({"error": str(exc)}), 409
 
-        start = max(1, min(247, _int(body, "start", 1)))
-        end = max(start, min(247, _int(body, "end", 247)))
-        function = _int(body, "function", mc.FC_READ_HOLDING_REGISTERS)
-        address = _int(body, "address", 0)
-        count = max(1, min(125, _int(body, "count", 1)))
         try:
-            timeout = min(5.0, max(0.05, float(body.get("timeout", 0.4) or 0.4)))
-        except (TypeError, ValueError):
-            return jsonify({"error": "timeout must be a number of seconds"}), 400
+            start = _strict_int(body.get("start", 1), "first unit id", 1, 247)
+            end = _strict_int(body.get("end", 247), "last unit id", 1, 247)
+            if end < start:
+                raise BadRequest("the last unit id is below the first")
+            function = _strict_int(body.get("function", mc.FC_READ_HOLDING_REGISTERS),
+                                   "probe function", 1, 4)
+            address = _strict_int(body.get("address", 0), "probe address", 0, 65535)
+            limit = (mc.MAX_READ_BITS if function in (mc.FC_READ_COILS,
+                                                      mc.FC_READ_DISCRETE_INPUTS)
+                     else mc.MAX_READ_REGISTERS)
+            count = _strict_int(body.get("count", 1), "probe count", 1, limit)
+            if address + count - 1 > 65535:
+                raise BadRequest("the probe block runs past address 65535")
+            try:
+                timeout = float(body.get("timeout", 0.4) or 0.4)
+            except (TypeError, ValueError):
+                raise BadRequest("timeout must be a number of seconds") from None
+            if not 0.05 <= timeout <= 5.0:
+                raise BadRequest("scan timeout must be 0.05-5 s")
+        except BadRequest as exc:
+            return _bad(exc)
         if end - start + 1 > MAX_SCAN_UNITS:
             return jsonify({"error": "range too large"}), 400
 

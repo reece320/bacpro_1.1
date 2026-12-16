@@ -163,8 +163,91 @@ Standard references:
 | RS-09 | Cross-site / DNS-rebinding guard | Host `evil.com`; `Origin: http://evil` | 403 | **S** | legacy + auto `test_cross_site_write_refused` |
 | RS-10 | `server.py` direct run binds 0.0.0.0 | Inspect `__main__` | Must bind 127.0.0.1 | **S** | auto `test_server_main_binds_loopback` |
 | RS-11 | No auto-write at start-up | Import the server and start; inspect the simulator write log | Zero writes | **S** | auto `test_no_write_on_startup` |
+| RS-12 | Same-site guard (another localhost port) | GET `/api/discover` with `Sec-Fetch-Site: same-site` | 403; no Who-Is sent | **S** | auto `test_ui_audit::test_other_local_port_cannot_start_a_scan` (D-41) |
 
 ## H. Out of scope / manual
 
-* Real RS-485 hardware timing (turnaround, biasing) needs a USB-485 adapter and scope. It is marked **manual** and only frame-gap arithmetic is automated.
+* Real RS-485 hardware timing (turnaround, biasing) needs a USB-485 adapter and a scope, so it is marked **manual**. The MS/TP master state machine is automated on a simulated shared trunk (section J). For Modbus RTU, the frame-gap arithmetic, CRC and framing are automated.
 * Multi-NIC behaviour on Windows (firewall rule creation) is Windows-only and was not run in Linux CI.
+
+---
+
+# Round 2: protocol conformance (D-20 to D-42)
+
+The same columns and status values as above. Every case cites its clause and names the test that fails on the pre-fix code.
+
+## I. BACnet: encoding and transactions
+
+| ID | Feature | Clause | Steps | Expected | Safety | Status / test |
+|---|---|---|---|---|---|---|
+| BE-01 | Application BOOLEAN | 135 20.2.3 | Encode and decode TRUE/FALSE; read a BOOLEAN property from bacpypes3 | `0x11` / `0x10`, no contents octet; FALSE reads FALSE | **S** | auto `test_application_boolean_wire_format`, `test_boolean_property_against_bacpypes3`, `test_write_value_boolean_is_not_null` (D-22) |
+| BE-02 | Extended tag numbers | 135 20.2.1.2 | Tags 20 and 33, opening and closing; a constructed value with tag 40 inside | Extra-octet form (`FA 14`, `FE 21`, `FF 21`); decodes whole | – | auto `test_extended_tag_numbers` (D-25) |
+| BE-03 | Minimum-octet integers to 64 bits | 135 20.2.4–20.2.5 | Unsigned/Signed at every octet boundary, beyond 32 bits | Identical octets to bacpypes3; never wrapped | – | auto `test_unsigned_matches_bacpypes3`, `test_signed_matches_bacpypes3`, `test_signed_beyond_32_bits_not_wrapped` (D-25) |
+| BE-04 | Unspecified DATE/TIME | 135 20.2.12–20.2.13 | Decode `X'FF'` octets | "unspecified", never year 2155 | – | auto `test_unspecified_date_and_time` (D-25) |
+| BE-05 | Truncated tag header | 135 20.2.1 | Feed headers cut short | `ValueError` | – | auto `test_truncated_tag_header_is_value_error` |
+| BE-06 | Property id above 255 | 135 15.5 | RP-ACK for property 300 (`01 2C`) | Decoded as 300 | – | auto `test_read_property_ack_property_over_255` (D-26) |
+| BT-01 | Segmented-Response-Accepted | 135 20.1.2, 5.4.4 | Inspect confirmed request header | SA set, 64 segments, 1476 octets | – | auto `test_confirmed_requests_accept_segmented_replies` (D-23) |
+| BT-02 | Segmented Object_List and RPM | 135 5.4.4, 20.1.5 | bacpypes3 device with 3,003 objects; wide RPM | One transaction, all objects | – | auto `test_whole_object_list_segmented_from_bacpypes3`, `test_wide_rpm_segmented_from_bacpypes3` (D-23) |
+| BT-03 | Segment window, NAK, wrap | 135 5.4.4 | Out-of-order segment; sequence numbers past 255 | Negative SegmentACK; sequence numbers modulo 256; windows up to 16 | – | auto `test_segment_window_and_out_of_order_nak`, `test_segment_sequence_wraps_past_255` (D-23) |
+| BT-04 | SegmentACK route | 135 5.4.4, 6.2.2 | Segmented reply through a router | ACKs carry the request's DNET/DADR and socket | – | auto `test_segment_acks_follow_the_request_route` (D-23) |
+| BT-05 | Error ends the transaction | 135 5.4 | Write refused with an Error-PDU | Sent once; no further rungs | **S** | auto `test_error_pdu_ends_the_transaction` (D-24) |
+| BT-06 | Reply matching | 135 5.4, 6.5 | Late reply from another peer or without the device's SNET | Ignored | **S** | auto `test_late_reply_from_another_peer_is_ignored`, `test_routed_reply_must_carry_the_device_snet` (D-24) |
+| BT-07 | No write via the BBMD | J.4.5 | Write to a device learned via Forwarded-NPDU; BBMD is also a controller | The BBMD's own object is untouched | **S** | auto `test_bbmd_relayed_write_never_lands_on_the_bbmd`, `test_bbmd_relayed_routed_device_never_bare_unicast` (D-20) |
+| BT-08 | No port redirection | J.1 | Slow device on host:47809 | Nothing is sent to host:47808 | **S** | auto `test_write_never_redirected_to_another_port` (D-21) |
+| BT-09 | Write only on a proven route | J.1, 5.4 | Target does not answer the Object_Name probe | Nothing written; clear error | **S** | auto `test_unanswered_probe_means_nothing_written` (D-21) |
+| BT-10 | Stale flag on an offline poll | – | Mute a loaded device; poll | `stats.stale` true; last values kept | – | legacy `test_points` "the poll says the values are stale" (D-27) |
+
+## J. MS/TP (135 Clause 9)
+
+| ID | Feature | Clause | Steps | Expected | Safety | Status / test |
+|---|---|---|---|---|---|---|
+| MT-01 | Token frame vector | 9.3, Annex G | Build Token 0x05→0x10 | `55 FF 00 10 05 00 00 8C` | – | auto `test_token_frame_matches_standard_vector`; legacy `test_mstp` (D-28) |
+| MT-02 | Length and data CRC | 9.3 | Frames with and without data | Length counts data only; CRC-16 LSB first; none when Length is 0 | – | auto `test_length_counts_data_only_and_crc_is_lsb_first`, `test_zero_length_frames_have_no_data_crc` (D-28) |
+| MT-03 | Receiver robustness | 9.5.4 | Back-to-back frames, bad header CRC, oversize, half frame | Each parsed independently; resync; skip whole; Tframe_abort discards | – | auto `test_back_to_back_frames_parse_independently`, `test_bad_header_crc_resynchronises`, `test_oversize_frame_skipped_whole`, `test_frame_abort_discards_half_frame` (D-28) |
+| MT-04 | 501-octet limit | 9.3 | `build_frame` with 502 octets | Refused | – | auto `test_build_frame_refuses_more_than_501_octets` (D-28) |
+| MT-05 | No second token | 9.5.6 | Join a trunk where others pass the token | Never generates a token | **S** | auto `test_never_generates_a_token_while_others_pass_it` (D-30) |
+| MT-06 | Lost-token recovery | 9.5.6 NO_TOKEN | Silence the trunk | Token regenerated after Tno_token + Tslot × MAC | – | auto `test_lost_token_is_regenerated_after_silence` (D-30) |
+| MT-07 | Reply timeout, Reply Postponed | 9.5.6 WAIT_FOR_REPLY | Slave silent, or answers Reply Postponed | Token released after 300 ms; postponed answer delivered later | – | auto `test_token_released_after_reply_timeout`, `test_reply_postponed_answer_is_delivered` (D-30) |
+| MT-08 | Frames for other nodes | 9.5.6 IDLE | Data frames addressed elsewhere | Not answered, not delivered | **S** | auto `test_frames_for_other_nodes_are_not_answered`, `test_reply_must_come_from_the_node_asked` (D-30) |
+| MT-09 | PFM, sole master, echo | 9.5.6 | Poll For Master to us; we are alone; adapter echoes | Joins the ring; still sends; echo ignored | – | auto `test_answers_poll_for_master_and_joins_ring`, `test_sole_master_still_sends_requests`, `test_adapter_echo_does_not_confuse_the_master` (D-30) |
+| MT-10 | Confirmed request to bacpro | 9.5.6 | A node sends us a confirmed request | Reject at once | – | auto `test_confirmed_request_to_us_is_rejected_at_once` (D-30) |
+| MT-11 | NPDU and APDU header on MS/TP | 6.2.2, 20.1.2 | Inspect a ReadProperty | Expecting-reply bit set; max-APDU 480; SA clear | – | auto `test_confirmed_request_npdu_sets_expecting_reply`, `test_mstp_client_header_advertises_480_and_no_segmentation`, `test_i_am_on_mstp_reports_480` (D-31) |
+| MT-12 | Ranged Who-Is | 16.10.1 | Who-Is 1000–2000 | Context Unsigned limits | – | auto `test_ranged_who_is_uses_unsigned_limits` (D-31) |
+| MT-13 | Server path | – | Discover, load, read, RPM and write through the API | Values returned; write applied | **S** | auto `test_server_reads_writes_and_rpm_over_mstp`, `test_mstp_discover_load_and_write_through_the_api` (D-29) |
+| MT-14 | Write timeout wording | – | Write whose reply is lost | Says the write may have applied; "nothing was sent" only if the token never came | **S** | auto `test_mstp_write_timeout_says_it_may_have_applied` (D-31) |
+| MT-15 | Connect validation | 9.2 | Baud 4800 or 14400; MAC 128; MAC above Max Master | 400 with a message | – | auto `test_mstp_connect_refuses_nonstandard_settings[*]` (D-32) |
+
+## K. Modbus conformance
+
+| ID | Feature | Clause | Steps | Expected | Safety | Status / test |
+|---|---|---|---|---|---|---|
+| MC-01 | Scan waits the whole timeout | MB-TCP 4.3 | Gateway with 400 ms latency, 2 s timeout | Units [1, 5] found | – | auto `test_scan_waits_the_whole_timeout_for_a_slow_gateway` (D-34) |
+| MC-02 | Probe register honoured | – | Scan with FC 1 (coils), address 17 | That PDU on the wire | – | auto `test_scan_uses_the_operators_probe_register` (D-34) |
+| MC-03 | Connection-limited gateway | MB-TCP 4.3 | Gateway accepting two connections; units 2, 9, 17, 30; scan 1–32 | All four found; refused units re-asked | – | auto `test_scan_retries_units_whose_connection_was_refused` (D-34) |
+| MC-04 | Serial scan timing | MB-SL 2.5 | RTU scan of a quiet line | One request per unit with the probe timeout | – | auto `test_rtu_scan_uses_the_probe_timeout_and_asks_once` (D-34) |
+| MC-05 | Scan input validation | – | Function 5; count 126; end below start; timeout 9; start `"x"` | 400 with a message | – | auto `test_scan_rejects_bad_probe_settings` (D-34) |
+| MC-06 | Simulator connection burst | – | Full 1–247 scan (32 in flight) against 25 live units | All 25 found in under 5 s | – | auto `test_simulator_takes_a_burst_of_connections` (D-33) |
+| MC-07 | RTU connect | MB-SL 2.5.1 | POST connect `mode: rtu` | 200; framing in the target string; port closed on failure | – | auto `test_rtu_connect_through_the_api` (D-35) |
+| MC-08 | Read Device Identification | MB-AP 6.21 | FC 43/14 over RTU and TCP with More Follows | All objects; stream from the requested id; conformity 0x82 | – | auto `test_rtu_read_device_identification`, `test_device_identification_follows_more_follows`, `test_slave_device_id_stream_starts_at_object_id` (D-36) |
+| MC-09 | Byte count check | MB-AP 6.1–6.4 | Reply byte count does not match | Refused, not trimmed | **S** | auto `test_register_byte_count_must_match_the_request` (D-37) |
+| MC-10 | MBAP validation | MB-TCP 3.1.3 | Reply with protocol id 7 and length 0xFFF0; request with a non-zero protocol id to the slave | Reply refused and connection dropped; slave ignores the request | – | auto `test_reply_with_bad_mbap_header_drops_the_connection`, `test_slave_ignores_frames_with_another_protocol_id` (D-37, D-38) |
+| MC-11 | Unit 255 on TCP | MB-TCP 4.4.1 | Connect TCP with unit 255; RTU with 255 | TCP accepted; RTU refused | **S** | auto `test_tcp_unit_255_is_the_direct_device_address`, `test_rtu_refuses_unit_255` (D-38) |
+| MC-12 | Slave exception order | MB-AP 7 | Quantity 0/126/2001, past image, bad coil value, byte counts, truncated, unknown FC | 03 before 02; thread survives | – | auto `test_slave_exception_rules[*]` (D-38) |
+| MC-13 | Broadcast | MB-SL 2.1 | RTU request to unit 0 | Slave stays silent | **S** | auto `test_rtu_slave_does_not_answer_broadcast` (D-38) |
+| MC-14 | pymodbus interop | MB-AP, MB-TCP | bacpro master → pymodbus server; pymodbus client → bacpro slave | 23/23 checks pass | – | evidence script (round 2 report §2) |
+
+## L. Object model and UI (round 2)
+
+| ID | Feature | Clause | Steps | Expected | Safety | Status / test |
+|---|---|---|---|---|---|---|
+| OM-01 | Object type names | 135 Clause 21 | Compare types 0–64 with bacpypes3 | Identical names | – | auto `test_object_type_names_match_the_standard` (D-39) |
+| OM-02 | Present_Value presence | 135 Clause 12 | VALUE_TYPES against object definitions | No PV read on objects without one | – | auto `test_value_types_follow_the_object_definitions` (D-39) |
+| OM-03 | Write datatype per value object | 135 Clause 12 | Encode IV, LAV, PIV, LO, CSV writes | Identical to bacpypes3 | **S** | auto `test_write_encodings_for_value_objects_match_bacpypes3` (D-39) |
+| UI-P1 | Binary state texts | 135 Clause 12 | Open BO 101 on AHU-1 | Drawer "Active (Start)"; select "Active — Start / Inactive — Stop" | **S** | auto `test_binary_point_drawer_carries_device_state_texts`, `test_ui_polish[UI-P1 *]` (D-40) |
+| UI-P2 | Status column visible | – | Open the drawer at 1500 px | Status header inside the table pane | – | auto `test_ui_polish[UI-P2 *]` |
+| UI-P3 | One Escape = one step | – | Escape with the drawer open; Escape in the search box | Drawer closes, still in the device; field Escape stays | – | auto `test_one_escape_handler`, `test_ui_polish[UI-P3 *]` (D-42) |
+| UI-P4 | Max APDU agreement | 135 12.11 | Device info vs I-Am | Both 1476 | – | auto `test_ui_polish[UI-P4 *]` |
+| UI-P5 | Alarm badge and rows | – | Alarms view with one alarm; click the row | Badge equals count; row opens the point | – | auto `test_ui_polish[UI-P5 *]` |
+| UI-P6 | Badge clears on leaving | – | Leave the device | Badge hidden | – | auto `test_ui_polish[UI-P6 *]` |
+| UI-P7 | Singular labels | – | Settings with one cached device | "1 device in memory" | – | auto `test_ui_polish[UI-P7 *]` |
+
