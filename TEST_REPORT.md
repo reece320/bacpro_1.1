@@ -60,11 +60,11 @@ Rule 4 check: no fix relaxed protocol behaviour. Each fix either refuses more, c
 
 | Suite | Checks | Pass | Fail | Skip |
 |---|---|---|---|---|
-| Legacy self-checks (10 scripts: protocol, mstp, bbmd, modbus, modbus_api, discovery, inventory, routing, points, ui) | 732 | 732 | 0 | 0 |
+| Legacy self-checks (10 scripts: protocol, mstp, bbmd, modbus, modbus_api, discovery, inventory, routing, points, ui) | 733 | 733 | 0 | 0 |
 | pytest audit suite (`tests/`, including 36 headless-Chromium UI checks) | 271 | 271 | 0 | 0 |
-| **Total** | **1003** | **1003** | **0** | **0** |
+| **Total** | **1004** | **1004** | **0** | **0** |
 
-Final run: `python run_tests.py` on `claude/elegant-hypatia-kv9swm`. Legacy scripts take about 107 s and pytest about 111 s.
+Final run: `python run_tests.py` on the v1.9.0 release commit. Legacy scripts take about 107 s and pytest about 112 s. `test_protocol` has two port-ownership checks that run only when UDP 47808 is free. With another BACnet program holding the port it reports 31 checks instead of 32, and both outcomes are a pass.
 
 How the new suites fared on the code before their fixes:
 * Round 1 audit suite: **75 of 141** cases failed on the v1.8.1 baseline. The legacy self-checks passed 729/729, which is why these defects had gone unnoticed.

@@ -29,7 +29,7 @@ import inventory as inv
 import settings
 
 APP_NAME = "bacpro"
-APP_VERSION = "1.8.1"
+APP_VERSION = "1.9.0"
 
 
 def _data_dir() -> str:

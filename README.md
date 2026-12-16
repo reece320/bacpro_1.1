@@ -453,6 +453,37 @@ single-shot tool misses.
 > falls back to an ephemeral port rather than pretending the network is empty — but in
 > that state only directed/unicast targets will answer.
 
+### Protocol conformance: BACnet, MS/TP and Modbus to the letter (1.9.0)
+
+A layer-by-layer audit against ASHRAE 135-2020 and the Modbus MB-AP, MB-TCP and MB-SL
+specifications found and fixed 23 defects (D-20 to D-42). Each fix was checked against an
+independent stack (bacpypes3, pymodbus) or the standard's own test vector. The full write-up
+is in [DEFECTS.md](DEFECTS.md) and [TEST_REPORT.md](TEST_REPORT.md).
+
+* **Writes reach exactly one device.**
+  * A device found through a BBMD is written at its own address, never via the BBMD.
+  * A write is never redirected to port 47808, which is a different node.
+  * A write is sent once, on a route proven by a read first, and is never re-sent after a lost reply.
+* **BACnet encoding follows clause 20.** Booleans, extended tags, 64-bit integers and
+  unspecified dates are correct. Large object lists and wide reads arrive segmented instead
+  of aborting. An Error reply ends the request.
+* **MS/TP works with standard devices.** The frame format matches Annex G, and the master
+  follows the clause 9 state machine: it never creates a second token, it hands the token
+  on after 300 ms, and it handles Reply Postponed. Reads, RPMs and writes from the console
+  work over MS/TP.
+* **Modbus:**
+  * RTU connect and Read Device Identification work.
+  * The unit scan honours its timeout and probe register, and re-asks units a gateway refused.
+  * Malformed replies are refused, not shown as data.
+  * Unit 255 (TCP) and 8N2 framing are supported.
+* **Console:**
+  * Binary points use the controller's own state names ("Active (Start)").
+  * The Status column stays visible with the drawer open.
+  * One Escape takes one step back.
+  * The alarm badge matches the Alarms view.
+
+Tests: 1,004 checks (733 legacy, 271 pytest, of which 36 drive the real console in a headless browser).
+
 ### Discovery and point loads at site scale (1.8.1)
 
 A system review measured discovery and point loads from one controller up to 250, with slow,
@@ -1448,11 +1479,11 @@ touching the UI.
 ### Tests
 
 ```bash
-python test_protocol.py     # 32 passed, 0 failed
-python test_mstp.py         # 24 passed, 0 failed
+python test_protocol.py     # 32 passed, 0 failed (31 if another program holds UDP 47808)
+python test_mstp.py         # 27 passed, 0 failed
 python test_bbmd.py         # 23 passed, 0 failed
 python test_modbus.py       # 54 passed, 0 failed
-python test_modbus_api.py   # 45 passed, 0 failed
+python test_modbus_api.py   # 46 passed, 0 failed
 python test_discovery.py    # 177 passed, 0 failed
 python test_inventory.py    # 70 passed, 0 failed
 python test_routing.py      # 75 passed, 0 failed
