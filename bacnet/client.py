@@ -2033,6 +2033,12 @@ class BacnetClient:
         may already have been executed.
         """
         timeout = self.timeout if timeout is None else timeout
+        if prop_id == 85:
+            # An invalid Present_Value (NaN, state 0, a typo) is refused
+            # before anything -- even the route probe -- goes on the wire.
+            problem = enc.write_value_problem(obj_type, value)
+            if problem:
+                raise ValueError(problem)
         _plan, pinned = self._send_plan(address, device)
         if not pinned:
             try:

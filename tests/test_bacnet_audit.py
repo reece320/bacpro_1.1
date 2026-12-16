@@ -8,7 +8,7 @@ import time
 import pytest
 
 from bacnet import encoding as enc
-from bacnet.client import BacnetClient, BacnetError
+from bacnet.client import BacnetClient, BacnetError, confirmed_header
 from bacnet.simulator import BacnetSimulator
 
 ROOT = os.path.dirname(os.path.dirname(os.path.abspath(__file__)))
@@ -269,10 +269,23 @@ def test_multistate_one_based(server, bsim):
     text = server.link_read(addr, 14, 101, 110)
     assert isinstance(n, int) and n >= 2
     assert server.link_read(addr, 14, 101, 110, index=1) == text[0]
-    for bad in (0, n + 1):
-        with pytest.raises(BacnetError) as err:
-            server.link_write(addr, 14, 101, 85, bad, priority=8, device=1001)
-        assert "value out of range" in _norm(err.value)
+    # State 0 never leaves bacpro: the encoder refuses it before sending.
+    before = len(bsim.write_log)
+    with pytest.raises(ValueError):
+        server.link_write(addr, 14, 101, 85, 0, priority=8, device=1001)
+    assert len(bsim.write_log) == before
+    # The oracle must still refuse it (D-11): send the request by hand.
+    raw = (enc.ctx_objid(0, 14, 101) + enc.ctx_uint(1, 85) + enc.ctx_opening(3)
+           + enc.enc_unsigned(0) + enc.ctx_closing(3) + enc.ctx_uint(4, 8))
+    with pytest.raises(BacnetError) as err:
+        server.ip_client._transact(
+            lambda invoke: confirmed_header(invoke, 0x0F) + raw, addr, 2.0, 0,
+            "raw WriteProperty state 0", device=1001, write=True)
+    assert "value out of range" in _norm(err.value)
+    # Beyond Number_Of_States the device is the one that knows: it refuses.
+    with pytest.raises(BacnetError) as err:
+        server.link_write(addr, 14, 101, 85, n + 1, priority=8, device=1001)
+    assert "value out of range" in _norm(err.value)
     server.link_write(addr, 14, 101, 85, n, priority=8, device=1001)
     assert server.link_read(addr, 14, 101, 85) == n
     server.link_write(addr, 14, 101, 85, None, priority=8, device=1001)

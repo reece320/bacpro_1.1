@@ -18,6 +18,7 @@ from flask import Flask, jsonify, request, send_from_directory
 
 from bacnet import BacnetClient, BacnetSimulator, MstpClient, MstpTransport
 from bacnet.mstp import MSTP_BAUD_RATES
+from bacnet import encoding as enc
 from bacnet import firewall, netinfo
 from bacnet.client import DEMO_PORT, BacnetError, BacnetTimeout
 from bacnet.constants import (
@@ -1300,6 +1301,15 @@ def link_write(address, obj_type, instance, prop, value, priority=None,
     return ip_client.write_property(addr, obj_type, instance, prop, value,
                                     priority=priority, array_index=index,
                                     timeout=timeout, device=device)
+
+
+def _cached_point(cache_key: str, obj_type: int, instance: int):
+    """The cached row for one point of a loaded device, or None."""
+    cached = CACHE.get(cache_key) or {}
+    for row in cached.get("objects", []):
+        if row.get("type") == obj_type and row.get("instance") == instance:
+            return row
+    return None
 
 
 def json_safe(value):
@@ -3310,6 +3320,19 @@ def api_write():
                                  "life-safety command is really intended."}), 400
     if not relinquish and value in (None, ""):
         return jsonify({"error": "value is required"}), 400
+    try:
+        kind, addr = resolve_address(address)
+    except (TypeError, ValueError) as exc:
+        return jsonify({"error": f"bad address: {exc}"}), 400
+    if not relinquish and prop == PROPERTIES["present-value"]:
+        # Refuse a value the device could act on in a way nobody intended
+        # (NaN, infinity, state 0, a typo read as Inactive) before anything
+        # is sent.  The encoder applies the same rule on every data link.
+        cached_row = _cached_point(f"{kind}:{addr}/{device_instance}", obj_type, instance)
+        problem = enc.write_value_problem(obj_type, value,
+                                          (cached_row or {}).get("state_text"))
+        if problem:
+            return jsonify({"error": problem}), 400
     if device is None:
         try:
             kind_, ip_addr = resolve_address(address)

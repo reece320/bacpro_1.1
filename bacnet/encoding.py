@@ -434,6 +434,74 @@ def decode_write_value(data: bytes, offset: int, obj_type: int):
     return _coerce(value), nxt
 
 
+BINARY_TRUE = ("1", "true", "on", "active")
+BINARY_FALSE = ("0", "false", "off", "inactive")
+REAL_MAX = 3.4028234663852886e38          # largest finite IEEE-754 single
+
+
+def write_value_problem(obj_type: int, value, state_text=None):
+    """Why *value* must not be written as this object's Present_Value, or None.
+
+    The encoder used to send whatever it was given: NaN or infinity to an
+    analog output, state 0 to a multi-state object, and any unrecognised text
+    ("maybe", "open") to a binary object as Inactive.  A controller may accept
+    any of those and do something nobody intended with it.  ``None`` (a
+    relinquish) is always acceptable.
+    """
+    import math
+    if value is None:
+        return None
+    if obj_type in (0, 1, 2, 24, 54, 46):             # REAL (Double for LAV)
+        if isinstance(value, bool):
+            return "analog values must be a number, not true/false"
+        try:
+            number = float(str(value).strip()) if isinstance(value, str) else float(value)
+        except (TypeError, ValueError):
+            return f"analog values must be a number, got {value!r}"
+        if not math.isfinite(number):
+            return "analog values must be a finite number (no NaN or infinity)"
+        if obj_type != 46 and abs(number) > REAL_MAX:
+            return "value is outside the range of a BACnet REAL"
+        return None
+    if obj_type in (3, 4, 5):                          # ENUMERATED 0/1
+        if isinstance(value, bool):
+            return None
+        if isinstance(value, (int, float)) and value in (0, 1):
+            return None
+        text = str(value).strip().lower()
+        if text in BINARY_TRUE or text in BINARY_FALSE:
+            return None
+        return f"binary values must be active/inactive (1/0), got {value!r}"
+    if obj_type in (13, 14, 19):                       # Unsigned state 1..N
+        if isinstance(value, bool):
+            return "multi-state values are state numbers starting at 1"
+        if isinstance(value, str) and state_text:
+            if value.strip().lower() in (s.strip().lower() for s in state_text):
+                return None
+        try:
+            number = float(str(value).strip()) if isinstance(value, str) else float(value)
+        except (TypeError, ValueError):
+            return f"multi-state values are state numbers starting at 1, got {value!r}"
+        if not math.isfinite(number) or number != int(number) or number < 1:
+            return "multi-state values are state numbers starting at 1"
+        if state_text and number > len(state_text):
+            return f"state {int(number)} is beyond the {len(state_text)} states of this point"
+        return None
+    if obj_type in (45, 48):                           # INTEGER / Unsigned
+        if isinstance(value, bool):
+            return "integer values must be a whole number"
+        try:
+            number = float(str(value).strip()) if isinstance(value, str) else float(value)
+        except (TypeError, ValueError):
+            return f"integer values must be a whole number, got {value!r}"
+        if not math.isfinite(number) or number != int(number):
+            return "integer values must be a whole number"
+        if obj_type == 48 and number < 0:
+            return "positive integer values cannot be negative"
+        return None
+    return None
+
+
 def encode_write_value(obj_type: int, value, state_text=None) -> bytes:
     """Encode a WriteProperty ``propertyValue``.
 
@@ -442,15 +510,20 @@ def encode_write_value(obj_type: int, value, state_text=None) -> bytes:
     constructed encoding: opening tag 3, the application-tagged value, then
     closing tag 3.  Analog objects carry a REAL, binary objects an ENUMERATED
     0/1, multi-state an UNSIGNED, and ``None`` a NULL (relinquish).
+
+    A value :func:`write_value_problem` refuses raises ValueError before
+    anything is encoded, whichever data link and caller it came from.
     """
+    problem = write_value_problem(obj_type, value, state_text)
+    if problem:
+        raise ValueError(problem)
     if value is None:
         body = enc_null()
     elif obj_type in (0, 1, 2):                      # analog in/out/value
         body = enc_real(float(value))
     elif obj_type in (3, 4, 5):                      # binary in/out/value
         if isinstance(value, str):
-            lowered = value.strip().lower()
-            value = lowered in ("1", "true", "on", "yes", "active")
+            value = value.strip().lower() in BINARY_TRUE
         body = enc_enum(1 if value else 0)
     elif obj_type in (24, 54):                       # pulse converter, lighting output
         body = enc_real(float(value))
@@ -467,7 +540,7 @@ def encode_write_value(obj_type: int, value, state_text=None) -> bytes:
             for index, label in enumerate(state_text, start=1):
                 if label.strip().lower() == value.strip().lower():
                     return ctx_opening(CTX_VALUE) + enc_unsigned(index) + ctx_closing(CTX_VALUE)
-        body = enc_unsigned(int(value))
+        body = enc_unsigned(int(float(value)))
     elif isinstance(value, bool):
         body = enc_enum(1 if value else 0)
     elif isinstance(value, int):
