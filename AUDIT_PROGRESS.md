@@ -140,6 +140,29 @@ floor); counted against Phase 4.
   and installer built and both started; no PowerShell step can hide a
   failure. Dispatched on audit/v1.10: see Findings for the result.
 
+* `7d4ef41` port holder (vigilant 041569a): the program holding UDP 47808
+  is named in a banner and left running; bacpro reclaims the port when it
+  frees. Rejected: vigilant's auto-close of processes named "bacpro*".
+* `b74b23f` a BBMD-relayed request goes out on the socket that reaches the
+  BBMD (Windows CI: the guard caught a send to 10.9.9.9 from the loopback
+  socket path).
+* `5fe33e9` a rung that cannot be sent never hides a timeout or a reply.
+  Windows CI found it: a LAN socket cannot send to 127.0.0.1 there, the
+  "Send failed" error looked like an answer, and an offline controller cost
+  10-60 s and ~1,000 requests (test_points failed 3 checks on main c0991fa
+  on Windows, in two runs, while the job reported success: N6).
+* `b28459e` tests decode tool output as UTF-8 (cp1252 on Windows).
+* `892b81d` e2e waits for the Modbus link itself; the Linux-only failure
+  was the script clicking Write on a view whose link was still opening.
+
+### Windows and Linux CI on audit/v1.10
+
+| Run | Commit | Result |
+|---|---|---|
+| Linux 49786811888 | 892b81d | pass (legacy 11 scripts, pytest, e2e, oracles required) |
+| Windows 49786394139 | b28459e | suite pass (429 + 1 skip), exe and installer built and started; failed at "uninstall left bacpro.exe behind" |
+| Windows main 49784921640 | c0991fa | "success", but test_points 165/3 failed inside it (N6 masking, reproduced) |
+
 ## Findings not yet fixed
 
 * Modbus TCP scan keeps only the first FC43 chunk when the slave sets More
@@ -151,6 +174,8 @@ floor); counted against Phase 4.
 * Pre-existing lint (Phase 7): client.py unused `os`, errors re-exports,
   server.py unused `started`, test_points lines 10/499, test_robustness
   unused `struct`, constants.py re-exports; 24 ESLint unused-var warnings.
+* test_points takes 24.9 s, was 15.4 s: check that the new tests account
+  for all of it (Phase 4 baseline).
 * bacpypes3 on Windows uses the Proactor loop (WSASendTo), which the socket
   guard cannot see. Its sockets are bound to loopback in the tests, so the
   risk is low; noted for SITE_TEST / CI.
