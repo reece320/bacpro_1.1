@@ -1840,7 +1840,12 @@ class BacnetClient:
                     except OSError as exc:
                         with self._pending_lock:
                             self._pending.pop(invoke, None)
-                        last_error = BacnetError(f"Send failed: {exc}")
+                        # A rung that could not be sent (an adapter that is
+                        # down; on Windows a LAN socket towards 127.0.0.1) says
+                        # nothing about the device: never let it replace the
+                        # timeout of a rung that did go out.
+                        if not isinstance(last_error, BacnetTimeout):
+                            last_error = BacnetError(f"Send failed: {exc}")
                         self._record_attempt(address, strategy, False,
                                              (time.time() - started) * 1000)
                         continue
@@ -1873,6 +1878,17 @@ class BacnetClient:
                         requeue = True
                         break
 
+                if winner is None and not requeue and len(outstanding) > first:
+                    # The last rung could not be sent, so no rung was given
+                    # the rest of the timeout: give it to those that went out.
+                    remaining = deadline - time.time()
+                    if remaining > 0 and self._wait_reply(
+                            answered, [o[1] for o in outstanding], remaining, timeout):
+                        winner = settled()
+                    if winner is None:
+                        last_error = BacnetTimeout(
+                            f"No reply from {address[0]}:{address[1]} for {label} "
+                            f"({outstanding[-1][3]})")
                 if winner is None:
                     winner = settled()       # landed while we were deciding
                 if winner is not None:
