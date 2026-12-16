@@ -414,40 +414,48 @@ def decode_context(tag: int, data: bytes, offset: int, length: int, hint=None):
 
 
 def decode_property_value(data: bytes, offset: int, hint=None):
-    """Decode a property value: a single primitive or a constructed list."""
+    """Decode a property value: a single primitive or a constructed list.
+
+    A constructed value may hold constructed values (a BACnetTimeStamp's
+    ``[2] dateTime``, a BACnetARRAY of SEQUENCEs): they are decoded to any
+    depth.  A constructed value with no closing tag -- a truncated frame --
+    raises ValueError rather than coming back as a shorter list that looks
+    complete.
+    """
+    return _decode_value(data, offset, hint)[0]
+
+
+def _decode_value(data: bytes, offset: int, hint=None):
+    """Decode one value at *offset*; return ``(value, next_offset)``."""
     tag, context, length, voff = read_tag(data, offset)
 
     if context and length == 6:                       # opening tag
         items = []
         pos = voff
-        while pos < len(data):
-            t, c, l, p = read_tag(data, pos)
-            if c and l == 7:                          # closing tag
+        while True:
+            if pos >= len(data):
+                raise ValueError("constructed value has no closing tag")
+            _t, c, l, p = read_tag(data, pos)
+            if c and l == 7:                          # its closing tag
+                pos = p
                 break
-            if c and l == 6:
-                sub, pos = decode_property_value(data, pos, hint)
-                items.append(sub)
-                continue
-            if c:
-                items.append(decode_context(t, data, p, l, hint))
-                pos = p + l
-            else:
-                value, pos = decode_app(t, data, p, l)
-                items.append(value)
+            value, pos = _decode_value(data, pos, hint)
+            items.append(value)
         # A single value is wrapped in an opening/closing pair by most stacks
         # (``[3] &Type``); unwrap it so callers see a scalar, not a 1-list.
         if len(items) == 1:
-            return items[0]
-        return items
+            return items[0], pos
+        return items, pos
 
     if context and length == 7:                       # stray closing tag
-        return []
+        return [], voff
 
     if context:
-        return decode_context(tag, data, voff, length, hint)
+        if voff + length > len(data):
+            raise ValueError("context value runs past the end of the data")
+        return decode_context(tag, data, voff, length, hint), voff + length
 
-    value, _ = decode_app(tag, data, voff, length)
-    return value
+    return decode_app(tag, data, voff, length)
 
 
 def decode_write_value(data: bytes, offset: int, obj_type: int):
