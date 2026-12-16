@@ -228,7 +228,9 @@ class SlaveCore:
 class ModbusTcpSlave(SlaveCore):
     """Modbus TCP server."""
 
-    def __init__(self, host: str = "0.0.0.0", port: int = 5020, units=None):
+    # Loopback by default: a writable simulator must never appear on the site
+    # network because a script left the host out.  Pass a host to share it.
+    def __init__(self, host: str = "127.0.0.1", port: int = 5020, units=None):
         super().__init__(units=units)
         self.host = host
         self.port = int(port)
