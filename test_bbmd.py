@@ -44,8 +44,17 @@ def test_bbmd():
               any(e["address"] == "127.0.0.1" and e["port"] == 47830 for e in bdt), bdt)
 
         fdt = client.read_fdt(bbmd)
+        # bacpro registers from its own adapter socket (so that replies and
+        # forwarded broadcasts reach it even when a BMS server on the same PC
+        # holds 47808), so that is the port the BBMD must list.
+        own_port = client._bbmd_sock(bbmd).getsockname()[1]
+        receiver = next(e["sock"] for e in client.socks if e["role"] == "recv")
+        check("BBMD traffic leaves from bacpro's own socket, not the shared receiver",
+              client._bbmd_sock(bbmd) is not receiver)
         check("read-FDT lists this client",
-              any(e["port"] == 47820 for e in fdt), fdt)
+              any(e["port"] == own_port for e in fdt), (own_port, fdt))
+        check("read-FDT does not list the shared receiver",
+              not any(e["port"] == 47820 for e in fdt), fdt)
         check("FDT entry carries the requested TTL",
               any(e["ttl"] == 60 for e in fdt), fdt)
 
@@ -65,11 +74,11 @@ def test_bbmd():
               {r["device_instance"] for r in iams} >= {1001, 2002, 3003},
               sorted({r["device_instance"] for r in iams}))
 
-        deleted = client.delete_fdt_entry(bbmd, "127.0.0.1", 47820)
+        deleted = client.delete_fdt_entry(bbmd, "127.0.0.1", own_port)
         check("delete-FDT-entry accepted", deleted["ok"], deleted)
         fdt_after = client.read_fdt(bbmd)
         check("FDT no longer lists the client",
-              not any(e["port"] == 47820 for e in fdt_after), fdt_after)
+              not any(e["port"] == own_port for e in fdt_after), fdt_after)
     finally:
         client.close()
         sim.stop()

@@ -2122,10 +2122,27 @@ class BacnetClient:
     # ------------------------------------------------------------------
     # BBMD / foreign device
     # ------------------------------------------------------------------
+    def _bbmd_sock(self, bbmd):
+        """The socket for talking to a BBMD: bacpro's own, if one fits.
+
+        Not the shared receiver.  On the PC that also runs a BMS server
+        (WebCTRL, Niagara, ...) that server binds <IP>:47808 and the OS hands
+        a unicast reply sent there to the most specific binding, so the BBMD's
+        BVLC-Result and every Forwarded-NPDU went to the server and bacpro saw
+        "no reply".  Registration, renewals, table reads and
+        Distribute-Broadcast-To-Network all leave from this one socket, so the
+        foreign-device entry stays the address the forwarded broadcasts reach.
+        (Ported from claude/vigilant-pasteur-20dy6u, d702117 "M1".)
+        """
+        try:
+            return self._sender_for(str(bbmd[0])) or self.sock
+        except (TypeError, IndexError):
+            return self.sock
+
     def _bvlc_request(self, bbmd, function: int, payload: bytes,
                       expect: int, timeout: float = 3.0) -> bytes:
         """Send a BVLC request and wait for the matching BVLC reply."""
-        self.sock.sendto(self._bvlc(function, payload), bbmd)
+        self._bbmd_sock(bbmd).sendto(self._bvlc(function, payload), bbmd)
         deadline = time.time() + timeout
         while time.time() < deadline:
             try:
@@ -2185,7 +2202,7 @@ class BacnetClient:
 
     def distribute_broadcast(self, bbmd, npdu: bytes):
         """Ask a BBMD to distribute an NPDU to its broadcast domain."""
-        self.sock.sendto(self._bvlc(BVLC_DISTRIBUTE_BROADCAST, npdu), bbmd)
+        self._bbmd_sock(bbmd).sendto(self._bvlc(BVLC_DISTRIBUTE_BROADCAST, npdu), bbmd)
 
     def start_foreign_registration(self, bbmd, ttl: int = 300) -> dict:
         """Register and keep the registration alive in the background."""
