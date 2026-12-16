@@ -1825,7 +1825,9 @@ async function loadDevice(refresh) {
     const selected =
       state.point && state.point.type === o.type && state.point.instance === o.instance;
     return (
-      `<tr class="vrow${selected ? " selected" : ""}" data-key="${esc(o.type)}:${esc(o.instance)}" ` +
+      // tabindex: rows are keyboard-reachable (Enter/Space opens the point,
+      // arrow keys move between rows), like the summary table's rows.
+      `<tr class="vrow${selected ? " selected" : ""}" tabindex="0" data-key="${esc(o.type)}:${esc(o.instance)}" ` +
       `style="height:${rowH()}px">` +
       `<td><span class="obj-badge ${objClass}">${esc(badge)}</span></td>` +
       `<td class="inst">${esc(o.instance)}</td>` +
@@ -1954,7 +1956,16 @@ async function loadDevice(refresh) {
       if (start > 0) html += spacerRow(start * rowH());
       for (let i = start; i < end; i += 1) html += pointRowHtml(live[i]);
       if (end < live.length) html += spacerRow((live.length - end) * rowH());
+      // Rows are rebuilt on every poll and scroll; keep keyboard focus on the
+      // same point across the rebuild instead of dropping it to <body>.
+      const focused = body.contains(document.activeElement)
+        ? document.activeElement.closest("tr[data-key]") : null;
+      const focusKey = focused ? focused.dataset.key : null;
       body.innerHTML = html;
+      if (focusKey) {
+        const again = body.querySelector(`tr[data-key="${CSS.escape(focusKey)}"]`);
+        if (again) again.focus({ preventScroll: true });
+      }
     };
 
     let ticking = false;
@@ -1972,12 +1983,50 @@ async function loadDevice(refresh) {
     );
     // One delegated listener for the whole table: rows are created and thrown
     // away constantly, so per-row handlers would leak on every scroll.
-    body.addEventListener("click", (event) => {
-      const tr = event.target.closest("tr[data-key]");
-      if (!tr) return;
+    const openRow = (tr) => {
       const [type, instance] = tr.dataset.key.split(":");
       const obj = findObject(Number(type), Number(instance));
       if (obj) openDrawer(obj);
+    };
+    body.addEventListener("click", (event) => {
+      const tr = event.target.closest("tr[data-key]");
+      if (tr) openRow(tr);
+    });
+    // Keyboard (vigilant 1.8.8): Enter or Space opens the focused point, the
+    // arrow keys move between rows.  The next row may not be drawn yet (the
+    // table is virtualised), so move by position in the row list and let the
+    // scroll draw it.
+    body.addEventListener("keydown", (event) => {
+      const tr = event.target.closest("tr[data-key]");
+      if (!tr) return;
+      if (event.key === "Enter" || event.key === " ") {
+        event.preventDefault();
+        openRow(tr);
+        return;
+      }
+      if (event.key !== "ArrowDown" && event.key !== "ArrowUp") return;
+      event.preventDefault();
+      const list = wrap._rows || rows;
+      const at = list.findIndex((o) => `${o.type}:${o.instance}` === tr.dataset.key);
+      const to = at + (event.key === "ArrowDown" ? 1 : -1);
+      if (at < 0 || to < 0 || to >= list.length) return;
+      const key = `${list[to].type}:${list[to].instance}`;
+      const focusRow = () => {
+        const next = body.querySelector(`tr[data-key="${CSS.escape(key)}"]`);
+        if (!next) return false;
+        next.focus({ preventScroll: true });
+        next.scrollIntoView({ block: "nearest" });
+        return true;
+      };
+      if (!focusRow()) {
+        // Not drawn: scroll its slot into view, draw, then focus it.
+        const rowTop = to * rowH();
+        scroller.scrollTop = event.key === "ArrowDown"
+          ? Math.max(0, rowTop - scroller.clientHeight + rowH() * 2)
+          : rowTop;
+        paint(true);
+        focusRow();
+      }
     });
     wrap._rows = rows;
     wrap._paint = paint;

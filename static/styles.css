@@ -1135,7 +1135,8 @@ body.dense .table-wrap td { padding-top: 2px; padding-bottom: 2px; }
 .sum-table tbody tr:last-child td { border-bottom: none; }
 .sum-row { cursor: pointer; }
 .sum-row:hover { background: #f6faff; }
-.sum-row:focus-visible { outline: 2px solid var(--blue); outline-offset: -2px; }
+.sum-row:focus-visible,
+table.points tbody tr.vrow:focus-visible { outline: 2px solid var(--blue); outline-offset: -2px; }
 .sum-dev { display: flex; align-items: center; gap: 8px; }
 .sum-dev > span { display: flex; flex-direction: column; }
 .sum-dev b { font-weight: 650; }
