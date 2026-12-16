@@ -773,6 +773,11 @@
               (state.selected.key || String(state.selected.instance))
         ) || state.devices.find((d) => d.instance === state.selected.instance);
       if (match) {
+        // A scan row still reading its Device object has only a placeholder
+        // name; keep the one the device load already read.
+        if (state.selected.loadedName && match.status === "probing") {
+          match.name = state.selected.loadedName;
+        }
         state.selected.device = match;
         state.selected.address = deviceAddress(match);
         $("#stationName").textContent = match.name || `Device ${match.instance}`;
@@ -1243,6 +1248,7 @@ async function loadDevice(refresh) {
       const data = await api("/api/device?" + params.toString());
       if (seq !== loadSeq) return;   // superseded by a newer request
       state.data = data;
+      adoptDeviceName(data);
       // A device that stopped answering comes back in one probe with its last
       // values, flagged stale.  Say so, and keep those repeats out of the
       // trend history, instead of quietly showing old numbers as current.
@@ -1319,6 +1325,25 @@ async function loadDevice(refresh) {
         state.loading = false;
         stopLoadingClock();
       }
+    }
+  }
+
+  // The walk read the controller's own Device object (its row in the point
+  // list).  A device opened while the scan was still reading it carries the
+  // scan's placeholder ("Device-431001"), and the header and every write
+  // confirmation named that, not the controller.  The name the controller
+  // gives itself wins; a row named only by bacpro's fallback does not count.
+  function adoptDeviceName(data) {
+    const sel = state.selected;
+    if (!sel || !data) return;
+    const row = (data.objects || []).find((o) => o.type === 8 && o.instance === sel.instance);
+    const name = row && typeof row.name === "string" ? row.name : "";
+    if (!name.trim() || name === `${row.short}-${row.instance}`) return;
+    sel.loadedName = name;
+    if (sel.device && sel.device.name !== name) {
+      sel.device.name = name;
+      $("#stationName").textContent = name;
+      renderDevices();
     }
   }
 
