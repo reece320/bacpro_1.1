@@ -7,6 +7,7 @@ pool without racing on recvfrom().
 from __future__ import annotations
 
 import functools
+import ipaddress
 import logging
 import os
 import queue
@@ -383,6 +384,13 @@ def apdu_failure(apdu: bytes) -> "BacnetError":
     return BacnetError(f"unexpected APDU type 0x{(pdu_type or 0):02X}")
 
 
+class BacnetNotLocated(BacnetError):
+    """The controller a request names could not be found where it was sent.
+
+    Nothing was sent to it.  Never treat this as "the device answered".
+    """
+
+
 class BacnetTimeout(BacnetError):
     pass
 
@@ -469,6 +477,7 @@ class BacnetClient:
         # would always look like "the network is alive".
         self.rx_other = 0
         self._invoke = random.randint(1, 200)
+        self._source_ips: dict = {}
         self._bvlc_inbox: "queue.Queue" = queue.Queue(maxsize=64)
         self._foreign = None
         self._foreign_thread = None
@@ -627,6 +636,7 @@ class BacnetClient:
         sock.settimeout(0.25)
         return {"sock": sock, "ip": ip, "port": sock.getsockname()[1],
                 "broadcast": adapter.get("broadcast"),
+                "netmask": adapter.get("netmask"),
                 "name": adapter.get("name") or ip, "role": "send"}
 
     def set_local_ip(self, local_ip: str) -> int:
@@ -1120,11 +1130,16 @@ class BacnetClient:
     def route_for(self, address, device=None) -> dict:
         """The learned route for a device (or an address), or an empty dict.
 
-        With a device instance this is exact.  Without one -- a caller that
-        only knows the address -- fall back to the newest route heard from that
-        address.  That keeps single-device code (and a plain controller) working
-        while still never confusing two devices behind one router when the
-        instance *is* known.
+        With a device instance this is exact and *only* exact: the route of a
+        different controller is never returned.  Every controller behind one
+        router answers from the router's IP, so "the newest route at this
+        address" is some other controller -- borrowing it addressed reads, and
+        writes, to the wrong one.  An unknown instance gets no route at all
+        (``_transact`` proves who answers for it first).
+
+        Without an instance the caller means "the device at this address":
+        the device that answers locally (the router's own device behind a
+        router), never one of the controllers it routes to.
         """
         key = self._route_key(address, device)
         if key is None:
@@ -1134,13 +1149,114 @@ class BacnetClient:
         if entry is not None:
             return dict(entry)
         if device is not None:
-            # A route learned before we knew the instance, keyed by address.
-            with self._route_lock:
-                entry = self._routes.get(key[:2])
-            if entry is not None:
-                return dict(entry)
+            return {}
+        key = self._unqualified_key(address)
+        if key is None:
+            return {}
+        with self._route_lock:
+            entry = self._routes.get(key)
+        return dict(entry) if entry else {}
+
+    def _unqualified_key(self, address):
+        """The route meant by a request that names no device instance.
+
+        The device answering locally at the address if there is one; otherwise
+        the only device known there.  With several candidates and none local
+        there is no safe answer, so there is none.
+        """
         matches = self._routes_for_address(address)
-        return dict(matches[0][1]) if matches else {}
+        local = [k for k, entry in matches if entry.get("snet") is None]
+        if local:
+            return local[0]
+        if len(matches) == 1:
+            return matches[0][0]
+        return None
+
+    def routes_devices(self, address) -> bool:
+        """Is *address* a router: does any known device answer through it?"""
+        return any(entry.get("snet") is not None
+                   for _key, entry in self._routes_for_address(address))
+
+    def has_route(self, address, device) -> bool:
+        """Is it known how to reach this exact device (I-Am or proven reply)?"""
+        if device is None:
+            return False
+        key = self._route_key(address, device)
+        if key is None:
+            return False
+        with self._route_lock:
+            return key in self._routes
+
+    def is_routed(self, address, device) -> bool:
+        """Is this device known to sit behind a BACnet router at *address*?"""
+        if device is None:
+            return False
+        key = self._route_key(address, device)
+        if key is None:
+            return False
+        with self._route_lock:
+            entry = self._routes.get(key)
+        return bool(entry and entry.get("snet") is not None and entry.get("sadr"))
+
+    def _sender_for(self, host: str):
+        """This adapter's own sending socket for *host*, or None.
+
+        Loopback targets use the loopback sender; otherwise the adapter whose
+        subnet contains the host, else the adapter the operating system itself
+        would use to reach the host (its routing table decides, so a device on
+        another subnet leaves from the adapter with the gateway).  None when no
+        adapter fits; callers then use the shared receiver, whose source
+        address the OS picks per datagram.
+
+        "The first adapter" is not a safe guess: on a PC with a second,
+        unconfigured NIC it is a 169.254 address nothing can reply to.
+        """
+        senders = [e for e in self.socks if e.get("role") == "send"]
+        if not senders:
+            return None
+        if host.startswith("127."):
+            loop = next((e for e in senders if e.get("loopback")), None)
+            return loop["sock"] if loop else None
+        real = [e for e in senders if not e.get("loopback")]
+        try:
+            target = ipaddress.ip_address(host)
+            for entry in real:
+                mask = entry.get("netmask")
+                if entry.get("ip") and mask:
+                    net = ipaddress.ip_network(f"{entry['ip']}/{mask}", strict=False)
+                    if target in net:
+                        return entry["sock"]
+        except ValueError:
+            pass
+        source = self._os_source_ip(host)
+        if source:
+            match = next((e for e in real if e.get("ip") == source), None)
+            if match:
+                return match["sock"]
+        return None
+
+    def _os_source_ip(self, host: str):
+        """The local address the OS routing table picks for *host*, or None.
+
+        Connecting a UDP socket sends nothing; it only resolves the route.
+        Cached for a minute: a point load asks this for every request.
+        """
+        cache = getattr(self, "_source_ips", None)
+        if cache is None:
+            cache = self._source_ips = {}
+        hit = cache.get(host)
+        if hit and time.time() - hit[1] < 60:
+            return hit[0]
+        probe = socket.socket(socket.AF_INET, socket.SOCK_DGRAM)
+        try:
+            probe.connect((host, DEFAULT_PORT))
+            source = probe.getsockname()[0]
+        except OSError:
+            source = None
+        finally:
+            probe.close()
+        cache[host] = (source, time.time())
+        return source
 
     def _send_plan(self, address, device=None) -> tuple:
         """Ordered list of ``(socket, destination, npdu_kwargs)`` to try.
@@ -1261,9 +1377,144 @@ class BacnetClient:
             return "routed (DNET %s)" % kwargs["dnet"]
         return "direct unicast"
 
+    @staticmethod
+    def _locatable(exc: Exception) -> bool:
+        """Could this failure mean "you asked the router, not the device"?"""
+        if isinstance(exc, BacnetTimeout):
+            return True
+        return (isinstance(exc, BacnetError)
+                and getattr(exc, "error_class", None) == 1
+                and getattr(exc, "error_code", None) == 31)
+
+    def locate(self, address, device: int, timeout: float = 2.0) -> bool:
+        """Ask the host at *address* where device *device* lives.
+
+        For a request aimed at an instance with no I-Am -- a controller opened
+        from the saved inventory before any scan, for example.  If it sits
+        behind a router at that address, a plain unicast is answered by the
+        router's own device, so a Who-Is for exactly that instance goes both
+        locally and as a global broadcast through the router (DNET 0xFFFF in
+        a unicast to the router: only that router relays it), and the route
+        is learned from the I-Am that comes back.
+        """
+        try:
+            host, port, device = str(address[0]), int(address[1]), int(device)
+        except (TypeError, IndexError, ValueError):
+            return False
+        key = (host, port, device)
+        apdu = (bytes([0x10, 0x08]) + enc.ctx_uint(0, device)
+                + enc.ctx_uint(1, device))
+        frames = [self._bvlc(BVLC_UNICAST, self._npdu(apdu, dnet=0xFFFF, dadr=b"")),
+                  self._bvlc(BVLC_UNICAST, self._npdu(apdu))]
+        recv = next((e for e in self.socks if e.get("role") == "recv"), None)
+        sockets = []
+        for sock in (self._sender_for(host), recv["sock"] if recv else self.sock):
+            if sock is not None and all(sock is not s for s in sockets):
+                sockets.append(sock)
+        started = time.time()
+        deadline = started + timeout
+        next_send = started
+        while time.time() < deadline:
+            if time.time() >= next_send:
+                for sock in sockets:
+                    for frame in frames:
+                        try:
+                            sock.sendto(frame, (host, port))
+                        except OSError:
+                            pass
+                next_send = time.time() + max(0.5, timeout / 3.0)
+            with self._route_lock:
+                entry = self._routes.get(key)
+            if entry and (entry.get("seen") or 0) >= started:
+                return True
+            time.sleep(0.03)
+        return False
+
+    def _identify(self, address, device: int, timeout: float) -> None:
+        """Prove which controller answers for *device* before addressing it.
+
+        A request for a controller bacpro has no I-Am for would otherwise go
+        to the IP without DNET/DADR, and behind a router the router's own
+        device answers it as itself -- a write to AO 1 of a VAV changed AO 1
+        of the router.  A device only answers for its own Device object, so a
+        read of that is safe to send anywhere and its answer proves who is at
+        the far end.  Any other outcome means the controller is not there; a
+        targeted Who-Is looks for it, and if that finds nothing the request is
+        refused before anything is sent.
+        """
+        if self.routes_devices(address):
+            # A known router, and this instance is not one of the devices
+            # heard there (its own included).  Ask where it is; never send it
+            # a request the router would answer as itself.
+            if self.locate(address, device):
+                return
+            raise BacnetNotLocated(
+                f"Device {device} has not been located at {address[0]}:"
+                f"{address[1]}, which routes to other controllers, and a "
+                "Who-Is for it found nothing. bacpro will not send a request "
+                "it cannot address to the right controller, so nothing was "
+                "sent. Scan for this device, then try again.")
+
+        def build(invoke):
+            return (confirmed_header(invoke, 0x0C) + enc.ctx_objid(0, 8, device)
+                    + enc.ctx_uint(1, PROP_OBJECT_NAME))
+        try:
+            self._transact(build, address, timeout, 0,
+                           f"ReadProperty 8:{device} property 77",
+                           device=device, identity_only=True)
+            return
+        except BacnetError as exc:
+            if self.has_route(address, device):
+                return              # located on the way (an I-Am came back)
+            cause = exc
+        message = (
+            f"Device {device} has not been located at {address[0]}:{address[1]}: "
+            f"it did not answer for its own Device object there ({cause}), and "
+            "a Who-Is for it found nothing. bacpro will not send a request it "
+            "cannot address to the right controller, so nothing was sent. Scan "
+            "for this device, then try again.")
+        if isinstance(cause, BacnetTimeout):
+            raise BacnetTimeout(message)        # silent: it may be offline
+        raise BacnetNotLocated(message)
+
     def _transact(self, build_apdu, address, timeout: float, retries: int,
                   label: str, segment_parser=None, device=None,
-                  write: bool = False):
+                  write: bool = False, identity_only: bool = False,
+                  _located: bool = False):
+        """One confirmed request to *device* at *address*, safely addressed.
+
+        ``identity_only`` marks a request that touches only the Device object
+        of ``device`` itself: any other device answers it with an error, so
+        it may be sent before the route is known.  Every other request for a
+        known instance waits until bacpro knows how to reach that exact
+        controller (``_identify``), then goes out (``_transact_once``).
+        """
+        if device is not None and not self.has_route(address, device):
+            if not identity_only:
+                self._identify(address, device, timeout)
+            elif not _located and self.routes_devices(address):
+                # Even a Device-object read is answered by the router's own
+                # device with an error; look for the controller first.
+                self.locate(address, device)
+        try:
+            return self._transact_once(build_apdu, address, timeout, retries,
+                                       label, device=device, write=write)
+        except BacnetError as exc:
+            if (not identity_only or _located or device is None or write
+                    or self.has_route(address, device)
+                    or not self._locatable(exc)):
+                raise
+            # No I-Am for this instance, and the address did not answer for
+            # it as itself.  Find out whether it is behind a router there and
+            # if so ask once more, addressed with the route just learned.
+            if not self.locate(address, device):
+                raise
+            return self._transact(build_apdu, address, timeout, retries, label,
+                                  device=device, identity_only=True,
+                                  _located=True)
+
+    def _transact_once(self, build_apdu, address, timeout: float, retries: int,
+                       label: str, device=None, write: bool = False):
         """Send a confirmed request, walking the route ladder until one answers.
 
         Returns the slot value: ``{"ok": True}`` for a SimpleACK, the parsed
@@ -1376,7 +1627,8 @@ class BacnetClient:
                                      (time.time() - started) * 1000)
                 # The device answered on this rung, so it is reachable this way
                 # whatever it said.
-                self._pin_route(address, sock, dest, kwargs, device)
+                self._pin_route(address, sock, dest, kwargs, device,
+                                create=slot["error"] is None)
                 if slot["error"]:
                     raise slot["error"]
                 return slot["value"]
@@ -1416,25 +1668,38 @@ class BacnetClient:
                 return True
 
     def _resolve_route_key(self, address, device=None):
-        """The key of the route actually stored for this device/address."""
-        key = self._route_key(address, device)
-        if key is None:
-            return None
-        with self._route_lock:
-            if key in self._routes:
-                return key
-            if device is not None and key[:2] in self._routes:
-                return key[:2]
-        matches = self._routes_for_address(address)
-        return matches[0][0] if matches else key
+        """The route key a confirmed request for this device belongs to.
 
-    def _pin_route(self, address, sock, dest, kwargs, device=None) -> None:
-        """Remember the rung that just carried a confirmed request."""
+        For a known instance that is its own key, created on demand when the
+        device sent no I-Am.  Falling back to "the newest route at this
+        address" pinned a working rung onto a *different* controller's route,
+        after which that controller's requests -- writes included -- went to
+        the router directly.  Without an instance it is the local device.
+        """
+        key = self._route_key(address, device)
+        if key is None or device is not None:
+            return key
+        return self._unqualified_key(address) or key
+
+    def _pin_route(self, address, sock, dest, kwargs, device=None,
+                   create: bool = True) -> None:
+        """Remember the rung that just carried a confirmed request.
+
+        ``create`` is false when the answer was an Error, Reject or Abort.
+        That still proves the rung reaches *something*, so an existing route
+        is pinned, but it does not prove *which* device answered: behind a
+        router an "unknown object" comes from the router's own device.  So an
+        error never creates a route for a device bacpro has not located.
+        """
         key = self._resolve_route_key(address, device)
         if key is None:
             return
         with self._route_lock:
-            entry = self._routes.setdefault(key, {})
+            entry = self._routes.get(key)
+            if entry is None:
+                if not create:
+                    return
+                entry = self._routes[key] = {}
             entry["winner"] = {"sock": sock, "dest": tuple(dest),
                                "kwargs": dict(kwargs), "at": time.time()}
 
@@ -1963,6 +2228,10 @@ class BacnetClient:
                       timeout: Optional[float] = None, retries: int = 1,
                       device: Optional[int] = None):
         timeout = self.timeout if timeout is None else timeout
+        if device is None and obj_type == 8:
+            # A read of a Device object names its own controller.  Using it
+            # keeps the request on the right route behind a shared router.
+            device = instance
 
         def build(invoke):
             apdu = confirmed_header(invoke, 0x0C)  # ReadProperty
@@ -1975,7 +2244,9 @@ class BacnetClient:
         result = self._transact(
             build, address, timeout, retries,
             f"ReadProperty {obj_type}:{instance} property {prop_id}",
-            device=device)
+            device=device,
+            identity_only=(obj_type == 8 and device is not None
+                           and int(instance) == int(device)))
         return result["value"] if isinstance(result, dict) else result
 
     def read_property_multiple(self, address: tuple, specs,
@@ -2048,6 +2319,8 @@ class BacnetClient:
             except BacnetTimeout as exc:
                 raise BacnetTimeout(
                     f"{exc}. The device did not answer, so nothing was written.")
+            except BacnetNotLocated:
+                raise       # not found where it was sent: nothing is written
             except BacnetError:
                 pass        # it answered (with an error): the route is pinned
 

@@ -461,6 +461,11 @@ def test_error_pdu_ends_the_transaction():
     time.sleep(0.2)
     try:
         addr = ("127.0.0.1", sim.port)
+        # The first request to a controller bacpro has not located is
+        # preceded by a read of its own Device object (the 1.10 identity
+        # rule).  Locate it first so only the requests under test are counted.
+        c.read_property(addr, 8, 1001, 77, device=1001)
+        sim.counts.clear()
         plan, _ = c._send_plan(addr, 1001)
         assert len(plan) >= 2, plan
         with pytest.raises(BacnetError):

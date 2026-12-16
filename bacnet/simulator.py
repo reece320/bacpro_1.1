@@ -724,11 +724,23 @@ class BacnetSimulator:
                     return device
         return None
 
+    def _local_devices(self) -> list:
+        """The devices a request without DNET/DADR can reach.
+
+        A router does not deliver a local request onto its downstream
+        networks, so a plain unicast never sees a routed controller's objects
+        -- only the devices at this IP itself.  (This model used to search
+        every device, so a request aimed at a routed controller without its
+        route was answered from that controller, and the danger of the real
+        thing -- the router's own device answering instead -- was invisible.)
+        """
+        return [d for d in self.devices.values() if not d.get("net")]
+
     def _lookup(self, obj_type: int, obj_instance: int, prop_id: int, index,
                 device=None):
         """Resolve one property to ``(value, kind)``; ``(None, None)`` if unknown."""
         if obj_type != 8:
-            candidates = ([device] if device is not None else list(self.devices.values()))
+            candidates = ([device] if device is not None else self._local_devices())
             for candidate_device in candidates:
                 for candidate in candidate_device["points"]:
                     if candidate["type"] == obj_type and candidate["instance"] == obj_instance:
@@ -738,6 +750,8 @@ class BacnetSimulator:
             found = device if device["instance"] == obj_instance else None
         else:
             found = self.devices.get(obj_instance)
+            if found is not None and found.get("net"):
+                found = None
         if found is None:
             return None, None
         return self._device_property(found, prop_id, index)
@@ -746,8 +760,8 @@ class BacnetSimulator:
         if obj_type == 8:
             if device is not None:
                 return device["instance"] == obj_instance
-            return obj_instance in self.devices
-        candidates = [device] if device is not None else list(self.devices.values())
+            return any(d["instance"] == obj_instance for d in self._local_devices())
+        candidates = [device] if device is not None else self._local_devices()
         return any(p["type"] == obj_type and p["instance"] == obj_instance
                    for d in candidates for p in d["points"])
 
@@ -1096,7 +1110,7 @@ class BacnetSimulator:
         device = self._target_device(route)
         if device is None and not self._routed(route):
             # Local write: the object identifier selects the device.
-            for candidate_device in self.devices.values():
+            for candidate_device in self._local_devices():
                 for candidate in candidate_device["points"]:
                     if (candidate["type"] == obj_type
                             and candidate["instance"] == obj_instance):
