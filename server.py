@@ -3992,8 +3992,11 @@ def api_bbmd_register():
 
 @app.route("/api/bbmd/unregister", methods=["POST"])
 def api_bbmd_unregister():
-    ip_client.stop_foreign_registration()
-    return jsonify({"ok": True, "foreign": None})
+    result = ip_client.stop_foreign_registration()
+    if result is not None:
+        audit({"time": time.time(), "action": "bbmd-unregister",
+               "ok": result.get("ok"), "message": result.get("message")})
+    return jsonify({"ok": True, "foreign": None, "deleted": result})
 
 
 @app.route("/api/bbmd/bdt")

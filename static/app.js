@@ -3390,11 +3390,16 @@ async function loadDevice(refresh) {
       '<button class="btn" id="bbmdFdtBtn">' + icon("clipboard") + " Read FDT</button>" +
       "</div>" +
       '<div class="mod-status" style="margin-top:10px">' +
-      `<i class="dot ${foreign ? "on" : ""}"></i>` +
+      `<i class="dot ${foreign && foreign.ok !== false ? "on" : ""}"></i>` +
       "<span>" +
       (foreign
-        ? `Registered with ${esc(foreign.bbmd)} \u00b7 TTL ${esc(foreign.ttl)} s \u00b7 ` +
-          `${esc(foreign.age)} s ago`
+        ? (foreign.ok === false
+          // A renewal failed: say so, with the time left before the BBMD
+          // drops this PC, instead of "Registered" until long after.
+          ? `Renewal with ${esc(foreign.bbmd)} failing: ${esc(foreign.last_error)} \u00b7 ` +
+            `the BBMD drops this PC in ${esc(Math.round(foreign.expires_in))} s`
+          : `Registered with ${esc(foreign.bbmd)} \u00b7 TTL ${esc(foreign.ttl)} s \u00b7 ` +
+            `renewed ${esc(Math.round(foreign.renewed_age != null ? foreign.renewed_age : foreign.age))} s ago`)
         : "Not registered \u2014 broadcasts from other subnets will not reach this tool") +
       "</span></div>" +
       '<div class="mod-note">A BBMD forwards BACnet/IP broadcasts between IP subnets. ' +
@@ -4325,8 +4330,11 @@ async function loadDevice(refresh) {
 
   async function bbmdUnregister() {
     try {
-      await postJson("/api/bbmd/unregister", {});
-      toast("Foreign device registration stopped", "info");
+      const res = await postJson("/api/bbmd/unregister", {});
+      const deleted = res && res.deleted;
+      toast(deleted && deleted.ok === false
+        ? `Registration stopped; the BBMD did not confirm removal (${deleted.message})`
+        : "Foreign device registration stopped and removed from the BBMD", "info");
       await refreshBbmd();
     } catch (err) {
       toast(err.message, "error");

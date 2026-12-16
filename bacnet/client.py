@@ -802,6 +802,10 @@ class BacnetClient:
             pass
 
     def close(self):
+        # Stop the foreign-device renewal first: left running it wakes every
+        # half TTL and sends from a closed socket for the life of the process
+        # (friendly-bohr bb27292).
+        self.stop_foreign_registration(unregister=False)
         self._running = False
         for entry in list(getattr(self, "socks", [])):
             self._release(entry["sock"])
@@ -2209,42 +2213,114 @@ class BacnetClient:
         """Ask a BBMD to distribute an NPDU to its broadcast domain."""
         self._bbmd_sock(bbmd).sendto(self._bvlc(BVLC_DISTRIBUTE_BROADCAST, npdu), bbmd)
 
+    # The BBMD keeps an entry for the Time-to-Live plus a fixed 30 s grace
+    # period (the standard's text as quoted in bacnet-stack
+    # src/bacnet/datalink/bvlc.c; clause not verified).
+    FDT_GRACE_S = 30
+
     def start_foreign_registration(self, bbmd, ttl: int = 300) -> dict:
-        """Register and keep the registration alive in the background."""
-        self.stop_foreign_registration()
+        """Register and keep the registration alive in the background.
+
+        The registration is renewed every half TTL.  A renewal that fails
+        (BBMD unreachable, or it NAKs) is recorded, not hidden: the BBMD drops
+        the entry TTL + 30 s after the last success, and the status must say
+        so before then rather than keep reading "registered" (friendly-bohr
+        bb27292).
+        """
+        previous = getattr(self, "_foreign", None)
+        # Moving to another BBMD: leave the old one's table, or it keeps
+        # forwarding its subnet's broadcasts here for a whole TTL.
+        self.stop_foreign_registration(
+            unregister=bool(previous) and tuple(previous["bbmd"]) != tuple(bbmd))
         result = self.register_foreign_device(bbmd, ttl)
         if not result["ok"]:
             return result
-        self._foreign = {"bbmd": bbmd, "ttl": int(ttl), "registered_at": time.time()}
-        self._foreign_stop = threading.Event()
+        now = time.time()
+        foreign = {"bbmd": bbmd, "ttl": int(ttl), "registered_at": now,
+                   "renewed_at": now, "renewals": 0, "last_error": None}
+        self._foreign = foreign
+        stop = self._foreign_stop = threading.Event()
 
         def renew():
             interval = max(10.0, int(ttl) / 2.0)
-            while not self._foreign_stop.wait(interval):
+            while not stop.wait(interval):
                 try:
-                    self.register_foreign_device(bbmd, ttl)
-                except Exception:
-                    pass
+                    reply = self.register_foreign_device(bbmd, ttl)
+                except Exception as exc:  # noqa: BLE001 - reported in status
+                    foreign["last_error"] = str(exc) or type(exc).__name__
+                    continue
+                if reply["ok"]:
+                    foreign["renewed_at"] = time.time()
+                    foreign["renewals"] += 1
+                    foreign["last_error"] = None
+                else:
+                    foreign["last_error"] = f"BBMD refused the renewal: {reply['message']}"
 
-        self._foreign_thread = threading.Thread(target=renew, daemon=True)
+        self._foreign_thread = threading.Thread(target=renew, daemon=True,
+                                                name="bacpro-fd-renew")
         self._foreign_thread.start()
         return result
 
-    def stop_foreign_registration(self):
+    def _own_address_towards(self, bbmd) -> tuple:
+        """The (ip, port) a BBMD sees this client's BVLC requests come from.
+
+        BVLC requests leave from _bbmd_sock (M1), so that socket's port is
+        the one in the FDT.  Its IP is the local address the OS routes to the
+        BBMD from, which a socket bound to 0.0.0.0 does not show.
+        """
+        sock = self._bbmd_sock(bbmd)
+        ip, port = sock.getsockname()[:2]
+        if ip in ("0.0.0.0", ""):
+            probe = socket.socket(socket.AF_INET, socket.SOCK_DGRAM)
+            try:
+                probe.connect(tuple(bbmd))
+                ip = probe.getsockname()[0]
+            finally:
+                probe.close()
+        return ip, port
+
+    def stop_foreign_registration(self, unregister: bool = True) -> Optional[dict]:
+        """Stop renewing and, by default, remove this client's FDT entry.
+
+        Without the Delete-Foreign-Device-Table-Entry the BBMD keeps
+        forwarding every broadcast on its subnet to this PC until the TTL
+        runs out.  Returns the BBMD's answer, or None when not registered.
+        """
         stop = getattr(self, "_foreign_stop", None)
         if stop is not None:
             stop.set()
+        thread = getattr(self, "_foreign_thread", None)
+        foreign = getattr(self, "_foreign", None)
         self._foreign = None
         self._foreign_thread = None
+        if thread is not None and thread is not threading.current_thread():
+            thread.join(timeout=4.0)
+        if not unregister or not foreign:
+            return None
+        try:
+            ip, port = self._own_address_towards(foreign["bbmd"])
+            result = self.delete_fdt_entry(foreign["bbmd"], ip, port, timeout=2.0)
+            result["address"] = f"{ip}:{port}"
+            return result
+        except Exception as exc:  # noqa: BLE001 - the entry then expires on its own
+            return {"ok": False, "message": f"{exc}; the BBMD drops the entry "
+                                            f"when its TTL runs out"}
 
     def foreign_status(self) -> Optional[dict]:
         foreign = getattr(self, "_foreign", None)
         if not foreign:
             return None
+        now = time.time()
+        since = now - foreign["renewed_at"]
         return {
             "bbmd": f"{foreign['bbmd'][0]}:{foreign['bbmd'][1]}",
             "ttl": foreign["ttl"],
-            "age": round(time.time() - foreign["registered_at"], 1),
+            "age": round(now - foreign["registered_at"], 1),
+            "renewed_age": round(since, 1),
+            "renewals": foreign["renewals"],
+            "expires_in": round(max(0.0, foreign["ttl"] + self.FDT_GRACE_S - since), 1),
+            "ok": foreign["last_error"] is None,
+            "last_error": foreign["last_error"],
         }
 
     @staticmethod
