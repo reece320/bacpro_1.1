@@ -155,6 +155,49 @@ floor); counted against Phase 4.
 * `892b81d` e2e waits for the Modbus link itself; the Linux-only failure
   was the script clicking Write on a view whose link was still opening.
 
+* `403b1c5` a request never takes longer than the timeout its caller gave
+  (a pinned route's floor no longer stretches it).
+* `b43c372` devices that ignore RPM are read one property at a time, and
+  an offline controller is given up on sooner (vigilant 12ef110, d702117).
+* `ec735e0`, `d6b0985` Windows smoke test: stop the whole one-file process
+  tree before uninstalling; the step ends with its own result, not netsh's.
+* `5579bd4` the port-holder test runs on Windows too and fails, not skips.
+* `e78e967`, `393ec89` controllers that missed the scan are re-read without
+  a new scan, from the API and the UI; a BMS server sharing the port is
+  named (vigilant 12256f8, 12ef110).
+* `b43e212` Modbus/TCP gateway field quirks and probe timeout tests
+  (vigilant 6adc050).
+* `7702296` constructed values nested in constructed values decode
+  correctly. `8ee4554` a value cut short or of the wrong width is refused
+  (ValueError), never misread; decoder fuzz found a struct.error in
+  parse_rpm_ack. Vectors checked against bacpypes3.
+* `3af803c` Content-Security-Policy and framing, sniffing and referrer
+  headers; every e2e script fails on a CSP violation (vigilant da67320).
+* `584ea97` a Device property of the wrong type shows "—", not the payload
+  (vigilant da67320; tests/test_security.py).
+* `fd18536` the Windows firewall rule names bacpro.exe (program=), not every
+  program; installer and CI check it (vigilant da67320).
+* `55011ca` the command log is saved to the data folder, survives a
+  restart, rotates at 5 MB and exports as CSV (vigilant da67320).
+* `d5da691` documented API routes with no UI caller still work.
+* `92a9746` one VERSION file, one data-folder function that keeps
+  BACPRO_DATA_DIR (vigilant's dropped it); exe and installer versions are
+  checked against it in CI (vigilant 4d66549, in part).
+* `6fb3103` the launcher checks who holds its port: another program -> next
+  free port; another bacpro version -> warn and open it, never close it.
+* `ddef355` point rows work from the keyboard (Tab, Enter/Space, arrows,
+  focus kept across repaint) (vigilant da67320).
+* `3bb90ae` a controller that stops answering RPM mid-session still shows
+  live values: before, 0 of 23 points had a value (found by running
+  vigilant's test_points on this branch).
+* `1b5b88c` **M1** BBMD registration, table reads and Distribute-Broadcast
+  leave from bacpro's own adapter socket; on a BMS host the replies to the
+  shared 47808 receiver went to the BMS server (vigilant d702117).
+* `dc28988` a Modbus sweep sends the probe read before FC 43: behind a
+  serial gateway a slave silent to FC 43 hid a unit that answers FC 3.
+  Also cured an intermittent failure (Windows run 49799800619; 7/40 on
+  Linux).
+
 ### Windows and Linux CI on audit/v1.10
 
 | Run | Commit | Result |
@@ -162,6 +205,9 @@ floor); counted against Phase 4.
 | Linux 49786811888 | 892b81d | pass (legacy 11 scripts, pytest, e2e, oracles required) |
 | Windows 49786394139 | b28459e | suite pass (429 + 1 skip), exe and installer built and started; failed at "uninstall left bacpro.exe behind" |
 | Windows main 49784921640 | c0991fa | "success", but test_points 165/3 failed inside it (N6 masking, reproduced) |
+| Linux 49797933609, 49799804365 | fd18536, d6b0985 | pass |
+| Windows 49797929887 | fd18536 | every firewall check passed; failed on netsh's exit code (fixed d6b0985) |
+| Windows 49799800619 | d6b0985 | test_modbus 60/1: the probe-order race (fixed dc28988) |
 
 ## Findings not yet fixed
 
@@ -176,6 +222,17 @@ floor); counted against Phase 4.
   unused `struct`, constants.py re-exports; 24 ESLint unused-var warnings.
 * test_points takes 24.9 s, was 15.4 s: check that the new tests account
   for all of it (Phase 4 baseline).
+* Modbus write failures are not recorded in the command log (only
+  successes are).
+* Tests that call /api/status on Windows add a real firewall rule for the
+  test machine's python.exe.
+* A context-tagged primitive inside a constructed value comes back as raw
+  octets (its type is not known without the property's definition).
+* An exception reply to FC 43 is never taken as presence (the identity
+  branch's ModbusException handler is dead code); keep the behaviour,
+  remove the dead branch in Phase 7.
+* BacnetClient(port=0) records port 0 for its receiver in `socks` and
+  `local_ports` (the bound port is right); only tests use port 0.
 * bacpypes3 on Windows uses the Proactor loop (WSASendTo), which the socket
   guard cannot see. Its sockets are bound to loopback in the tests, so the
   risk is low; noted for SITE_TEST / CI.
@@ -186,9 +243,12 @@ floor); counted against Phase 4.
 
 ## Next
 
-* vigilant: 041569a port holder (test_port.py), 12ef110 devices that ignore
-  RPM, da67320 CSP/command log/keyboard rows/firewall rule, 4d66549
-  CHANGELOG/VERSION/README images, Modbus field quirks.
+* vigilant: rest of 89af500 (per-device RTT keys, error-code names,
+  SegmentACK via DNET, second scan pass), 23361b3 vs `_sender_for`, rest
+  of d702117 and 66ae41c (M3, M5, L1-L7), f69482c/25e408f/45f2757 test
+  fixes, da67320 leftovers (inventory saves serialised, portwatch.py,
+  optional signing; WCAG to Phase 5, API table to Phase 7), 4d66549
+  leftovers (CHANGELOG, README, screenshots, requirements-dev).
 * safety-review: Modbus sweep with the pace setting; MS/TP items checked
   against the adopted stack; UI copy (Phase 5).
 * friendly-bohr: MS/TP stack, RS-485 adapters, line finder, BBMD
