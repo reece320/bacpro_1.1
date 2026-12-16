@@ -5053,9 +5053,24 @@ async function loadDevice(refresh) {
   }
 
   /* ------------------------------------------------------------------- csv */
+  // The rows the point table is showing: same filter chip, type filter,
+  // search and sort, and no Device object (friendly-bohr 248c89b).  Exports
+  // use this, so "CSV" is the table on screen, as the README says.
+  function tablePoints() {
+    const points = ((state.data && state.data.objects) || []).filter((o) => o.type !== 8);
+    return { rows: sortRows(filteredPoints(points)), total: points.length };
+  }
+
+  function exportedNote(kind, rows, total) {
+    return rows.length === total
+      ? `${kind} exported: ${plural(total, "point")}`
+      : `${kind} exported: ${rows.length} of ${plural(total, "point")} (the filtered table)`;
+  }
+
   function exportCsv() {
     if (!state.data) return;
     const name = state.selected ? state.selected.device.name.replace(/[^\w-]+/g, "_") : "device";
+    const table = tablePoints();
     if (cfg("export_format") === "json") {
       const payload = {
         device: state.selected
@@ -5063,7 +5078,7 @@ async function loadDevice(refresh) {
               address: state.selected.address }
           : null,
         exported: new Date().toISOString(),
-        objects: (state.data.objects || []).map((o) => ({
+        objects: table.rows.map((o) => ({
           type: o.type, type_name: o.type_name, instance: o.instance,
           name: o.name, description: o.description || "",
           present_value: o.present_value, display: o.present_value_display,
@@ -5077,11 +5092,11 @@ async function loadDevice(refresh) {
       link.download = `bacpro_${name}_${Date.now()}.json`;
       link.click();
       URL.revokeObjectURL(link.href);
-      toast("JSON exported", "info");
+      toast(exportedNote("JSON", table.rows, table.total), "info");
       return;
     }
     const rows = [["type", "instance", "name", "description", "present_value", "units", "status"]];
-    (state.data.objects || []).forEach((o) => {
+    table.rows.forEach((o) => {
       rows.push([
         o.type_name,
         o.instance,
@@ -5099,7 +5114,7 @@ async function loadDevice(refresh) {
     link.download = `bacpro_${name}_${Date.now()}.csv`;
     link.click();
     URL.revokeObjectURL(link.href);
-    toast("CSV exported", "info");
+    toast(exportedNote("CSV", table.rows, table.total), "info");
   }
 
   /* ------------------------------------------------------------ simulator */
