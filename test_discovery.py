@@ -1084,8 +1084,13 @@ def test_discovery_speed_and_completeness():
             if not self.mute:
                 return super()._handle_rpm(apdu, addr, route)
 
-    def fleet(base, count, first, **kw):
-        sims = [OneDevice(base + i, first + i, **kw) for i in range(count)]
+    def fleet(count, first, **kw):
+        # Each simulator binds port 0, so the OS picks a unique port.  Fixed
+        # blocks (48200+) sit in the ephemeral range, where another socket
+        # took 48300 once (friendly-bohr 6741c55 moved them below 32768
+        # instead).  Probed "free" ports are not enough: simulators set
+        # SO_REUSEADDR, so two handed the same port would share it.
+        sims = [OneDevice(0, first + i, **kw) for i in range(count)]
         for sim in sims:
             sim.start()
         return sims
@@ -1103,8 +1108,8 @@ def test_discovery_speed_and_completeness():
 
     old_demo = S.ip_client.demo_target
     S.ip_client.demo_target = False
-    muted = fleet(48200, 40, 300000, mute=True)
-    healthy = fleet(48260, 5, 310000)
+    muted = fleet(40, 300000, mute=True)
+    healthy = fleet(5, 310000)
     time.sleep(0.4)
     try:
         # 40 controllers that answer Who-Is but ignore reads used to deadlock
@@ -1141,8 +1146,8 @@ def test_discovery_speed_and_completeness():
         for sim in muted + healthy:
             sim.stop()
 
-    fast = fleet(48300, 10, 320000)
-    late = fleet(48320, 10, 330000, latency=1.2)
+    fast = fleet(10, 320000)
+    late = fleet(10, 330000, latency=1.2)
     time.sleep(0.4)
     targets = [("127.0.0.1", s.port) for s in fast + late]
     try:
@@ -1158,8 +1163,8 @@ def test_discovery_speed_and_completeness():
         for sim in fast + late:
             sim.stop()
 
-    slow = fleet(48340, 10, 340000, latency=2.0)
-    spread = fleet(48360, 10, 350000, latency=0.3)
+    slow = fleet(10, 340000, latency=2.0)
+    spread = fleet(10, 350000, latency=0.3)
     time.sleep(0.4)
     try:
         # Repeat I-Ams from the retry bursts must not keep resetting the quiet
