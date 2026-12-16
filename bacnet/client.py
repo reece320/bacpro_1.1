@@ -88,6 +88,25 @@ def confirmed_header(invoke: int, service: int,
     return bytes([pdu, segs_apdu & 0x7F, invoke & 0xFF, service & 0xFF])
 
 
+def _malformed_is_value_error(parse):
+    """Make *parse* raise only ValueError on a malformed frame.
+
+    The tag and value readers check their own bounds; this is the backstop, so
+    a frame they did not foresee still fails as "malformed" (ValueError, which
+    a segmented reassembly also reads as "need more octets") rather than as an
+    IndexError or struct.error that a caller does not expect."""
+    import functools
+
+    @functools.wraps(parse)
+    def wrapper(*args, **kwargs):
+        try:
+            return parse(*args, **kwargs)
+        except (IndexError, struct.error) as exc:
+            raise ValueError(f"malformed {parse.__name__} input: {exc}") from exc
+    return wrapper
+
+
+@_malformed_is_value_error
 def parse_iam(apdu: bytes):
     """Decode an I-Am APDU into ``(instance, max_apdu, segmentation, vendor)``.
 
@@ -168,6 +187,7 @@ def parse_iam(apdu: bytes):
     return instance, max_apdu, segmentation, vendor
 
 
+@_malformed_is_value_error
 def parse_complex_ack(apdu: bytes) -> dict:
     """Decode a ReadProperty ComplexACK into {object_type, object_instance,
     property, value}."""
@@ -175,11 +195,13 @@ def parse_complex_ack(apdu: bytes) -> dict:
         raise ValueError("not a ReadProperty-ACK")
     offset = 3
     tag, context, length, offset = enc.read_tag(apdu, offset)
-    if not (context and tag == 0 and length == 4):
+    if not (context and tag == 0 and length == 4) or offset + 4 > len(apdu):
         raise ValueError("ReadProperty-ACK without an object identifier")
     obj_raw = struct.unpack(">I", apdu[offset:offset + 4])[0]
     offset += 4
     tag, context, length, offset = enc.read_tag(apdu, offset)
+    if not (context and tag == 1 and 1 <= length <= 4) or offset + length > len(apdu):
+        raise ValueError("ReadProperty-ACK without a property identifier")
     # The property identifier is an Unsigned of 1-4 octets: property 300 is
     # 0x01 0x2C.  Reading one octet labelled it property 1.
     prop_id = int.from_bytes(apdu[offset:offset + length], "big")
@@ -240,6 +262,8 @@ def _tag_at(data: bytes, pos: int):
     tag, context, length, voff = enc.read_tag(data, pos)
     if context and length in (6, 7):      # opening / closing carry no payload
         return tag, context, length, voff, voff
+    if voff + length > len(data):
+        raise ValueError(f"tag {tag} needs {length} octets, {len(data) - voff} left")
     return tag, context, length, voff, voff + length
 
 
@@ -263,6 +287,7 @@ def _decode_value_at(data: bytes, pos: int):
     raise ValueError("unterminated constructed value")
 
 
+@_malformed_is_value_error
 def parse_rpm_ack(payload: bytes) -> list[dict]:
     """Decode the service data of a ReadPropertyMultiple-ACK.
 

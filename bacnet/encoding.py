@@ -329,6 +329,13 @@ def decode_character_string(raw: bytes) -> str:
         return body.decode("utf-8", "replace")
 
 
+# Application types whose contents are always this many octets (135 clause
+# 20.2: REAL 4, Double 8, Date 4, Time 4, BACnetObjectIdentifier 4 -- the
+# widths bacpypes3 and Wireshark also enforce; sub-clause numbers not
+# verified here).
+_FIXED_WIDTH = {REAL: 4, DOUBLE: 8, DATE: 4, TIME: 4, OBJECTIDENTIFIER: 4}
+
+
 def decode_app(tag: int, data: bytes, offset: int, length: int):
     """Decode an application-tagged value, return (python_value, new_offset)."""
     if tag == NULL:
@@ -337,6 +344,16 @@ def decode_app(tag: int, data: bytes, offset: int, length: int):
         # No contents octet (clause 20.2.3): the value is the LVT field of the
         # initial octet, which for tag 1 always sits just before ``offset``.
         return bool(data[offset - 1] & 0x07), offset
+    # Every other type carries *length* contents octets.  A frame cut short
+    # must not decode as a shorter (smaller, wrong) number, and a fixed-width
+    # type whose tag gives another length is not that type: either way the
+    # read fails as malformed rather than showing a value that looks right.
+    if offset + length > len(data):
+        raise ValueError(f"application tag {tag} needs {length} octets, "
+                         f"{max(0, len(data) - offset)} left")
+    width = _FIXED_WIDTH.get(tag)
+    if width is not None and length != width:
+        raise ValueError(f"application tag {tag} must be {width} octets, not {length}")
     if tag == UNSIGNED:
         return int.from_bytes(data[offset:offset + length], "big"), offset + length
     if tag == SIGNED:
@@ -350,6 +367,8 @@ def decode_app(tag: int, data: bytes, offset: int, length: int):
     if tag == CHARACTERSTRING:
         return decode_character_string(data[offset:offset + length]), offset + length
     if tag == BITSTRING:
+        if length == 0:                  # no unused-bits octet: not a BitString
+            raise ValueError("BitString without its unused-bits octet")
         unused = data[offset]
         nbytes = max(0, length - 1)
         value = int.from_bytes(data[offset + 1:offset + 1 + nbytes], "big")
@@ -413,6 +432,21 @@ def decode_context(tag: int, data: bytes, offset: int, length: int, hint=None):
     return raw
 
 
+def _malformed_is_value_error(decode):
+    """Backstop: a malformed value raises ValueError, never IndexError or
+    struct.error (see bacnet.client for the same wrapper on the parsers)."""
+    import functools
+
+    @functools.wraps(decode)
+    def wrapper(*args, **kwargs):
+        try:
+            return decode(*args, **kwargs)
+        except (IndexError, struct.error) as exc:
+            raise ValueError(f"malformed value: {exc}") from exc
+    return wrapper
+
+
+@_malformed_is_value_error
 def decode_property_value(data: bytes, offset: int, hint=None):
     """Decode a property value: a single primitive or a constructed list.
 
