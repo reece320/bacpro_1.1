@@ -247,6 +247,88 @@ def read_tag(data: bytes, offset: int):
     return tag, context, length, offset
 
 
+# Character sets of a CharacterString's first octet.  Numbers as in
+# bacnet-stack (BACNET_CHARACTER_STRING_ENCODING), bacpypes3 and Wireshark's
+# bacapp dissector; 135 clause not verified here.
+CHARSET_UTF8 = 0          # ISO 10646 UTF-8 (formerly ANSI X3.4)
+CHARSET_DBCS = 1          # IBM/Microsoft DBCS: 2-octet code page, then text
+CHARSET_JIS = 2           # JIS X 0208
+CHARSET_UCS4 = 3          # ISO 10646 UCS-4, big-endian
+CHARSET_UCS2 = 4          # ISO 10646 UCS-2, big-endian
+CHARSET_ISO8859_1 = 5     # ISO 8859-1
+
+CHARSET_NAMES = {
+    CHARSET_UTF8: "UTF-8", CHARSET_DBCS: "IBM/Microsoft DBCS",
+    CHARSET_JIS: "JIS X 0208", CHARSET_UCS4: "UCS-4", CHARSET_UCS2: "UCS-2",
+    CHARSET_ISO8859_1: "ISO 8859-1",
+}
+
+
+def _dbcs_text(body: bytes) -> str:
+    if len(body) < 2:
+        return body.decode("ascii", "replace") if body else ""
+    page = int.from_bytes(body[:2], "big")
+    text = body[2:]
+    try:
+        return text.decode(f"cp{page}")
+    except (LookupError, UnicodeDecodeError):
+        pass
+    # An unknown or mis-declared code page: keep the ASCII, mark the rest.
+    # Guessing another code page would show a wrong name that looks right.
+    return text.decode("ascii", "replace")
+
+
+def _jis_text(body: bytes) -> str:
+    if b"\x1b" in body:                      # ISO-2022-JP escape sequences
+        try:
+            return body.decode("iso2022_jp")
+        except UnicodeDecodeError:
+            pass
+    if body and all(0x21 <= b <= 0x7E for b in body) and len(body) % 2 == 0:
+        # Raw JIS X 0208 row/cell pairs: EUC-JP is the same pairs with the
+        # high bit set.
+        try:
+            return bytes(b | 0x80 for b in body).decode("euc_jp")
+        except UnicodeDecodeError:
+            pass
+    for codec in ("euc_jp", "cp932"):        # 8-bit forms seen in the field
+        try:
+            return body.decode(codec)
+        except UnicodeDecodeError:
+            continue
+    return body.decode("ascii", "replace")
+
+
+def decode_character_string(raw: bytes) -> str:
+    """Decode a CharacterString's contents (character-set octet first).
+
+    Never raises: an unknown set, a short UCS-2 or UCS-4 string or an invalid
+    code point decodes with U+FFFD in place of what could not be read, so a
+    name the console cannot read is visibly marked rather than guessed."""
+    if not raw:
+        return ""
+    charset, body = raw[0], bytes(raw[1:])
+    if charset == CHARSET_UCS2:
+        return body.decode("utf_16_be", "replace")
+    if charset == CHARSET_UCS4:
+        return body.decode("utf_32_be", "replace")
+    if charset == CHARSET_ISO8859_1:
+        return body.decode("latin-1")
+    if charset == CHARSET_DBCS:
+        return _dbcs_text(body)
+    if charset == CHARSET_JIS:
+        return _jis_text(body)
+    # UTF-8, and any set this console does not know.  A device that labels
+    # Windows text as UTF-8 is common; Latin-1 shows its accents (bacpypes3
+    # does the same).
+    try:
+        return body.decode("utf-8")
+    except UnicodeDecodeError:
+        if charset == CHARSET_UTF8:
+            return body.decode("latin-1")
+        return body.decode("utf-8", "replace")
+
+
 def decode_app(tag: int, data: bytes, offset: int, length: int):
     """Decode an application-tagged value, return (python_value, new_offset)."""
     if tag == NULL:
@@ -266,13 +348,7 @@ def decode_app(tag: int, data: bytes, offset: int, length: int):
     if tag == OCTETSTRING:
         return data[offset:offset + length], offset + length
     if tag == CHARACTERSTRING:
-        raw = data[offset:offset + length]
-        if not raw:
-            return "", offset + length
-        try:
-            return raw[1:].decode("utf-8"), offset + length
-        except UnicodeDecodeError:
-            return raw[1:].decode("latin-1", "replace"), offset + length
+        return decode_character_string(data[offset:offset + length]), offset + length
     if tag == BITSTRING:
         unused = data[offset]
         nbytes = max(0, length - 1)
@@ -311,7 +387,7 @@ _HINT_DECODERS = {
     "enum": lambda raw: int.from_bytes(raw, "big"),
     "signed": lambda raw: int.from_bytes(raw, "big", signed=True),
     "bool": lambda raw: bool(raw[0]) if raw else False,
-    "string": lambda raw: raw[1:].decode("utf-8", "replace") if raw else "",
+    "string": lambda raw: decode_character_string(raw),
     "objid": lambda raw: {"type": int.from_bytes(raw[:4], "big") >> 22,
                           "instance": int.from_bytes(raw[:4], "big") & 0x3FFFFF},
 }
