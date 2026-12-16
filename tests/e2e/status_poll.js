@@ -27,6 +27,12 @@ async function api(path, body) {
     await page.waitForFunction(() => /\d/.test(
       (document.querySelector("#statusPoll") || {}).textContent || ""), null, { timeout: 5000 })
       .catch(() => {});
+    const status = await api("/api/status");
+    await page.waitForFunction((v) => ((document.querySelector(".rail-foot") || {}).textContent || "")
+      .includes(v), status.version, { timeout: 5000 }).catch(() => {});
+    check("the rail shows the version the service reports",
+      (await page.textContent(".rail-foot")).trim() === "v" + status.version,
+      `${await page.textContent(".rail-foot")} vs ${status.version}`);
     check("at start the bar shows the saved Refresh interval", /Live polling 10 s/.test(await bar()),
       await bar());
     await page.click("#scanBtn");

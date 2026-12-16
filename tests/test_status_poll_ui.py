@@ -20,6 +20,7 @@ ROOT = os.path.dirname(os.path.dirname(os.path.abspath(__file__)))
 sys.path.insert(0, os.path.dirname(os.path.abspath(__file__)))
 
 CHECKS = [
+    "the rail shows the version the service reports",
     "at start the bar shows the saved Refresh interval",
     "with a device open it shows the interval in use",
     "pausing says paused",

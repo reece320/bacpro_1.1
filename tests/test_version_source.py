@@ -41,6 +41,20 @@ def test_nothing_else_writes_a_version():
     assert not re.search(r'APP_VERSION\s*=\s*"', src), "server.py hard-codes a version"
 
 
+def test_the_console_rail_takes_the_version_from_the_service():
+    """The rail under the navigation said "v1.9.0" in index.html: a copy
+    that a release bumping VERSION would leave behind (friendly-bohr
+    248c89b test_versions checked the copy against APP_VERSION; here the
+    copy is removed instead).  app.js fills it from /api/status."""
+    html = open(os.path.join(ROOT, "static", "index.html"), encoding="utf-8").read()
+    rail = re.search(r'<div class="rail-foot"[^>]*>(.*?)</div>', html, re.S)
+    assert rail, "the rail footer is missing"
+    assert not re.search(r"\d+\.\d+\.\d+", rail.group(1)), rail.group(0)
+    js = open(os.path.join(ROOT, "static", "app.js"), encoding="utf-8").read()
+    assert re.search(r'\.rail-foot"\)[\s\S]{0,200}data\.version', js), \
+        "app.js does not show the service's version in the rail"
+
+
 def test_one_data_folder_that_honours_the_test_override(server, monkeypatch, tmp_path):
     import paths
     import run

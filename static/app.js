@@ -5154,6 +5154,10 @@ async function loadDevice(refresh) {
     try {
       const data = await api("/api/status");
       state.status = data;
+      // The version comes from the service (VERSION file), not a copy in
+      // index.html that a release could leave behind.
+      const rail = $(".rail-foot");
+      if (rail && data.version) rail.textContent = "v" + data.version;
       const mstp = data.mstp || {};
       syncMstpButton(!!mstp.connected);
       if (mstp.connected) {
