@@ -63,6 +63,10 @@ def _no_browser_env(folder=None):
     BACPRO_TEST_BROWSER_LOG is set, on every platform."""
     empty = tempfile.mkdtemp(prefix="nobrowser-", dir=testenv.DATA_DIR)
     env = {"PROGRAMFILES": empty, "PROGRAMFILES(X86)": empty, "LOCALAPPDATA": empty,
+           # Windows re-sets ProgramFiles in every new 64-bit process, so the
+           # three above never reached run.py there (CI run 49925020369 found
+           # the runner's Chrome); guarded_run.py applies this one in-process.
+           "BACPRO_TEST_BROWSER_ROOT": empty,
            "BACPRO_TEST_BROWSER_LOG": os.path.join(empty, "default-browser.txt"),
            # Belt and braces for a run outside guarded_run.py: python with a
            # URL as its script exits at once and opens nothing.
@@ -116,6 +120,21 @@ def _launch(*args, env_extra=None, data=None, browser_env=None):
                              *args], cwd=ROOT, env=env, creationflags=flags,
                             stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL)
     return proc, data, guard
+
+
+def _close_app_windows(data):
+    """Kill any browser a launch started as its app window (pid from the log),
+    so a failing test cannot leave a page beating on the machine."""
+    import re
+    for pid in re.findall(r"app window started \(pid (\d+)\)", _log(data)):
+        try:
+            import psutil
+            proc = psutil.Process(int(pid))
+            for child in proc.children(recursive=True):
+                child.kill()
+            proc.kill()
+        except Exception:  # noqa: BLE001 - already gone, or psutil missing
+            pass
 
 
 def _terminate_request(proc):
@@ -359,6 +378,7 @@ def test_idle_timeout_ends_a_launch_no_page_reaches():
             pytest.fail("the launch did not end:\n" + _diagnose(port, data, browser)
                         + "\n" + _log(data)[-600:])
         assert code == 0, (code, _log(data)[-600:])
+        assert "no Chromium-family browser found" in _log(data), _log(data)[-600:]
         assert "no page connected" in _log(data), _log(data)[-600:]
         # With no Chromium found the console URL went to the default browser
         # (here the stand-in), once; nothing real was opened.
@@ -368,6 +388,7 @@ def test_idle_timeout_ends_a_launch_no_page_reaches():
     finally:
         if proc.poll() is None:
             proc.kill()
+        _close_app_windows(data)
 
 
 def test_a_page_that_keeps_beating_keeps_the_launch_alive():
@@ -396,6 +417,7 @@ def test_a_page_that_keeps_beating_keeps_the_launch_alive():
     finally:
         if proc.poll() is None:
             proc.kill()
+        _close_app_windows(data)
 
 
 def test_the_log_rotates_at_2_mb_with_three_backups():

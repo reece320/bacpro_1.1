@@ -6,7 +6,9 @@ that imports it, so this launcher imports it first, then runs run.py exactly
 as the command line would.  Set BACPRO_GUARD_LOG to a file and the guard
 writes each packet it drops there (testenv.read_guard_log reads it back).
 Set BACPRO_TEST_BROWSER_LOG to a file and webbrowser.open() writes the URL
-there instead of opening the machine's default browser.
+there instead of opening the machine's default browser.  Set
+BACPRO_TEST_BROWSER_ROOT to a folder and the Windows browser lookup searches
+only there (ProgramFiles, ProgramFiles(x86) and LOCALAPPDATA all point to it).
 
 The caller's BACPRO_DATA_DIR is kept: testenv would otherwise swap in a
 folder of its own that the test cannot inspect.
@@ -28,6 +30,16 @@ if _data:
 
 if not getattr(__import__("socket").socket, "_bacpro_guarded", False):
     raise SystemExit("network guard not installed; refusing to start bacpro")
+
+_browser_root = os.environ.get("BACPRO_TEST_BROWSER_ROOT")
+if _browser_root:
+    # The folders run.find_chromium searches on Windows, set here inside the
+    # launched process.  Passed in the environment block they never arrived:
+    # Windows re-sets ProgramFiles for each new 64-bit process, so the
+    # runner's real Chrome was started as the app window and its page kept
+    # the idle-timeout launch alive (CI run 49925020369).
+    for _name in ("PROGRAMFILES", "PROGRAMFILES(X86)", "LOCALAPPDATA"):
+        os.environ[_name] = _browser_root
 
 _browser_log = os.environ.get("BACPRO_TEST_BROWSER_LOG")
 if _browser_log:
