@@ -3594,7 +3594,7 @@ def api_diagnose():
         report = ip_client.diagnose(address, instance)
     except Exception as exc:  # noqa: BLE001
         return jsonify({"error": str(exc)}), 502
-    report["detail"] = _unreachable_detail(address, instance or None)
+    report["detail"] = _unreachable_detail(address, instance)   # 0 is a device
     return jsonify(report)
 
 
@@ -3766,8 +3766,9 @@ def api_write():
         except (ValueError, TypeError):
             kind_, ip_addr = None, None
         if kind_ == "ip":
+            # Device 0 is a device: test "is not None", not truthiness.
             sharing = {key[2] for key, _entry in ip_client._routes_for_address(ip_addr)
-                       if len(key) > 2 and key[2]}
+                       if len(key) > 2 and key[2] is not None}
             if len(sharing) > 1:
                 # Several controllers answer from this address (a router and
                 # the devices behind it).  Without an instance the write would

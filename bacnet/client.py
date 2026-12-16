@@ -1196,7 +1196,8 @@ class BacnetClient:
             Which of our sockets heard it.  A device that filters on the source
             address of the request only answers that socket.
         """
-        key = (addr[0], int(addr[1]), int(info.get("device_instance") or 0))
+        inst = info.get("device_instance")
+        key = (addr[0], int(addr[1]), int(inst) if inst is not None else None)
         entry = {"snet": info.get("snet"), "sadr": info.get("sadr"),
                  "via": tuple(via) if via else None,
                  "local_port": local_port, "seen": time.time()}
@@ -1219,15 +1220,19 @@ class BacnetClient:
         learned route on (host, port) alone leaves one entry shared by all of
         them: the last I-Am wins and every read is then addressed to the wrong
         MAC.  The device instance is the only stable identity here.
+
+        "No device named" is its own key (None), never instance 0: device 0
+        is a real device, and sharing its key sent a request that named no
+        device -- the router's own device -- to controller 0 behind it.
         """
         try:
             base = (str(address[0]), int(address[1]))
         except (TypeError, IndexError, ValueError):
             return None
         try:
-            inst = int(device) if device is not None else 0
+            inst = int(device) if device is not None else None
         except (TypeError, ValueError):
-            inst = 0
+            inst = None
         return base + (inst,)
 
     def _routes_for_address(self, address):
