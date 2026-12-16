@@ -2753,6 +2753,51 @@ def _recount(job: dict) -> None:
     job["counts"] = counts
 
 
+_AUTO_FOREIGN = {"target": None, "failed_at": 0.0, "error": None}
+AUTO_FOREIGN_RETRY = 60.0
+
+
+def _auto_foreign(saved: Optional[dict] = None) -> Optional[str]:
+    """Settings, Routing & BBMD, "Register as a foreign device automatically"
+    (friendly-bohr 248c89b).
+
+    Before a broadcast BACnet/IP scan, register with the saved BBMD so it
+    distributes the scan's Who-Is on its own subnet too.  Nothing happens
+    unless the toggle is on and an address is saved, or when this PC is
+    already registered there.  A failure is reported, never fatal to the
+    scan, and the same BBMD is not tried again for a minute, so an
+    unreachable one does not add its timeout to every scan.  Returns a line
+    for the scan log, or None.
+    """
+    saved = settings.snapshot() if saved is None else saved
+    raw = str(saved.get("route_bbmd") or "").strip()
+    if not saved.get("route_foreign") or not raw:
+        return None
+    try:
+        target = _bbmd_target(raw)
+    except Exception as exc:  # noqa: BLE001
+        return f"Automatic BBMD registration skipped: '{raw}' is not an address ({exc})"
+    current = ip_client.foreign_status()
+    if current and current.get("bbmd") == f"{target[0]}:{target[1]}":
+        return None
+    if (_AUTO_FOREIGN["target"] == target
+            and time.time() - _AUTO_FOREIGN["failed_at"] < AUTO_FOREIGN_RETRY):
+        return None
+    ttl = int(saved.get("route_ttl") or 300)
+    try:
+        result = ip_client.start_foreign_registration(target, ttl)
+        ok, message = bool(result.get("ok")), result.get("message") or ""
+    except Exception as exc:  # noqa: BLE001
+        ok, message = False, str(exc) or type(exc).__name__
+    audit({"time": time.time(), "action": "bbmd-register", "target": raw,
+           "ttl": ttl, "ok": ok, "automatic": True})
+    if ok:
+        _AUTO_FOREIGN.update(target=None, failed_at=0.0, error=None)
+        return f"Registered with BBMD {raw} as a foreign device (TTL {ttl} s)"
+    _AUTO_FOREIGN.update(target=target, failed_at=time.time(), error=message)
+    return f"Automatic BBMD registration with {raw} failed: {message}"
+
+
 def _presence(job: dict, params: dict) -> None:
     """Phase 1: Who-Is and I-Am, with no per-device reads at all."""
     timeout = params["timeout"]
@@ -2783,6 +2828,10 @@ def _presence(job: dict, params: dict) -> None:
         # sweep of every known device -- that is what makes a targeted scan
         # come back in a fraction of a second on a site with 200 controllers.
         by_ip = params.get("by_ip", targeted_by_ip(targets))
+        if not by_ip:
+            note = _auto_foreign()
+            if note:
+                _scan_log(job, "phase", note)
         known = ([tuple(t) for t in inv.known_targets()]
                  if params["reverify"] and not by_ip else [])
         explicit = list(targets)
@@ -3385,6 +3434,7 @@ def api_discover():
                                 "Use 1001 or 1001-1050."
         }), 400
 
+    foreign_note = None
     if scan_uses_mstp(transport):
         if (request.args.get("targets") or "").strip():
             return jsonify({"error": MSTP_TARGETS_ERROR}), 400
@@ -3413,6 +3463,8 @@ def api_discover():
         iface = (request.args.get("iface") or saved.get("adapt_iface") or "").strip()
         if iface:
             ip_client.set_local_ip(iface)
+        if not by_ip:
+            foreign_note = _auto_foreign(saved)
         raw_broadcasts = _arg("broadcasts")
         if raw_broadcasts is None:
             raw_broadcasts = saved.get("adapt_extra") or ""
@@ -3506,6 +3558,7 @@ def api_discover():
         "transport": "mstp" if scan_uses_mstp(transport) else "ip",
         "demo_target": bool(simulator.running and ip_client.demo_target
                                 and not mstp_connected()),
+        "bbmd_note": foreign_note,
     })
 
 
