@@ -913,6 +913,8 @@ class BacnetClient:
         request went to, carry the routed device's SNET/SADR when the request
         carried DNET/DADR, and (for an ACK or Error) name the same service.
         """
+        if slot.get("reserved"):
+            return False                       # an ID chosen, not yet sent
         dest = slot.get("dest")
         if dest is None:
             return True                        # a hand-built slot (tests)
@@ -1538,31 +1540,46 @@ class BacnetClient:
         if not plan:
             plan = [(self.sock, tuple(address), {})]
             pinned = False
-        if write and pinned:
+        if write:
+            # A write goes out exactly once, on one rung: the pinned route
+            # when there is one (write_property proves one first), never a
+            # second socket on the strength of a slow reply.
             plan = plan[:1]
 
+        # Every request of this transaction -- each rung and each retry --
+        # stays registered until the transaction ends, and they all share one
+        # event.  A late reply to an earlier attempt is as good as any other:
+        # on an MS/TP trunk it is the normal case, and dropping it meant the
+        # read waited out a whole retry for an answer it already had.
+        answered = threading.Event()
+        outstanding: list[tuple] = []        # (invoke, slot, rung, strategy, started)
+
+        def settled():
+            return next((o for o in outstanding
+                         if o[1]["value"] is not None
+                         or o[1]["error"] is not None), None)
+
         attempts_left = max(0, retries) + 1
-        while attempts_left > 0:
-            attempts_left -= 1
-            # The ladder must not multiply the timeout.  A silent device with
-            # four candidate routes has to cost the same wall-clock as one with
-            # a single route, or a scan of 500 devices becomes unusable.  Each
-            # rung gets an equal share of what is left, with a floor so a rung
-            # is never so short that a slow-but-alive device is written off.
-            # The exception is a pinned rung: it has already answered, so it
-            # gets the whole timeout and only falls back to the ladder if it
-            # goes quiet.
-            #
-            # Every rung reaches the same device, so a rung whose share ran out
-            # keeps listening: its late reply is as good as any other, and a
-            # device that takes 1.2 s of a 2 s timeout is not written off just
-            # because its first rung was only given 1 s.
-            deadline = time.time() + timeout
-            answered = threading.Event()
-            outstanding: list[tuple] = []        # (invoke, slot, rung, strategy, started)
-            winner = None
-            requeue = False
-            try:
+        try:
+            while attempts_left > 0:
+                attempts_left -= 1
+                # The ladder must not multiply the timeout.  A silent device with
+                # four candidate routes has to cost the same wall-clock as one with
+                # a single route, or a scan of 500 devices becomes unusable.  Each
+                # rung gets an equal share of what is left, with a floor so a rung
+                # is never so short that a slow-but-alive device is written off.
+                # The exception is a pinned rung: it has already answered, so it
+                # gets the whole timeout and only falls back to the ladder if it
+                # goes quiet.
+                #
+                # Every rung reaches the same device, so a rung whose share ran out
+                # keeps listening: its late reply is as good as any other, and a
+                # device that takes 1.2 s of a 2 s timeout is not written off just
+                # because its first rung was only given 1 s.
+                deadline = time.time() + timeout
+                first = len(outstanding)
+                winner = None
+                requeue = False
                 for index, (sock, dest, kwargs) in enumerate(plan):
                     invoke = self._next_invoke()
                     apdu = build_apdu(invoke)
@@ -1597,9 +1614,7 @@ class BacnetClient:
                         wait = max(0.25, remaining / rungs_left)
                     if self._wait_reply(answered, [o[1] for o in outstanding],
                                         wait, timeout):
-                        winner = next((o for o in outstanding
-                                       if o[1]["value"] is not None
-                                       or o[1]["error"] is not None), None)
+                        winner = settled()
                         if winner is not None:
                             break
                     last_error = BacnetTimeout(
@@ -1616,31 +1631,33 @@ class BacnetClient:
                             break
                         requeue = True
                         break
-            finally:
-                with self._pending_lock:
-                    for invoke, *_rest in outstanding:
-                        self._pending.pop(invoke, None)
 
-            if winner is not None:
-                _invoke, slot, (sock, dest, kwargs), strategy, started = winner
-                self._record_attempt(address, strategy, True,
-                                     (time.time() - started) * 1000)
-                # The device answered on this rung, so it is reachable this way
-                # whatever it said.
-                self._pin_route(address, sock, dest, kwargs, device,
-                                create=slot["error"] is None)
-                if slot["error"]:
-                    raise slot["error"]
-                return slot["value"]
-            for _invoke, _slot, _rung, strategy, started in outstanding:
-                self._record_attempt(address, strategy, False,
-                                     (time.time() - started) * 1000)
-            if write:
-                break
-            if requeue:
-                plan, pinned = self._send_plan(address, device)
-                if plan:
-                    attempts_left += 1      # a stale pin is not an attempt
+                if winner is None:
+                    winner = settled()       # landed while we were deciding
+                if winner is not None:
+                    _invoke, slot, (sock, dest, kwargs), strategy, started = winner
+                    self._record_attempt(address, strategy, True,
+                                         (time.time() - started) * 1000)
+                    # The device answered on this rung, so it is reachable
+                    # this way whatever it said.
+                    self._pin_route(address, sock, dest, kwargs, device,
+                                    create=slot["error"] is None)
+                    if slot["error"]:
+                        raise slot["error"]
+                    return slot["value"]
+                for _invoke, _slot, _rung, strategy, started in outstanding[first:]:
+                    self._record_attempt(address, strategy, False,
+                                         (time.time() - started) * 1000)
+                if write:
+                    break
+                if requeue:
+                    plan, pinned = self._send_plan(address, device)
+                    if plan:
+                        attempts_left += 1      # a stale pin is not an attempt
+        finally:
+            with self._pending_lock:
+                for invoke, *_rest in outstanding:
+                    self._pending.pop(invoke, None)
 
         raise last_error or BacnetTimeout(f"{label} timed out")
 
@@ -1725,7 +1742,9 @@ class BacnetClient:
         plan, _pinned = self._send_plan(address, instance)
         for sock, dest, kwargs in plan:
             invoke = self._next_invoke()
-            slot = {"event": threading.Event(), "value": None, "error": None}
+            slot = {"event": threading.Event(), "value": None, "error": None,
+                    "sock": sock, "dest": tuple(dest), "kwargs": dict(kwargs),
+                    "service": 0x0C}
             with self._pending_lock:
                 self._pending[invoke] = slot
             apdu = confirmed_header(invoke, 0x0C)
@@ -2216,12 +2235,29 @@ class BacnetClient:
     # ReadProperty
     # ------------------------------------------------------------------
     def _next_invoke(self) -> int:
-        with self._pending_lock:
-            for _ in range(255):
-                self._invoke = (self._invoke % 255) + 1
-                if self._invoke not in self._pending:
-                    return self._invoke
-        return random.randint(1, 255)
+        """A free invoke ID, reserved for the caller.
+
+        Invoke IDs are one octet.  Handing out one that is still pending lets
+        a reply complete the wrong request, so the ID is reserved the moment
+        it is chosen (two threads can never both take it), and when all 255
+        are in use the caller waits for one to free up.  It never falls back
+        to a random, possibly shared, ID.
+        """
+        deadline = time.time() + max(10.0, 3 * float(self.timeout or 0))
+        while True:
+            with self._pending_lock:
+                for _ in range(255):
+                    self._invoke = (self._invoke % 255) + 1
+                    if self._invoke not in self._pending:
+                        self._pending[self._invoke] = {
+                            "event": threading.Event(), "value": None,
+                            "error": None, "reserved": True}
+                        return self._invoke
+            if time.time() >= deadline:
+                raise BacnetTimeout(
+                    "Every request ID is in use (255 requests outstanding); "
+                    "nothing was sent.")
+            time.sleep(0.01)
 
     def read_property(self, address: tuple, obj_type: int, instance: int,
                       prop_id: int, array_index: Optional[int] = None,

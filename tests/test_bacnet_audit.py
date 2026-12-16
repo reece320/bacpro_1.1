@@ -107,9 +107,17 @@ def test_invoke_id_wraps_without_collision(server):
                 client._pending[inv] = {"event": threading.Event()}
                 held[inv] = True
     try:
-        seen = [client._next_invoke() for _ in range(600)]
+        # _next_invoke reserves the ID it returns (a transaction owns it until
+        # it ends), so each one is released again, as _transact does.
+        seen = []
+        for _ in range(600):
+            inv = client._next_invoke()
+            seen.append(inv)
+            with client._pending_lock:
+                client._pending.pop(inv, None)
         assert all(1 <= s <= 255 for s in seen)
         assert not set(seen) & set(held)
+        assert len(set(seen)) == 255 - len(held)      # it wrapped, every free ID
     finally:
         with client._pending_lock:
             for inv in held:
