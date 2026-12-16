@@ -17,7 +17,8 @@
       .replace(/&/g, "&amp;")
       .replace(/</g, "&lt;")
       .replace(/>/g, "&gt;")
-      .replace(/"/g, "&quot;");
+      .replace(/"/g, "&quot;")
+      .replace(/'/g, "&#39;");
   const icon = (name, cls) =>
     `<svg class="ico ${cls || ""}"><use href="#i-${name}"></use></svg>`;
 
@@ -333,7 +334,7 @@
       const current = state.iface || "";
       sel.innerHTML = '<option value="">All adapters</option>' +
         state.adapters.map((a) =>
-          `<option value="${esc(a.ip)}">${esc(a.name)} \u2014 ${esc(a.ip)}/${a.prefix}` +
+          `<option value="${esc(a.ip)}">${esc(a.name)} \u2014 ${esc(a.ip)}/${esc(a.prefix)}` +
           (a.up ? "" : " (down)") + "</option>").join("");
       sel.value = state.adapters.some((a) => a.ip === current) ? current : "";
       state.iface = sel.value;
@@ -977,7 +978,7 @@ async function diagnoseDevice() {
         : esc(r.outcome);
       return '<tr><td><span class="diag-dot ' + cls + '"></span>' +
         esc(r.strategy) + "</td><td>" + esc(r.destination) +
-        (r.source_port ? ' <span class="diag-port">from ' + r.source_port +
+        (r.source_port ? ' <span class="diag-port">from ' + esc(r.source_port) +
           "</span>" : "") + "</td><td>" + Math.round(r.ms) + " ms</td><td>" +
         detail + "</td></tr>";
     }).join("");
@@ -1450,10 +1451,10 @@ async function loadDevice(refresh) {
       `<td class="mono">${addr}</td>` +
       `<td class="mono">${net}</td>` +
       `<td class="mono">${mac}</td>` +
-      `<td class="mono">${device.max_apdu || "\u2014"}</td>` +
+      `<td class="mono">${esc(device.max_apdu || "\u2014")}</td>` +
       `<td>${esc(device.segmentation || "\u2014")}</td>` +
       `<td><span class="arch-state ${tone}">${esc(STATUS_LABEL[device.status] || "Operational")}</span></td>` +
-      `<td class="mono">${device.rtt_ms ? device.rtt_ms + " ms" : "\u2014"}</td>` +
+      `<td class="mono">${device.rtt_ms ? esc(device.rtt_ms) + " ms" : "\u2014"}</td>` +
       "</tr>"
     );
   }
@@ -1707,7 +1708,7 @@ async function loadDevice(refresh) {
     const selected =
       state.point && state.point.type === o.type && state.point.instance === o.instance;
     return (
-      `<tr class="vrow${selected ? " selected" : ""}" data-key="${o.type}:${o.instance}" ` +
+      `<tr class="vrow${selected ? " selected" : ""}" data-key="${esc(o.type)}:${esc(o.instance)}" ` +
       `style="height:${rowH()}px">` +
       `<td><span class="obj-badge ${objClass}">${esc(badge)}</span></td>` +
       `<td class="inst">${esc(o.instance)}</td>` +
@@ -1964,7 +1965,7 @@ async function loadDevice(refresh) {
     });
     return Object.keys(counts)
       .sort()
-      .map((name) => `<div class="info-row"><dt>${esc(name)}</dt><dd>${counts[name]}</dd></div>`)
+      .map((name) => `<div class="info-row"><dt>${esc(name)}</dt><dd>${esc(counts[name])}</dd></div>`)
       .join("");
   }
 
@@ -3444,7 +3445,7 @@ async function loadDevice(refresh) {
             : `<td>${esc(t.response)}</td>`;
           return (
             `<tr><td>${esc(t.time)}</td><td class="num">${esc(t.unit)}</td>` +
-            `<td>${fc}</td><td>${esc(t.request)}</td>${resp}` +
+            `<td>${esc(fc)}</td><td>${esc(t.request)}</td>${resp}` +
             `<td class="num">${esc(t.ms)}</td></tr>`
           );
         })
@@ -4080,7 +4081,7 @@ async function loadDevice(refresh) {
       control = '<select id="' + id + '" data-key="' + f.key + '"><option value="">All adapters</option>' +
         adapters.map((a) =>
           '<option value="' + esc(a.ip) + '"' + (value === a.ip ? " selected" : "") + ">" +
-          esc(a.name) + " — " + esc(a.ip) + "/" + a.prefix + (a.up ? "" : " (down)") +
+          esc(a.name) + " — " + esc(a.ip) + "/" + esc(a.prefix) + (a.up ? "" : " (down)") +
           "</option>").join("") + "</select>";
     } else if (f.type === "number") {
       const shown = f.scale ? Math.round(Number(value) / f.scale) : value;
