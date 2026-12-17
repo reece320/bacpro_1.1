@@ -2331,13 +2331,20 @@ def _walk_device(address, kind: str, addr: str, inst: int) -> dict:
     # otherwise the first wide metadata batch would find out only after a
     # long chain of halvings and timeouts (vigilant-pasteur 12ef110).
     key = _dev_key(address, inst)
+    count = None
     if key not in RPM_WORKS and key not in RPM_UNSUPPORTED:
         mark = liveness_mark(key)
+        # The probe also asks for the object count (Object_List[0]): the
+        # count read below is then skipped, one round trip fewer on every
+        # first open (Phase 4 bench).
+        count_spec = (PROPERTIES["object-list"], 0)
         try:
-            first = read_props(address, 8, inst, [PROPERTIES["object-name"]],
+            first = read_props(address, 8, inst, [PROPERTIES["object-name"], count_spec],
                                device=inst)
         except Exception:  # noqa: BLE001 - the walk below reports real failures
             first = {}
+        if isinstance(first.get(count_spec), int) and not isinstance(first.get(count_spec), bool):
+            count = first[count_spec]
         if (first.get(PROPERTIES["object-name"]) is None
                 and silent_since(key, mark) and device_silent(key)):
             # The RPM and the plain read after it both went unanswered, and
@@ -2353,8 +2360,9 @@ def _walk_device(address, kind: str, addr: str, inst: int) -> dict:
     # Every read here names the device.  Behind a BACnet router the address
     # is the router's, and a read without the instance went to whichever
     # controller had answered last -- so only that one could ever be opened.
-    count = safe_read(address, 8, inst, PROPERTIES["object-list"], 0,
-                      timeout=None, retries=0, device=inst)
+    if count is None:
+        count = safe_read(address, 8, inst, PROPERTIES["object-list"], 0,
+                          timeout=None, retries=0, device=inst)
     whole_list = None
     if isinstance(count, int) and count > 64:
         whole = safe_read(address, 8, inst, PROPERTIES["object-list"], None,
