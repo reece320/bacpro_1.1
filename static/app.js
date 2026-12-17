@@ -5091,6 +5091,11 @@ async function loadDevice(refresh) {
       '<button class="btn ghost" id="settingsReset">' + icon("refresh") + " Reset to defaults</button>" +
       '<button class="btn primary" id="settingsSave">' + icon("check") + " Save settings</button>" +
       "</div></div>" +
+      (s.save_error
+        ? '<div class="warn-note settings-unsaved" role="status">The settings in use could not be ' +
+          "saved to this machine (" + esc(s.save_error) + "). They apply until bacpro stops, " +
+          "then go back to the last saved ones.</div>"
+        : "") +
       '<div class="settings-wrap">' + sections +
       '<section class="card settings-card" id="set-types">' +
       '<div class="card-head"><h3>Object types to discover</h3>' +
@@ -5160,6 +5165,18 @@ async function loadDevice(refresh) {
     return body;
   }
 
+  // The server applies settings even when the disk refuses them; then they
+  // last only until bacpro stops, and the toast must not say "saved".
+  function settingsSavedToast(done) {
+    const problem = state.settings && state.settings.save_error;
+    if (!problem) {
+      toast(done, "ok");
+      return;
+    }
+    toast(`Settings applied for this session only: they could not be saved (${problem}) ` +
+      "and will go back when bacpro stops.", "warn");
+  }
+
   async function saveSettings() {
     const body = collectSettings();
     const buttons = $$("#settingsSave");
@@ -5171,7 +5188,7 @@ async function loadDevice(refresh) {
       state.data = null;
       applyDensity();
       schedulePoll();
-      toast("Settings saved", "ok");
+      settingsSavedToast("Settings saved");
       renderSettingsView();
       if (state.view === "devices" && state.selected) loadDevice(true);
     } catch (err) {
@@ -5206,7 +5223,7 @@ async function loadDevice(refresh) {
       state.data = null;
       applyDensity();
       schedulePoll();
-      toast("Settings reset to defaults", "ok");
+      settingsSavedToast("Settings reset to defaults");
       renderSettingsView();
     } catch (err) {
       toast(err.message, "error");

@@ -3810,6 +3810,9 @@ def api_settings():
     payload["max_cache_hours"] = settings.MAX_CACHE_HOURS
     payload["defaults"] = settings.DEFAULTS
     payload["cache_entries"] = len(CACHE)
+    # The values apply either way; a disk that refused them means they are
+    # for this session only, and the Settings view must say so.
+    payload["save_error"] = settings.save_error()
     return jsonify(payload)
 
 

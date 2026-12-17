@@ -1641,7 +1641,7 @@ unaffected; a web page open in the same browser cannot drive a scan or a write.
 | POST | `/api/write` | WriteProperty with priority / relinquish (409 `no_priority_array` until `confirm_no_priority_array: true` on a value object without a priority array) |
 | GET | `/api/audit` | Command log: the latest 200 entries, newest first; `unsaved` counts entries the disk refused (in memory only, with `disk_error` saying why) |
 | GET | `/api/audit/export` | The whole command log as CSV, oldest first, including entries the disk refused |
-| GET \| POST | `/api/settings` | Read or change the settings (a JSON object of keys; a bad BACnet/IP UDP port refuses the whole form) |
+| GET \| POST | `/api/settings` | Read or change the settings (a JSON object of keys; a bad BACnet/IP UDP port refuses the whole form). `save_error` says why the settings in use could not be written to disk (they apply until bacpro stops) |
 | POST | `/api/settings/reset` | Factory defaults for every setting |
 | POST | `/api/cache/clear` | Forget what was learned about devices (`what`: `all`, `memory`, `disk` or `learned`) |
 | GET | `/api/mstp/ports` | Enumerate serial ports, with the converter each one is (`refresh=1` re-reads USB driver problems) |

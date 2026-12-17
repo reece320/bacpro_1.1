@@ -238,6 +238,7 @@ SPEC = {
 DEFAULTS = {key: default for key, (_, default) in SPEC.items()}
 
 _PATH = None
+_SAVE_ERROR = None        # why the last save() failed; None once one succeeds
 _STATE = dict(DEFAULTS)
 _STATE["enabled_types"] = list(DEFAULT_ENABLED)
 
@@ -272,6 +273,10 @@ def load():
 
 
 def save():
+    """Write the settings file.  A disk problem never breaks the app -- the
+    values still apply for this session -- but it is kept for save_error(),
+    so the reply can say the change was not saved."""
+    global _SAVE_ERROR
     if not _PATH:
         return
     with _LOCK:
@@ -285,8 +290,15 @@ def save():
         with open(tmp, "w", encoding="utf-8") as handle:
             json.dump(payload, handle, indent=1)
         os.replace(tmp, _PATH)
-    except Exception:  # noqa: BLE001 - never let a disk problem break the app
-        pass
+    except Exception as exc:  # noqa: BLE001 - never let a disk problem break the app
+        _SAVE_ERROR = str(exc) or type(exc).__name__
+    else:
+        _SAVE_ERROR = None
+
+
+def save_error():
+    """Why the last save failed, or None if it succeeded."""
+    return _SAVE_ERROR
 
 
 def snapshot():
