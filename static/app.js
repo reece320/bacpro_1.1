@@ -1937,6 +1937,13 @@ async function loadDevice(refresh) {
 
   function renderPoints(panel, points) {
     panel.innerHTML = "";
+    // The toolbar's handlers outlive this call: every poll hands syncPoints a
+    // new point list.  They must redraw from that one, not from ``points``
+    // as it was when the device was opened -- a search, sort, type filter,
+    // chip or Live toggle used to bring back the first values read (and drop
+    // the "last" marks) until the next poll, and for good while paused.
+    panel._points = points;
+    const latest = () => panel._points || points;
     const toolbar = el("div", "toolbar");
     const chips = [
       ["all", "All"],
@@ -1987,13 +1994,13 @@ async function loadDevice(refresh) {
       if (event.target.id === "typeFilter") {
         state.typeFilter = event.target.value;
         const wrap = panel.querySelector(".table-wrap");
-        if (wrap) wrap.replaceWith(buildTable(points));
+        if (wrap) wrap.replaceWith(buildTable(latest()));
       } else if (event.target.id === "sortBy") {
         const key = event.target.value;
         state.sort = key ? { key, dir: state.sort.key === key ? -state.sort.dir : 1 }
                          : { key: null, dir: 1 };
         const wrap = panel.querySelector(".table-wrap");
-        if (wrap) wrap.replaceWith(buildTable(points));
+        if (wrap) wrap.replaceWith(buildTable(latest()));
       }
     });
 
@@ -2001,20 +2008,20 @@ async function loadDevice(refresh) {
       const chip = event.target.closest(".filter-chip");
       if (chip) {
         state.filter = chip.dataset.filter;
-        renderPoints(panel, points);
+        renderPoints(panel, latest());
         return;
       }
       if (event.target.closest("#livePill")) {
         state.live = !state.live;
         showPollInterval();
-        renderPoints(panel, points);
+        renderPoints(panel, latest());
       }
     });
     const search = toolbar.querySelector("#pointSearch");
     search.addEventListener("input", () => {
       state.search = search.value;
       const wrap = panel.querySelector(".table-wrap");
-      if (wrap) wrap.replaceWith(buildTable(points));
+      if (wrap) wrap.replaceWith(buildTable(latest()));
     });
 
     panel.appendChild(buildTable(points));
@@ -2158,7 +2165,7 @@ async function loadDevice(refresh) {
       }
       const scroller = wrap.querySelector(".table-scroll");
       const keepTop = scroller ? scroller.scrollTop : 0;
-      const fresh = buildTable(points);
+      const fresh = buildTable(wrap._points || points);
       wrap.replaceWith(fresh);
       requestAnimationFrame(() => {
         const sc = fresh.querySelector(".table-scroll");
@@ -2272,6 +2279,7 @@ async function loadDevice(refresh) {
       }
     });
     wrap._rows = rows;
+    wrap._points = points;
     wrap._paint = paint;
     wrap._sig = rows.map((o) => `${o.type}:${o.instance}`).join("\u0000");
     requestAnimationFrame(() => paint(true));
@@ -2289,6 +2297,7 @@ async function loadDevice(refresh) {
     // input handler updates state.search on every keystroke).
     const search = $("#pointSearch");
     if (search && search.value !== state.search) search.value = state.search;
+    panel._points = points;
     const rows = filteredPoints(points);
     const wrap = panel.querySelector(".table-wrap");
     if (!wrap || !wrap._paint) {
@@ -2312,6 +2321,7 @@ async function loadDevice(refresh) {
       return;
     }
     wrap._rows = rows;
+    wrap._points = points;
     wrap._paint(true);
   }
   function statusClass(status) {

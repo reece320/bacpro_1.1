@@ -1,5 +1,6 @@
 // A point the last poll did not read is shown as an earlier value, not as a
-// live one: on its row, in its drawer and in the status bar.  The controller
+// live one: on its row, in its drawer and in the status bar, and a redraw
+// of the table (Live toggle, search, sort, filter chip) keeps it so.  The controller
 // loses every read that asks for one point while the test says so (stdin
 // "lose" / "restore"), and answers the rest of each poll.
 // Usage: node stale_rows.js <baseUrl> <target> <deviceInstance> <rowKey> <search>
@@ -55,10 +56,43 @@ const ask = (what) => new Promise((resolve) => {
     const bar = (await page.textContent("#statusUpdated")).trim();
     check("the status bar counts the points not read", /\b\d+ points? not read/.test(bar), bar);
 
+    // Redrawing the table must not bring back older values.  Pausing Live,
+    // a search, a sort and a filter chip rebuilt it from the point list
+    // captured when the device was opened, so the row lost its mark (and
+    // showed the value read then).  Paused, no poll can put it right.
+    const markedNow = async () => {
+      await page.waitForSelector(row, { timeout: 5000 }).catch(() => {});
+      await page.waitForTimeout(150);
+      const td = await page.$(`${row} td.pv`);
+      return { ok: !!td && /\bstale\b/.test(await td.getAttribute("class")),
+               html: td ? await td.innerHTML() : "no row" };
+    };
+    await page.click("#livePill");
+    let now = await markedNow();
+    check("pausing Live keeps the mark", now.ok, now.html);
+    await page.fill("#pointSearch", "");
+    await page.waitForTimeout(200);
+    await page.fill("#pointSearch", search);
+    now = await markedNow();
+    check("a search keeps the mark", now.ok, now.html);
+    await page.click('table.points th[data-sort="name"]');
+    now = await markedNow();
+    check("sorting keeps the mark", now.ok, now.html);
+    await page.click('.filter-chip[data-filter="analog"]');
+    now = await markedNow();
+    check("a filter chip keeps the mark", now.ok, now.html);
+    await page.click('.filter-chip[data-filter="all"]');
+    await page.waitForSelector(row, { timeout: 30000 });
+    await page.click("#livePill");
+    await page.waitForTimeout(400);
+
     await ask("restore");
-    const cleared = await page.waitForFunction(
-      (sel) => !document.querySelector(sel + " td.pv.stale"), row, { timeout: 30000 })
-      .then(() => true, () => false);
+    // The row must be on screen and unmarked: "no marked cell" alone is also
+    // true while the table is being redrawn and the row is briefly absent.
+    const cleared = await page.waitForFunction((sel) => {
+      const td = document.querySelector(sel + " td.pv");
+      return !!td && !td.classList.contains("stale");
+    }, row, { timeout: 30000 }).then(() => true, () => false);
     check("the mark clears once the point is read again", cleared,
       await page.innerHTML(`${row} td.pv`));
     const noteAfter = await page.$("#drawerStale");
