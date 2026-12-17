@@ -164,10 +164,15 @@ Measured values (local run, 17 Dec 2026, paced simulated trunk):
 | MB-11 | RTU slave: a silence longer than t3.5 inside a request ends the frame; octets closer than t1.5 belong to one frame | Pass | tests/test_modbus_framing.py::test_rtu_slave_drops_a_request_with_a_silence_inside_and_keeps_in_step [pymodbus]; tests/test_modbus_framing.py::test_rtu_slave_answers_a_request_whose_octets_come_close_together [pymodbus] | t3.5 = 3.5 character times, 1.75 ms above 19200 baud (as bacpro's code states it; clause not verified) |
 | MB-12 | RTU master: frames a reply by its length and CRC rather than by t1.5/t3.5 silences | Deviation | tests/test_modbus_framing.py::test_rtu_master_assembles_a_reply_handed_over_in_pieces [pymodbus] | USB converters deliver octets in bursts, so silences seen at the PC do not match the wire. pymodbus's FramerRTU does the same ("timing cannot be guaranteed", pymodbus/framer/rtu.py). A reply with a gap inside is still taken if its length and CRC are right. |
 | MB-13 | 16- and 32-bit register types (u16, i16, u32, i32, f32, each word order) decode as pymodbus decodes them | Pass | tests/test_modbus_vectors.py::test_register_types_agree_with_pymodbus [pymodbus] | |
-| MB-14 | Byte-swapped orders (BADC, DCBA), INT64, FLOAT64, scaling and bit extraction | Not supported | none | Section 5 build items |
+| MB-14 | 64-bit register types (u64, i64, f64) in natural and word-swapped order decode and encode as pymodbus does | Pass | tests/test_modbus_types.py::test_natural_and_word_swapped_orders_agree_with_pymodbus [pymodbus]; tests/test_modbus_types.py::test_a_64_bit_float_reads_and_writes_through_the_api [own] | No Modbus document defines types wider than one register; the orders are vendor conventions |
 | MB-15 | Parity, stop bits and data bits on the wire (8N1 default; N/E/O, 1 or 2 stop bits, 7 or 8 data bits selectable) | Needs hardware | SITE_TEST.md | The serial-line spec text is not available, so its default-parity rule is not verified. A pty does not enforce parity. 7 data bits cannot carry RTU frames; the CRC rejects the result |
 | MB-16 | FC 7, 8, 11, 12, 17, 20, 21, 22, 23, 24 | Not supported | the master never sends them; modbus/slave.py answers any function it does not implement with exception 1 (illegal function) | FC 23 proposed in BACKLOG.md |
+| MB-18 | Byte-swapped orders (BADC and DCBA for 32-bit; BADCFEHG and HGFEDCBA for 64-bit) | Not tested | tests/test_modbus_types.py::test_every_byte_order_matches_the_hand_worked_vector [own] | pymodbus and Wireshark's dissector offer no byte-swapped order, so there is no independent party; the vectors are worked by hand from the order names |
 | MB-17 | Each write goes out once; an unanswered write is not retried; a late reply is never taken as the answer to the next request | Not tested | tests/test_modbus_master_safety.py::test_an_unanswered_write_is_sent_once [own]; tests/test_modbus_master_safety.py::test_a_late_reply_never_answers_the_next_request [own]; tests/test_modbus_rtu_echo.py::test_echo_of_a_write_is_never_taken_for_the_reply_when_nothing_answers [own] | bacpro safety rule (DEFECTS.md) |
+
+Scaling (raw × scale + offset) and picking one bit of a register are display
+arithmetic, not protocol rules, so they have no row here. Their tests are in
+tests/test_modbus_scaling.py.
 
 ## 9. Changes in ANSI/ASHRAE 135-2024 since 135-2020
 

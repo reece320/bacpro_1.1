@@ -177,6 +177,47 @@ async function api(path, body) {
     const newWrites = (simEnd.writes || []).filter((w) => w.address === 12 && w.value === 4322).length;
     check("UI-05 Modbus double click = one write", newWrites === 1, `${newWrites} (log ${nBefore}->${(simEnd.writes || []).length})`);
 
+    // ---- Modbus scaling: the card shows the exact register; inexact is refused
+    await page.selectOption("#modWriteFormat", "u16");
+    await page.fill("#modWriteAddress", "14");
+    await page.fill("#modWriteScale", "0.1");
+    await page.fill("#modWriteOffset", "0");
+    await page.fill("#modWriteValue", "21.9");
+    await page.click("#modWriteBtn");
+    const sc = await cardText("mod").catch(() => "");
+    check("MB-SCALE confirm shows the register to be sent",
+      /Function 6/i.test(sc) && /0x00DB/.test(sc) && /21\.9/.test(sc) && /0\.1/.test(sc), sc);
+    if (sc) await page.click(".confirm-ok");
+    await page.waitForTimeout(800);
+    const s14 = await api(`/api/modbus/sim/registers?unit=1&start=14&count=1`);
+    check("MB-SCALE scaled write puts the raw register", s14.holding[0] === 219, JSON.stringify(s14.holding));
+    const toastsBefore = await page.locator(".toast").count();
+    await page.fill("#modWriteValue", "21.95");
+    await page.click("#modWriteBtn");
+    await page.waitForTimeout(600);
+    const noCard = (await page.locator('[data-confirm-slot="mod"] .confirm-card').count()) === 0;
+    const toastText = (await page.locator(".toast").allInnerTexts()).join(" | ");
+    const s14b = await api(`/api/modbus/sim/registers?unit=1&start=14&count=1`);
+    check("MB-SCALE inexact value refused before any card",
+      noCard && /21\.9/.test(toastText) && /22/.test(toastText) && s14b.holding[0] === 219
+        && (await page.locator(".toast").count()) >= toastsBefore,
+      `${noCard} ${toastText} ${JSON.stringify(s14b.holding)}`);
+    await page.fill("#modWriteScale", "1");
+
+    // ---- Modbus scaling on read: a Scaled column beside the raw value
+    await page.fill("#modAddress", "14");
+    await page.fill("#modCount", "1");
+    await page.selectOption("#modFormat", "u16");
+    await page.fill("#modScale", "0.1");
+    await page.locator("#modScale").dispatchEvent("change");
+    await page.click("#modReadBtn");
+    await page.waitForTimeout(800);
+    const regText = (await page.locator("#modRegWrap").innerText()).replace(/\s+/g, " ");
+    check("MB-SCALE read shows raw and scaled", /Scaled/i.test(regText) && /219/.test(regText)
+      && /21\.9/.test(regText), regText);
+    await page.fill("#modScale", "1");
+    await page.locator("#modScale").dispatchEvent("change");
+
     // ---- Command log: kept on disk, exported as CSV with the writes above
     await page.click('[data-view="commissioning"]');
     await page.locator("#auditExport").waitFor({ timeout: 10000 });

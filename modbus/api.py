@@ -199,11 +199,25 @@ def _tokens(raw):
     return out
 
 
+WRITE_FUNCTIONS = {"coil": mc.FC_WRITE_SINGLE_COIL, "coils": mc.FC_WRITE_MULTIPLE_COILS,
+                   "register": mc.FC_WRITE_SINGLE_REGISTER,
+                   "registers": mc.FC_WRITE_MULTIPLE_REGISTERS}
+
+
+def _scaling(body, fmt):
+    """(scale, offset) from a request, checked against *fmt*."""
+    try:
+        return mc.check_scaling(fmt, body.get("scale", 1), body.get("offset", 0))
+    except ValueError as exc:
+        raise BadRequest(str(exc)) from None
+
+
 def _plan_write(kind, fmt, body, address):
     """Validate a write completely before anything goes on the wire.
 
     Returns ``(kind, values)`` where values are coil booleans or raw 16-bit
-    registers.  Raises BadRequest for anything that does not fit: a value
+    registers.  A register value is in engineering units when the body has a
+    scale or offset; see codec.unscale_value for the exactness rule.  Raises BadRequest for anything that does not fit: a value
     outside the data type, too many items (MB-AP 6.11 / 6.12), or a block  [clause not verified]
     that runs past address 65535.
     """
@@ -223,13 +237,14 @@ def _plan_write(kind, fmt, body, address):
     elif kind in ("register", "registers"):
         if fmt not in mc.FORMATS:
             raise BadRequest(f"unknown format {fmt}")
+        scale, offset = _scaling(body, fmt)
         raw = [body.get("value")] if kind == "register" else _tokens(body.get("values"))
         if not raw or raw == [None] or raw == [""]:
             raise BadRequest("no register values supplied")
         values = []
         for item in raw:
             try:
-                values.extend(mc.encode_registers(item, fmt))
+                values.extend(mc.encode_registers(item, fmt, scale, offset))
             except (TypeError, ValueError, OverflowError) as exc:
                 raise BadRequest(f"value {item!r}: {exc}") from None
         if kind == "register" and len(values) != 1:
@@ -456,6 +471,18 @@ def register(app, audit=None):
             # as signed 32-bit word-swapped and shown as if it were a value.
             return jsonify({"error": f"unknown format {fmt!r}; one of "
                                      + ", ".join(mc.FORMATS)}), 400
+        bits_wanted = function in (mc.FC_READ_COILS, mc.FC_READ_DISCRETE_INPUTS)
+        scale = offset = bit = None
+        try:
+            if not bits_wanted:
+                scale, offset = _scaling(body, fmt)
+                if body.get("bit") not in (None, ""):
+                    bit = _strict_int(body.get("bit"), "bit", 0, 15)
+                    if mc.format_width(fmt) != 1:
+                        raise BadRequest("a bit is picked from one 16-bit register: "
+                                         "choose a 16-bit format")
+        except BadRequest as exc:
+            return _bad(exc)
         if not 0 <= address <= 65535:
             return jsonify({"error": "address must be 0-65535"}), 400
         limit = mc.MAX_READ_BITS if function in (mc.FC_READ_COILS, mc.FC_READ_DISCRETE_INPUTS) else mc.MAX_READ_REGISTERS
@@ -497,6 +524,14 @@ def register(app, audit=None):
         if not bits:
             payload["formatted"] = mc.format_registers(values, fmt)
             payload["format_label"] = mc.FORMAT_LABELS.get(fmt, fmt)
+            if not (scale == 1 and offset == 0):
+                payload["scaled"] = [mc.scale_value(v, scale, offset)
+                                     for v in payload["formatted"]]
+                payload["scale"] = mc.decimal_text(scale)
+                payload["offset"] = mc.decimal_text(offset)
+            if bit is not None:
+                payload["bit"] = bit
+                payload["bits"] = mc.extract_bits(values, bit)
         return jsonify(payload)
 
     @app.route("/api/modbus/write", methods=["POST"])
@@ -515,6 +550,30 @@ def register(app, audit=None):
             plan = _plan_write(kind, fmt, body, address)
         except BadRequest as exc:
             return _bad(exc)
+        planned = [int(v) for v in plan[1]]
+        registers = plan[0] in ("register", "registers")
+        if body.get("dry_run"):
+            # What would go on the wire, for the confirmation: nothing is sent.
+            return jsonify({
+                "dry_run": True, "kind": plan[0], "function": WRITE_FUNCTIONS[plan[0]],
+                "address": address, "first_address": address,
+                "last_address": address + len(planned) - 1,
+                "values": planned,
+                "hex": [f"0x{v:04X}" for v in planned] if registers else None,
+                "unit": unit if unit is not None else master.unit,
+            })
+        expect = body.get("expect")
+        if expect is not None:
+            try:
+                expected = [int(v) for v in expect]
+            except (TypeError, ValueError):
+                return _bad(BadRequest("expect must be a list of the confirmed values"))
+            if expected != planned:
+                # The format, scale or value changed after the operator saw
+                # the confirmation: send nothing.
+                return jsonify({"error": "the values to send are not the ones you "
+                                         "confirmed; nothing was written",
+                                "planned": planned, "confirmed": expected}), 409
 
         try:
             if plan[0] == "coil":
@@ -531,9 +590,21 @@ def register(app, audit=None):
         except Exception as exc:  # noqa: BLE001
             return jsonify({"error": str(exc)}), 502
 
-        _audit({"type": "modbus-write", "target": STATE["target"], "kind": kind,
-                "address": address, "values": written,
-                "unit": unit if unit is not None else master.unit, "time": time.time()})
+        entry = {"type": "modbus-write", "target": STATE["target"], "kind": kind,
+                 "address": address, "values": written,
+                 "unit": unit if unit is not None else master.unit, "time": time.time()}
+        if registers:
+            typed = body.get("value") if kind == "register" else body.get("values")
+            typed = ", ".join(str(t) for t in typed) if isinstance(typed, list) else str(typed)
+            scale, offset = _scaling(body, fmt)
+            entry.update({"typed": typed, "format": fmt,
+                          "scale": mc.decimal_text(scale), "offset": mc.decimal_text(offset)})
+            # The CSV "value" column: what the operator typed, and how it was encoded.
+            entry["value"] = f"{typed} ({mc.FORMAT_LABELS.get(fmt, fmt)}" + (
+                "" if scale == 1 and offset == 0 else
+                f", x{mc.decimal_text(scale)} {'+' if offset >= 0 else '-'} "
+                f"{mc.decimal_text(abs(offset))}") + ")"
+        _audit(entry)
         return jsonify({"ok": True, "address": address, "values": written,
                         "unit": unit if unit is not None else master.unit})
 

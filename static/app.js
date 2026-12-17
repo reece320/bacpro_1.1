@@ -3653,6 +3653,24 @@ async function loadDevice(refresh) {
   MOD_FORMATS.push({ value: "hex", label: "Hex", group: "Raw" },
                    { value: "bin", label: "Binary", group: "Raw" });
 
+  function modFormatLabel(fmt) {
+    const item = MOD_FORMATS.find((f) => f.value === fmt);
+    return item ? item.label : fmt;
+  }
+
+  /* Scale and offset only mean something for a number: not for hex or binary. */
+  function modScalable(fmt) {
+    return fmt !== "hex" && fmt !== "bin";
+  }
+
+  /* " x0.1 + 0" style suffix, empty for the identity. */
+  function modScalingText(scale, offset) {
+    const s = String(scale).trim() || "1";
+    const o = String(offset).trim() || "0";
+    if (Number(s) === 1 && Number(o) === 0) return "";
+    return ` \u00d7 ${s}${Number(o) ? ` ${Number(o) < 0 ? "\u2212" : "+"} ${o.replace(/^-/, "")}` : ""}`;
+  }
+
   /* Registers one value of a format takes (the server's format_width). */
   function modFormatWidth(fmt) {
     if (/64/.test(fmt)) return 4;
@@ -3685,12 +3703,17 @@ async function loadDevice(refresh) {
       address: 0,
       count: 10,
       format: "u16",
+      scale: "1",
+      offset: "0",
+      bit: "",
       auto: false,
       // write form
       writeKind: "register",
       writeAddress: 0,
       writeValue: "",
       writeFormat: "u16",
+      writeScale: "1",
+      writeOffset: "0",
       // scan form
       scanStart: 1,
       scanEnd: 32,
@@ -3736,10 +3759,15 @@ async function loadDevice(refresh) {
     m.address = Number(val("#modAddress", m.address));
     m.count = Number(val("#modCount", m.count));
     m.format = val("#modFormat", m.format);
+    m.scale = val("#modScale", m.scale);
+    m.offset = val("#modOffset", m.offset);
+    m.bit = val("#modBit", m.bit);
     m.writeKind = val("#modWriteKind", m.writeKind);
     m.writeAddress = Number(val("#modWriteAddress", m.writeAddress));
     m.writeValue = val("#modWriteValue", m.writeValue);
     m.writeFormat = val("#modWriteFormat", m.writeFormat);
+    m.writeScale = val("#modWriteScale", m.writeScale);
+    m.writeOffset = val("#modWriteOffset", m.writeOffset);
     m.scanStart = Number(val("#modScanStart", m.scanStart));
     m.scanEnd = Number(val("#modScanEnd", m.scanEnd));
     m.scanFunction = Number(val("#modScanFunction", m.scanFunction));
@@ -3956,6 +3984,18 @@ async function loadDevice(refresh) {
       '<label class="field"><span>Format</span><select id="modFormat"' + (bits ? " disabled" : "") + ">" +
       modOption(MOD_FORMATS, m.format) +
       "</select></label>" +
+      '<label class="field narrow" title="Engineering value = value \u00d7 scale + offset"><span>Scale</span>' +
+      `<input id="modScale" inputmode="decimal" value="${esc(m.scale)}"` +
+      (bits || !modScalable(m.format) ? " disabled" : "") + "></label>" +
+      '<label class="field narrow"><span>Offset</span>' +
+      `<input id="modOffset" inputmode="decimal" value="${esc(m.offset)}"` +
+      (bits || !modScalable(m.format) ? " disabled" : "") + "></label>" +
+      '<label class="field narrow" title="Show one bit of each register; bit 0 is the least significant"><span>Bit</span>' +
+      '<select id="modBit"' + (bits || modFormatWidth(m.format) !== 1 ? " disabled" : "") + ">" +
+      '<option value="">\u2014</option>' +
+      Array.from({ length: 16 }, (_, n) =>
+        `<option value="${n}"${String(m.bit) === String(n) ? " selected" : ""}>${n}</option>`).join("") +
+      "</select></label>" +
       '<button class="btn primary" id="modReadBtn">' + icon("refresh") + " Read</button>" +
       '<label class="field" style="min-width:auto"><span>Auto 2 s</span>' +
       `<input id="modAuto" type="checkbox"${m.auto ? " checked" : ""} style="width:auto"></label>` +
@@ -3973,7 +4013,15 @@ async function loadDevice(refresh) {
     });
     viewer.querySelector("#modFormat").addEventListener("change", () => {
       modCapture();
+      // The scale, offset and bit fields depend on the format.
+      renderModbusView();
       if (m.rows.length) modRead();
+    });
+    ["#modScale", "#modOffset", "#modBit"].forEach((sel) => {
+      viewer.querySelector(sel).addEventListener("change", () => {
+        modCapture();
+        if (m.rows.length) modRead();
+      });
     });
     viewer.querySelector("#modAuto").addEventListener("change", (event) => {
       m.auto = event.target.checked;
@@ -4013,14 +4061,25 @@ async function loadDevice(refresh) {
       ">" +
       modOption(MOD_FORMATS, m.writeFormat) +
       "</select></label>" +
+      '<label class="field narrow" title="The value is in engineering units: the register gets (value \u2212 offset) \u00f7 scale, and only if that is exact"><span>Scale</span>' +
+      `<input id="modWriteScale" inputmode="decimal" value="${esc(m.writeScale)}"` +
+      (wIsBits || !modScalable(m.writeFormat) ? " disabled" : "") + "></label>" +
+      '<label class="field narrow"><span>Offset</span>' +
+      `<input id="modWriteOffset" inputmode="decimal" value="${esc(m.writeOffset)}"` +
+      (wIsBits || !modScalable(m.writeFormat) ? " disabled" : "") + "></label>" +
       '<button class="btn" id="modWriteBtn">' + icon("bolt") + " Write</button>" +
       "</div>" +
       '<div class="confirm-slot" data-confirm-slot="mod"></div>' +
       '<div class="mod-note">Writes go out immediately on the wire and are recorded in the ' +
-      "Commissioning log. Float and 32-bit formats occupy two registers.</div>";
+      "Commissioning log. 32-bit formats occupy two registers and 64-bit formats four. " +
+      "The confirmation shows the registers that will be sent.</div>";
     main.appendChild(writer);
 
     writer.querySelector("#modWriteKind").addEventListener("change", () => {
+      modCapture();
+      renderModbusView();
+    });
+    writer.querySelector("#modWriteFormat").addEventListener("change", () => {
       modCapture();
       renderModbusView();
     });
@@ -4162,7 +4221,9 @@ async function loadDevice(refresh) {
     }
     const bits = m.function === 1 || m.function === 2;
     const formatted = m.formatted || [];
-    const width = modFormatWidth(m.format);
+    const scaled = !bits && Array.isArray(m.scaled) ? m.scaled : null;
+    const bitList = !bits && Array.isArray(m.bits) ? m.bits : null;
+    const width = modFormatWidth(m.readFormat || m.format);
     const rows = m.rows
       .map((row, index) => {
         if (bits) {
@@ -4172,17 +4233,24 @@ async function loadDevice(refresh) {
           );
         }
         const slot = Math.floor(index / width);
-        const value =
-          index % width === 0 && formatted[slot] !== undefined ? formatted[slot] : "\u2026";
+        const first = index % width === 0;
+        const value = first && formatted[slot] !== undefined ? formatted[slot] : "\u2026";
+        const eng = scaled ? (first && scaled[slot] !== undefined ? scaled[slot] : "\u2026") : null;
         return (
           `<tr><td>${esc(row.address)}</td><td>${esc(row.raw)}</td>` +
-          `<td>${esc(row.hex || "")}</td><td class="val">${esc(value)}</td></tr>`
+          `<td>${esc(row.hex || "")}</td><td class="val">${esc(value)}</td>` +
+          (scaled ? `<td class="val">${esc(eng)}</td>` : "") +
+          (bitList ? `<td class="${bitList[index] ? "bool-on" : "bool-off"}">${bitList[index] ? "1" : "0"}</td>` : "") +
+          "</tr>"
         );
       })
       .join("");
+    const extra =
+      (scaled ? `<th>Scaled${esc(modScalingText(m.readScale, m.readOffset))}</th>` : "") +
+      (bitList ? `<th>Bit ${esc(m.readBit)}</th>` : "");
     wrap.innerHTML =
-      '<table class="reg"><thead><tr><th>Address</th><th>Raw</th><th>Hex</th><th>Value</th></tr></thead>' +
-      `<tbody>${rows}</tbody></table>`;
+      '<table class="reg"><thead><tr><th>Address</th><th>Raw</th><th>Hex</th><th>Value</th>' +
+      `${extra}</tr></thead><tbody>${rows}</tbody></table>`;
   }
 
   /* ------------------------------------------------------- modbus actions */
@@ -4319,15 +4387,30 @@ async function loadDevice(refresh) {
   async function modReadOnce(m) {
     modCapture();
     try {
-      const data = await postJson("/api/modbus/read", {
+      const registers = !(m.function === 1 || m.function === 2);
+      const body = {
         function: m.function,
         address: m.address,
         count: m.count,
         format: m.format,
         unit: m.unit,
-      });
+      };
+      if (registers && modScalable(m.format)) {
+        body.scale = String(m.scale).trim() || "1";
+        body.offset = String(m.offset).trim() || "0";
+      }
+      if (registers && modFormatWidth(m.format) === 1 && String(m.bit) !== "") body.bit = Number(m.bit);
+      const data = await postJson("/api/modbus/read", body);
       m.rows = data.rows || [];
       m.formatted = data.formatted || [];
+      // What this reply was decoded with, so the table never mixes a new
+      // format or scale with an old reply.
+      m.readFormat = data.format || m.format;
+      m.scaled = data.scaled || null;
+      m.readScale = data.scale;
+      m.readOffset = data.offset;
+      m.bits = data.bits || null;
+      m.readBit = data.bit;
       m.readMeta =
         `${data.function_name} · ${data.count} value${data.count === 1 ? "" : "s"} from ` +
         `${data.address} · unit ${data.unit} · ${data.ms} ms` +
@@ -4377,6 +4460,11 @@ async function loadDevice(refresh) {
       return;
     }
     const body = { kind: m.writeKind, address: m.writeAddress, unit: m.unit, format: m.writeFormat };
+    const scalable = !(m.writeKind === "coil" || m.writeKind === "coils") && modScalable(m.writeFormat);
+    if (scalable) {
+      body.scale = String(m.writeScale).trim() || "1";
+      body.offset = String(m.writeOffset).trim() || "0";
+    }
     if (m.writeKind === "coil") {
       body.value = /^(1|true|on)$/i.test(raw);
     } else if (m.writeKind === "coils") {
@@ -4395,13 +4483,30 @@ async function loadDevice(refresh) {
     const what = { coil: "Coil", coils: "Coils", register: "Holding register",
                    registers: "Holding registers" }[m.writeKind] || m.writeKind;
     const bits = m.writeKind === "coil" || m.writeKind === "coils";
+    // Ask the server what it would send, without sending it, so the card
+    // shows the exact registers (no masking of the value).
+    let plan;
+    try {
+      plan = await postJson("/api/modbus/write", { ...body, dry_run: true });
+    } catch (err) {
+      toast(err.message, "error");
+      return;
+    }
+    const span = plan.last_address > plan.first_address
+      ? `addresses ${plan.first_address}\u2013${plan.last_address} (${modiconRef(m.writeKind, plan.first_address)}\u2013${modiconRef(m.writeKind, plan.last_address)})`
+      : `address ${plan.first_address} (${modiconRef(m.writeKind, plan.first_address)})`;
+    const wire = bits
+      ? plan.values.map((v) => (v ? "ON" : "OFF")).join(", ")
+      : plan.hex.join(" ");
     const ok = await askConfirm("mod", {
       title: "Confirm Modbus write",
       rows: [
         ["Target", target, "mono"],
-        ["Unit", String(m.unit)],
-        [what, `address ${m.writeAddress} (${modiconRef(m.writeKind, m.writeAddress)})`],
-        ["Value", `${raw}${bits ? "" : ` · ${m.writeFormat}`}`, "strong"],
+        ["Unit", String(plan.unit)],
+        [what, span],
+        ["Value", `${raw}${bits ? "" : ` \u00b7 ${modFormatLabel(m.writeFormat)}` +
+          (scalable ? modScalingText(body.scale, body.offset) : "")}`, "strong"],
+        [`Function ${plan.function}`, wire, "mono"],
       ],
       note: "Modbus has no priority or relinquish: this changes the device immediately.",
       confirmLabel: "Write",
@@ -4411,7 +4516,9 @@ async function loadDevice(refresh) {
     const btn = $("#modWriteBtn");
     if (btn) btn.disabled = true;
     try {
-      const data = await postJson("/api/modbus/write", body);
+      // The server refuses (409) if what it would send now differs from the
+      // registers shown on the card.
+      const data = await postJson("/api/modbus/write", { ...body, expect: plan.values });
       toast(`Wrote ${data.values.join(", ")} to ${data.address} (unit ${data.unit})`, "info");
       await modRead();
       loadAudit();

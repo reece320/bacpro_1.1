@@ -160,6 +160,10 @@ E2E_IDS = [
     "UI no native dialogs",
     "LOG export starts with a byte-order mark", "LOG export lists the BACnet write",
     "LOG export lists the Modbus write with its unit",
+    "MB-SCALE confirm shows the register to be sent",
+    "MB-SCALE scaled write puts the raw register",
+    "MB-SCALE inexact value refused before any card",
+    "MB-SCALE read shows raw and scaled",
 ]
 
 

@@ -7,7 +7,9 @@ the Modbus over Serial Line Specification v1.02.
 """
 from __future__ import annotations
 
+import math
 import struct
+from decimal import Decimal, InvalidOperation, localcontext
 
 # ---------------------------------------------------------------------------
 # Function codes
@@ -486,12 +488,116 @@ def parse_value(value, fmt: str = "u16"):
     return number
 
 
-def encode_registers(value, fmt: str = "u16") -> list[int]:
+# ------------------------------------------------------------- scaling ----
+# Engineering value = raw x scale + offset.  Worked in decimal so that 219 at
+# scale 0.1 reads 21.9, not 21.900000000000002, and so that a write can be
+# checked for an exact inverse before anything is sent.
+
+def _decimal(value, what: str) -> Decimal:
+    if isinstance(value, bool):
+        raise ValueError(f"{what} cannot be true/false")
+    try:
+        number = Decimal(str(value).strip())
+    except (InvalidOperation, ValueError):
+        raise ValueError(f"{what} {value!r} is not a number") from None
+    if not number.is_finite():
+        raise ValueError(f"{what} {value!r} must be a finite number")
+    return number
+
+
+def check_scaling(fmt: str, scale=1, offset=0) -> tuple[Decimal, Decimal]:
+    """Return (scale, offset) as decimals, or raise ValueError.
+
+    A zero scale has no inverse, and hex and binary show the raw register, so
+    only the identity (1, 0) is accepted for them.
+    """
+    if fmt not in FORMATS:
+        raise ValueError(f"unknown format {fmt!r}")
+    s = _decimal(scale, "scale")
+    o = _decimal(offset, "offset")
+    if s == 0:
+        raise ValueError("scale cannot be zero")
+    if fmt in ("hex", "bin") and (s != 1 or o != 0):
+        raise ValueError("hex and binary show the raw register: scaling does not apply")
+    return s, o
+
+
+def is_identity(scale, offset) -> bool:
+    return Decimal(str(scale)) == 1 and Decimal(str(offset)) == 0
+
+
+def decimal_text(number: Decimal) -> str:
+    """'0.1', '-40', '10': never an exponent the operator did not type."""
+    return format(number, "f")
+
+
+def scale_value(raw, scale=1, offset=0):
+    """raw x scale + offset.
+
+    An integer stays an integer when scale and offset are whole numbers;
+    otherwise the result is the float nearest the exact decimal answer.
+    NaN and infinities pass through unchanged.
+    """
+    s = _decimal(scale, "scale")
+    o = _decimal(offset, "offset")
+    if isinstance(raw, float):
+        if not math.isfinite(raw):
+            return raw
+        exact = Decimal(repr(raw))
+    else:
+        exact = Decimal(int(raw))
+    with localcontext() as ctx:
+        ctx.prec = 60
+        result = exact * s + o
+    if not isinstance(raw, float) and s == s.to_integral_value() and o == o.to_integral_value():
+        return int(result)
+    return float(result)
+
+
+def unscale_value(value, fmt: str, scale=1, offset=0):
+    """The raw number to send so that the device reads back *value*.
+
+    For integer formats the inverse must be exact: a value between two steps
+    is refused, naming the two nearest values that can be sent, rather than
+    rounded to one the operator did not type.  The result is range-checked
+    like any other write.
+    """
+    s, o = check_scaling(fmt, scale, offset)
+    if s == 1 and o == 0:
+        return parse_value(value, fmt)
+    number = _decimal(value, "value")
+    with localcontext() as ctx:
+        ctx.prec = 60
+        raw = (number - o) / s
+        if fmt[0] == "f":
+            return parse_value(float(raw), fmt)
+        whole = raw.to_integral_value()
+        if raw != whole:
+            low = raw.to_integral_value(rounding="ROUND_FLOOR")
+            high = low + 1
+            near = sorted((low * s + o, high * s + o))
+            raise ValueError(
+                f"{value} is not a whole number of steps of {decimal_text(s)}"
+                + (f" from {decimal_text(o)}" if o else "")
+                + f": the nearest values that can be sent are {decimal_text(near[0])}"
+                f" and {decimal_text(near[1])}")
+    return parse_value(int(whole), fmt)
+
+
+def extract_bits(registers, bit) -> list[bool]:
+    """Bit *bit* of each 16-bit register; bit 0 is the least significant."""
+    if isinstance(bit, bool) or not isinstance(bit, int) or not 0 <= bit <= 15:
+        raise ValueError(f"bit must be 0-15, not {bit!r}")
+    return [bool((int(r) >> bit) & 1) for r in registers]
+
+
+def encode_registers(value, fmt: str = "u16", scale=1, offset=0) -> list[int]:
     """Turn one Python value into the 16-bit registers needed to hold it.
 
+    *value* is in engineering units when a scale or offset is given.
     Raises ValueError when the value does not fit the format.
     """
-    number = parse_value(value, fmt)
+    number = unscale_value(value, fmt, scale, offset)
     if fmt in ("u16", "hex", "bin"):
         return [number]
     if fmt == "i16":

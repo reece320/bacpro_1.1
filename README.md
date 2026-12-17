@@ -1311,11 +1311,21 @@ value takes two registers and a 64-bit one four; the rows after the first are ma
 continuation, so a float spread across 40001/40002 reads as one number. 64-bit integers are
 sent to the server as typed, so no digits are lost.
 
+**Scale** and **Offset** add a *Scaled* column beside the decoded value: raw × scale +
+offset, worked in decimal so that 219 at scale 0.1 reads 21.9 (not 21.900000000000002).
+They apply to the number formats, not to hex or binary, and a scale of 0 is refused.
+**Bit** (16-bit formats only) adds a column with one bit of each register, 0 or 1; bit 0
+is the least significant bit. Picking a bit is read-only: bacpro does not write single
+bits of a register.
+
 ### Writing
 
 Write a single register (06), a block of registers (16), a single coil (05), or a block of
 coils (15). Values are entered in the same format as the viewer, so typing `21.5` with
-*float* selected writes the correct two words. Every write is echoed in the **Command** log
+*float* selected writes the correct two words. With a **Scale** or **Offset** the value is
+in engineering units and the register gets (value − offset) ÷ scale. For an integer format
+that must come out as a whole number: `21.95` at scale 0.1 is refused, naming the nearest
+values that can be sent (21.9 and 22.0), rather than rounded to one you did not type. Every write is echoed in the **Command** log
 with the target, address, value and result, and Modbus exceptions are surfaced in plain
 English (*illegal data value*, *server device failure*, and so on) rather than as a timeout.
 
@@ -1324,7 +1334,9 @@ plain message if it does not fit: unit 1–247 (unit 0, broadcast, is refused be
 device can confirm it), address 0–65535 with the whole block inside the address space,
 each value inside its data type (no wrapping: 70000 is not a u16), at most 123 registers or
 1968 coils. Every write asks for confirmation naming the target, unit, address (with its
-Modicon reference) and value; it is sent once and never retried behind your back, and the
+Modicon reference) and value, and showing the function code and the exact registers (in
+hex) or coil states that will go on the wire. If anything changes between the card and the
+send, the server refuses the write and nothing is sent. A write is sent once and never retried behind your back, and the
 slave's echo is checked against the request. Replies are matched to requests by MBAP
 transaction id, and a dropped TCP connection is reopened on the next request.
 
@@ -1591,8 +1603,8 @@ unaffected; a web page open in the same browser cannot drive a scan or a write.
 | POST | `/api/modbus/connect` \| `/disconnect` | Open / close a Modbus link |
 | GET | `/api/modbus/status` | Connection + simulator state |
 | POST | `/api/modbus/scan` | Scan a range of unit IDs |
-| POST | `/api/modbus/read` | Read registers or coils |
-| POST | `/api/modbus/write` | Write registers or coils |
+| POST | `/api/modbus/read` | Read registers or coils. Optional `format`, `scale`, `offset` (adds `scaled`) and `bit` 0–15 for 16-bit formats (adds `bits`) |
+| POST | `/api/modbus/write` | Write registers or coils. Optional `scale`/`offset` (value in engineering units, exact inverse or 400); `dry_run: true` returns the function code and registers without sending; `expect` (the registers from the dry run) makes the server refuse with 409 if what it would send differs |
 | POST | `/api/modbus/sim/start` \| `/stop` \| `/status` \| `/registers` | Built-in slave simulator |
 
 ---
