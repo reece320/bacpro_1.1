@@ -2033,6 +2033,29 @@ async function loadDevice(refresh) {
   // A row the last poll did not read keeps its last value, marked (server
   // read_live_batch ``stale``): never shown as if it were live.
   const STALE_TITLE = "Not read in the last poll: this is the last value read";
+  const ANALOG = new Set([0, 1, 2]);
+
+  /* An analog value with the operator's "Decimal places", everywhere it is
+   * shown (table, drawer, alarms, CSV, the value after a write).  A non-zero
+   * value those places would round to zero keeps two significant digits, so
+   * 0.004 is never shown as 0.0.  Null for anything that is not a finite
+   * number (the server's display text then names it: NaN, +Inf, -Inf). */
+  function analogText(value) {
+    if (typeof value !== "number" || !Number.isFinite(value)) return null;
+    const places = Math.max(0, Math.min(4, Number(cfg("disp_decimals")) || 0));
+    const fixed = value.toFixed(places);
+    if (value !== 0 && Number(fixed) === 0) return String(Number(value.toPrecision(2)));
+    return fixed;
+  }
+
+  /* The present value as the table shows it. */
+  function valueText(o) {
+    if (ANALOG.has(o.type)) {
+      const text = analogText(o.present_value);
+      if (text !== null) return text;
+    }
+    return o.present_value_display;
+  }
   const staleCount = (objects) =>
     (objects || []).filter((o) => o.type !== 8 && o.stale).length;
 
@@ -2058,9 +2081,9 @@ async function loadDevice(refresh) {
         ? `<div class="point-desc">${esc(o.description)}</div>` : "") +
       "</td>" +
       (o.stale
-        ? `<td class="pv stale" title="${esc(STALE_TITLE)}">${esc(o.present_value_display)}` +
+        ? `<td class="pv stale" title="${esc(STALE_TITLE)}">${esc(valueText(o))}` +
           '<span class="stale-tag">last</span></td>'
-        : `<td class="pv">${esc(o.present_value_display)}</td>`) +
+        : `<td class="pv">${esc(valueText(o))}</td>`) +
       `<td class="units">${esc(cfg("disp_units") ? (o.units || "") : "")}</td>` +
       `<td class="spark-cell col-trend">${sparkline(o)}</td>` +
       `<td><span class="status-badge ${statusClass(o.status)}">${esc(o.status)}</span></td>` +
@@ -2719,7 +2742,7 @@ async function loadDevice(refresh) {
         const note = el("div", "muted");
         note.id = "prioNote";
         note.style.cssText = "font-size:10.5px;margin-top:6px";
-        note.textContent = `Currently driven from priority ${activeSlot + 1}.`;
+        note.textContent = prioNoteText(o, activeSlot);
         prio.appendChild(note);
       }
       body.appendChild(prio);
@@ -2779,29 +2802,32 @@ async function loadDevice(refresh) {
       if (note) {
         const slot = values.findIndex((v) => v !== null && v !== undefined);
         note.hidden = slot < 0;
-        if (slot >= 0) note.textContent = `Currently driven from priority ${slot + 1}.`;
+        if (slot >= 0) note.textContent = prioNoteText(o, slot);
       }
     }
   }
 
-  /* The control value of a commandable point is the value at the lowest
-   * occupied priority slot -- priority 1 beats priority 16.  The controller
-   * normally computes this into present-value, but showing the driving slot
-   * explicitly means the drawer can never disagree with the priority array
-   * underneath it. */
+  /* The drawer's main value is Present_Value as the device reports it.  It
+   * used to be the value in the highest occupied priority slot, which is what
+   * the point is commanded to, not what it is: a point in hand at the panel
+   * (Overridden), or one the device clamps, showed a value the device did not
+   * have.  The priority table and its note show the command. */
   function controlDisplay(o) {
-    if (state.priority && COMMANDABLE.has(o.type)) {
-      const slot = state.priority.findIndex((v) => v !== null && v !== undefined);
-      if (slot >= 0) {
-        return { text: formatPriorityValue(state.priority[slot], o), slot };
-      }
-    }
     const texts = binaryTexts(o);
     if ((o.type === 3 || o.type === 4 || o.type === 5) && typeof o.present_value === "number" &&
         (texts.active || texts.inactive)) {
       return { text: binaryLabel(o, o.present_value), slot: -1 };
     }
-    return { text: o.present_value_display, slot: -1 };
+    return { text: valueText(o), slot: -1 };
+  }
+
+  function prioNoteText(o, slot) {
+    const flags = Array.isArray(o.status_flags) ? o.status_flags : [];
+    if (flags[2]) {
+      return `Priority ${slot + 1} is the highest command, but the device reports the ` +
+        "point overridden: its present value does not follow the priority array.";
+    }
+    return `Currently driven from priority ${slot + 1}.`;
   }
 
   function formatPriorityValue(value, o) {
@@ -3226,14 +3252,17 @@ async function loadDevice(refresh) {
     }
   }
 
+  /* The display text for a value the write reply carried, as the server
+   * would format it on the next poll (multi-state outputs included: they
+   * showed the bare number until then). */
   function formatDisplay(o, value) {
     if (value === null || value === undefined) return "—";
     if (o.type === 3 || o.type === 4 || o.type === 5) return value ? "On" : "Off";
-    if (o.type === 19 && o.state_text && o.state_text[value - 1]) return o.state_text[value - 1];
-    if (o.type === 0 || o.type === 1 || o.type === 2) {
-      if (typeof value !== "number") return String(value);
-      const places = Math.max(0, Math.min(4, Number(cfg("disp_decimals")) || 0));
-      return value.toFixed(places);
+    if ((o.type === 13 || o.type === 14 || o.type === 19) && o.state_text &&
+        o.state_text[value - 1]) return o.state_text[value - 1];
+    if (ANALOG.has(o.type)) {
+      const text = analogText(value);
+      return text === null ? String(value) : text;
     }
     return String(value);
   }
@@ -3292,7 +3321,7 @@ async function loadDevice(refresh) {
         `<div><div class="audit-main"><b>${esc(alarm.name)}</b> \u00b7 ` +
         `${esc(alarm.type_name)} ${esc(alarm.instance)}</div>` +
         `<div class="audit-sub">${esc(alarm.description || "No description")} \u00b7 ` +
-        `present value ${esc(alarm.present_value_display)}</div></div>` +
+        `present value ${esc(valueText(alarm))}</div></div>` +
         `<span class="status-badge ${statusClass(alarm.status)}">${esc(alarm.status)}</span>`;
       row.addEventListener("click", () => {
         setView("devices");
@@ -5216,7 +5245,7 @@ async function loadDevice(refresh) {
         objects: table.rows.map((o) => ({
           type: o.type, type_name: o.type_name, instance: o.instance,
           name: o.name, description: o.description || "",
-          present_value: o.present_value, display: o.present_value_display,
+          present_value: o.present_value, display: valueText(o),
           units: o.units || "", status: o.status,
         })),
       };
@@ -5237,7 +5266,7 @@ async function loadDevice(refresh) {
         o.instance,
         o.name,
         o.description || "",
-        o.present_value_display,
+        valueText(o),
         o.units || "",
         o.status,
       ]);
