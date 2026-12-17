@@ -940,8 +940,11 @@ class BacnetClient:
             except socket.timeout:
                 continue
             except OSError:
-                # A rebind closes the old socket under us; keep serving the new one.
-                if not self._running:
+                # A re-bind closed this socket; its replacement has a reader of
+                # its own.  Retrying a closed socket kept this thread alive for
+                # the life of the process, waking 50 times a second, and made
+                # the re-bind wait a full second for it.
+                if not self._running or sock.fileno() == -1:
                     break
                 time.sleep(0.02)
                 continue
