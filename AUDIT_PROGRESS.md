@@ -480,6 +480,8 @@ timing item. Collisions in the plain runs were between bacnet-stack nodes.
 | Linux 49966635338 | 5712ced | pass |
 | Windows 49966632879 | 5712ced | 824 passed, 2 skipped, 1 failed: test_offline_poll_load, 19 requests from 2 sockets, four groups at once (coarse Windows clock; fixed afff081) |
 | Linux 49977046758, Windows 49977044107 | 42a4c45 | pass |
+| Linux 50012795673 | 7334503 | pass |
+| Windows 50012799885 | 7334503 | pytest 1030/1, 2 skipped: the port test's 127.0.0.1 probe (Windows allows a specific bind under a wildcard; fixed 77247e6); every legacy script passed |
 
 ### Section 5 builds and fixes found on the way (17 Dec 2026, later)
 
@@ -517,6 +519,44 @@ timing item. Collisions in the plain runs were between bacnet-stack nodes.
   RTS changes and writes: a release between every two frames. Stricter:
   with the release removed it fails at the first frame.
 
+### Section 5 value editors, and safety fixes found on the way (17 Dec 2026, later)
+
+* `13bb4e2` **safety**: Integer, Large Analog and Positive Integer Values
+  without a priority array were written "at P8" and recorded as held; such
+  a write replaces the value for good. They now need the direct-write
+  confirmation, as AV/BV/MSV do, and relinquish is refused.
+* `bf743d1` **safety/accuracy**: Integer and Positive Integer Value writes
+  are exact (never parsed through a float) and limited to 32 bits.
+  bacpypes3 0.2.0 encodes an Integer outside signed 32 bits wrongly (2**40
+  goes out as 0), so a controller may not hold a wider value as sent.
+* `334c237` **Section 5: editors for types 45, 46, 48**: walked by default
+  (SETTINGS_VERSION 3 migration: the old default list gains them, any other
+  list is left alone; Positive Integer Value could not be enabled at all
+  before), exact display, whole-number editors, refusals before the
+  confirmation, own badges (IV, LAV, PIV), Large Analog Value under the
+  Analog chip, Settings labels. bacpypes3 device: the console's writes
+  arrive exactly. CONFORMANCE OBJ-6 Pass.
+* `2ae7874` **safety**: a failed Modbus write now says whether the device
+  may have applied it (sent and not confirmed, or exception 4, 5, 11 or an
+  unknown code) or that nothing was written (never reached the wire, or
+  exception 1, 2, 3, 6, 10), and every failed write is in the command log.
+  pymodbus behind a reply-dropping proxy holds the value after the "may
+  have applied" message. CONFORMANCE MB-19.
+* `a36a9be` **security**: the Modbus simulator only listens on loopback;
+  the API took any bind address (0.0.0.0 really listened everywhere).
+* `d1d3b7a` the MS/TP transport refuses a Max_Master below its MAC or above
+  127 instead of silently changing which stations it polls.
+* `5f7279d` a JSON body that is not an object is refused with 400 on every
+  /api/ route (it crashed many handlers with a 500, and handlers that never
+  read their body acted on it).
+* `b4892e2` **safety**: an MS/TP address outside 0-254 is refused at every
+  layer. build_frame masked the destination: a write to "mstp:258" changed
+  the controller at MAC 2 (60.15 -> 77.0) and reported "No reply from MAC
+  258". A typed IP port outside 1-65535 is refused too.
+* `77247e6` test fix: the port test probed 127.0.0.1 while the receiver
+  binds the wildcard; Windows allows that more specific bind, so the test
+  said "nothing holds the port" on Windows CI (run 50012799885).
+
 ## Findings not yet fixed
 
 * Every attempt of a read walks the source ladder: one datagram per source
@@ -525,8 +565,6 @@ timing item. Collisions in the plain runs were between bacnet-stack nodes.
   6 or more per attempt to a controller that does not answer, and a
   socket on an unrelated adapter can never get the reply. Settle with the
   3c `_send_plan` question (Phase 1b).
-* Modbus write timeouts do not say the write may have been applied (a
-  BACnet write that loses its reply does).
 * The Modbus RTU sweep costs about 0.35 s per absent unit (247 units: 86 s);
   Phase 4 sweep target is 3 s for TCP.
 * The RTU line finder's pymodbus check is limited to what pymodbus's serial
@@ -549,8 +587,6 @@ timing item. Collisions in the plain runs were between bacnet-stack nodes.
   unused `struct`, constants.py re-exports; 24 ESLint unused-var warnings.
 * test_points takes 24.9 s, was 15.4 s: check that the new tests account
   for all of it (Phase 4 baseline).
-* Modbus write failures are not recorded in the command log (only
-  successes are).
 * Tests that call /api/status on Windows add a real firewall rule for the
   test machine's python.exe.
 * A context-tagged primitive inside a constructed value comes back as raw
@@ -564,23 +600,29 @@ timing item. Collisions in the plain runs were between bacnet-stack nodes.
   guard cannot see. Its sockets are bound to loopback in the tests, so the
   risk is low; noted for SITE_TEST / CI.
 
-* MstpTransport clamps max_master up to its own MAC instead of refusing;
-  only the API refuses. Make the transport refuse too.
 * Clause citations carried in from the branches are not verified: J.5.2.3,
   20.1.2.x, 20.1.6 (test_mstp_rpm_reject, probably wrong), "Annex G" CRC
   vectors (bacnet-stack test/bacnet/datalink/crc attributes them to
   "Annex G 2.0"). Sweep in Phase 2; mark "clause not verified".
-* /api/modbus/sim/start accepts any bind host from the request.
 * pyflakes: server.py unused `started`; the `serial` availability import;
   simulator.py ANALOG_TYPES unused.
-* POST /api/settings with a JSON body that is not an object (a list, a
-  number) is a 500, not a 400 (settings.update(**body)). Phase 6.
-* A port typed in an address (`10.0.0.5:99999`) is not range-checked by
-  parse_address; the send fails later with an OS error. Phase 6.
 * README "how a read finds its route" (the ladder) says "direct on 47808";
   with a port set in Settings that rung uses the set port. Phase 7 rewrite.
 * TEST_REPORT.md still records BN-07 as a fixed port: it is the v1.9
   baseline report and is left as it was.
+* The "other" object badge (#6b7d8f) is 4.24:1 against its white 10 px
+  text, under WCAG AA's 4.5:1 (Phase 5). The new IV/LAV/PIV badges are
+  6.1:1 or better.
+* Windows lets another program bind a specific address on the BACnet port
+  while bacpro's receiver holds the wildcard (no SO_EXCLUSIVEADDRUSE), and
+  take some unicast replies. Consider SO_EXCLUSIVEADDRUSE on Windows; it
+  can only be tested on Windows CI (Phase 6).
+* The command log shows a write that may have applied as "failed" (BACnet
+  and Modbus alike; the error text says it may have applied). An
+  "unconfirmed" outcome would be more exact (Phase 5 proposal).
+* tests/test_interop_mstp_stack.py at 9600 baud failed once while three
+  heavy runs shared the machine (soak, a full suite, the MS/TP suites); it
+  passed 5 times alone. Watch for it; capture the detail if it recurs.
 
 ## In progress
 
@@ -599,10 +641,11 @@ timing item. Collisions in the plain runs were between bacnet-stack nodes.
 * Section 5 Modbus types are done: BADC/DCBA, 64-bit types, scaling, bit
   extraction, and a write confirmation showing the registers
   (ad726ee..ae6f198).
-* Section 5 BACnet UDP port is done (1fb3558). Section 5 value editors
-  (Integer, Positive Integer, Large Analog): the direct-write guard and the
-  32-bit exact writes are committed locally; the point list, the editors
-  and the settings migration are being tested.
+* Section 5 builds are all done: Modbus types (ad726ee..ae6f198), the
+  BACnet UDP port (1fb3558), the value editors (13bb4e2..334c237).
+* Phase 6 is under way: the safety, security and robustness findings above
+  are fixed (2ae7874..77247e6). Still open: the Windows firewall test rule,
+  SO_EXCLUSIVEADDRUSE, named skips, exe and installer smoke test.
 
 ## Next
 
@@ -610,16 +653,13 @@ timing item. Collisions in the plain runs were between bacnet-stack nodes.
   it is cheap): BVLC Forwarded-NPDU and foreign-device renewal against a
   bacpypes3 BBMD; Tframe_abort and the 501-octet limit with frames built by
   the test; Modbus gateway exceptions 10/11 against pymodbus.
-* Section 5 remaining build (not Phase 5, so not held by the checkpoint):
-  editors for Integer, Positive Integer and Large Analog values (types 45,
-  48, 46); in progress, see above.
 * Phase 4 after the soak: rerun the full matrix on base and head with the
   updated bench.py (quiet machine) and refresh BENCH.md.
 * tests that use `pytest.importorskip` for bacpypes3/pymodbus skip instead
   of failing under BACPRO_REQUIRE_ORACLES; route them through
   testenv.pytest_skip (Phase 6).
 * Windows CI shows "2 skipped" in pytest and test_rs485_pty "0 passed"
-  (pty-only legacy script); test_adapters 81 vs 85 on Linux. Name each skip
+  (pty-only legacy script); test_adapters 81 vs 85 and test_scale 19 vs 20 on Linux. Name each skip
   and decide (Phase 6).
 * test_discovery reports 177 checks in the local namespace and on some
   Windows runs, 180 on Linux CI: the three adapter-switch checks run only
