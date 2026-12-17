@@ -48,7 +48,13 @@ def set_port(server, api):
     assert server.ip_client.port == 47808
 
 
-def _bind_fails(port, host="127.0.0.1"):
+def _bind_fails(port, host="0.0.0.0"):
+    """Whether *port* is held, probed on the address the receiver binds.
+
+    The receiver binds the wildcard.  Linux refuses a bind to 127.0.0.1 on a
+    port the wildcard holds, but Windows allows the more specific bind
+    unless the holder set SO_EXCLUSIVEADDRUSE, so a 127.0.0.1 probe said
+    "free" there for a port that was in use."""
     probe = socket.socket(socket.AF_INET, socket.SOCK_DGRAM)
     try:
         probe.bind((host, port))
