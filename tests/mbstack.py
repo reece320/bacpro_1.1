@@ -165,9 +165,13 @@ class SocketLine:
     itself (pymodbus' serial server on a ``socket://`` port does).  ``log``
     is kept as in :class:`PtyPair`."""
 
-    def __init__(self, upstream=None):
+    def __init__(self, upstream=None, chunk: int = 0, delay: float = 0.0):
         import socket
         self.upstream = upstream
+        # chunk > 0: pass the bytes on in pieces of this size, ``delay``
+        # seconds apart, as a USB serial converter hands them over.
+        self.chunk = chunk
+        self.delay = delay
         self.listener = socket.socket(socket.AF_INET, socket.SOCK_STREAM)
         self.listener.bind(("127.0.0.1", 0))
         self.listener.listen(4)
@@ -219,11 +223,96 @@ class SocketLine:
                     if not data:
                         return
                     self.log.append((time.monotonic(), side[sock], data))
+                    pieces = ([data[i:i + self.chunk] for i in range(0, len(data), self.chunk)]
+                              if self.chunk else [data])
                     try:
-                        peer[sock].sendall(data)
+                        for n, piece in enumerate(pieces):
+                            if n and self.delay:
+                                time.sleep(self.delay)
+                            peer[sock].sendall(piece)
                     except OSError:
                         return
         threading.Thread(target=pump, name="socket-line-pump", daemon=True).start()
+
+    def close(self):
+        self._running = False
+        for sock in self._socks + [self.listener]:
+            try:
+                sock.close()
+            except OSError:
+                pass
+
+
+class SplitRelay:
+    """A loopback TCP relay to ``upstream`` that delivers each chunk the
+    server sends in pieces: ``chunk`` octets at a time, ``delay`` seconds
+    apart, or split once after ``split_at`` octets with ``pause`` seconds
+    between the halves.  Each piece goes out as its own TCP segment
+    (TCP_NODELAY), so the client sees a Modbus/TCP reply arrive split."""
+
+    def __init__(self, upstream, chunk: int = 0, delay: float = 0.0,
+                 split_at: int = 0, pause: float = 0.0):
+        import socket
+        self.upstream = upstream
+        self.chunk, self.delay = chunk, delay
+        self.split_at, self.pause = split_at, pause
+        self.listener = socket.socket(socket.AF_INET, socket.SOCK_STREAM)
+        self.listener.bind(("127.0.0.1", 0))
+        self.listener.listen(4)
+        self.port = self.listener.getsockname()[1]
+        self.segments_to_client = 0
+        self._socks = []
+        self._running = True
+        threading.Thread(target=self._accept, name="split-relay", daemon=True).start()
+
+    def _pieces(self, data):
+        if self.split_at and len(data) > self.split_at:
+            return [data[:self.split_at], data[self.split_at:]], self.pause
+        if self.chunk:
+            return [data[i:i + self.chunk] for i in range(0, len(data), self.chunk)], self.delay
+        return [data], 0.0
+
+    def _accept(self):
+        import socket
+        self.listener.settimeout(0.1)
+        while self._running:
+            try:
+                front, _addr = self.listener.accept()
+            except socket.timeout:
+                continue
+            except OSError:
+                return
+            back = socket.create_connection(self.upstream, timeout=5)
+            for sock in (front, back):
+                sock.setsockopt(socket.IPPROTO_TCP, socket.TCP_NODELAY, 1)
+            self._socks += [front, back]
+            threading.Thread(target=self._pump, args=(front, back), daemon=True).start()
+
+    def _pump(self, front, back):
+        while self._running:
+            try:
+                ready, _, _ = select.select([front, back], [], [], 0.05)
+            except (OSError, ValueError):
+                return
+            for sock in ready:
+                try:
+                    data = sock.recv(4096)
+                except OSError:
+                    data = b""
+                if not data:
+                    return
+                try:
+                    if sock is front:
+                        back.sendall(data)
+                        continue
+                    pieces, gap = self._pieces(data)
+                    for n, piece in enumerate(pieces):
+                        if n and gap:
+                            time.sleep(gap)
+                        front.sendall(piece)
+                        self.segments_to_client += 1
+                except OSError:
+                    return
 
     def close(self):
         self._running = False
