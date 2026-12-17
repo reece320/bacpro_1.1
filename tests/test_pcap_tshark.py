@@ -65,6 +65,18 @@ def _requests(rows, service):
             and _f(r, "bacapp.confirmed_service") == [str(service)]]
 
 
+def _single_register_value(row):
+    """The value of an FC 6 request as tshark shows it.  Wireshark 4.2 gives
+    the raw octets (modbus.data "10:e1"); 4.6 decodes the register
+    (modbus.regval_uint16).  Either way it must be the value bacpro wrote."""
+    values = [int(v) for v in _f(row, "modbus.regval_uint16")]
+    for data in _f(row, "modbus.data"):
+        octets = bytes.fromhex(data.replace(":", ""))
+        if len(octets) == 2:
+            values.append(int.from_bytes(octets, "big"))
+    return values
+
+
 def _answered(rows, request, kinds=("2", "3")):
     """The response rows (SimpleACK 2 / ComplexACK 3) carrying the request's invoke ID."""
     invoke = _f(request, "bacapp.invoke_id")
@@ -298,8 +310,7 @@ def test_modbus_tcp_exchange_dissects_cleanly(tmpdir_path):
     assert len(replies) == len(requests)
     by_code = dict(zip(codes, requests))
     assert _f(by_code["6"], "modbus.reference_num") == ["20"]
-    # tshark shows the FC 6 value as raw data octets: 4321 = 0x10E1.
-    assert _f(by_code["6"], "modbus.data") == ["10:e1"]
+    assert _single_register_value(by_code["6"]) == [4321]
     assert _f(by_code["16"], "modbus.regval_uint16") == ["1", "2", "65535"]
     exception = [r for r in replies if _f(r, "modbus.exception_code")]
     assert len(exception) == 1 and _f(exception[0], "modbus.exception_code") == ["2"]
@@ -353,7 +364,7 @@ def test_modbus_rtu_exchange_dissects_cleanly(kind, tmpdir_path):
     codes = [_f(r, "modbus.func_code")[0] for r in requests]
     assert codes == ["3", "1", "6", "16", "5", "3"], codes
     assert _f(requests[2], "modbus.reference_num") == ["5"]
-    assert _f(requests[2], "modbus.data") == ["04:d2"]                  # 1234
+    assert _single_register_value(requests[2]) == [1234]
     assert _f(requests[3], "modbus.regval_uint16") == ["11", "12", "13"]
     replies = [r for r in rows if _f(r, "udp.srcport") == ["40002"]]
     assert [_f(r, "modbus.exception_code") for r in replies][-1] == ["2"]
