@@ -1,12 +1,20 @@
-"""Integer, Large Analog and Positive Integer Value objects (45, 46, 48) and
-their optional priority array.
+"""Integer, Large Analog and Positive Integer Value objects (45, 46, 48).
 
 Safety, as 4dfb8a0 for AV/BV/MSV: the priority array is optional on these
 types too.  A write "at P8" to one without it replaces the value for good, so
 it needs the direct-write confirmation, and relinquish is refused.  Before,
 the write went out and bacpro recorded slot 8 as held.
 
-Independent evidence: a bacpypes3 device holds the objects.
+Writes: a whole number is sent exactly (text is never parsed through a
+float); "1.5" for an integer and "-1" for a positive integer are refused
+before anything is sent, and so is a write outside 32 bits (signed for
+Integer Value, unsigned for Positive Integer Value).  bacpypes3 0.2.0, a
+widely used stack, encodes an Integer outside signed 32 bits wrongly (2**40
+goes out as 0), so a controller may not hold a wider value as sent.  A Large
+Analog Value is a Double: 0.1 goes out as the Double 0.1.
+
+Independent evidence: a bacpypes3 device holds the objects; the encodings
+are compared with bacpypes3's own encoder.
 """
 import os
 import sys
@@ -91,6 +99,44 @@ def _point(dev, obj_type, name):
             "device_instance": INST, "point_name": name, "device_name": "B3-Values"}
 
 
+# ------------------------------------------------------------- encoding
+@pytest.mark.parametrize("obj_type,value,why", [
+    (45, "1.5", "whole number"), (45, "1e3", "whole number"), (45, True, "whole number"),
+    (45, "", "whole number"), (45, "abc", "whole number"),
+    (45, str(-2 ** 31 - 1), "-2147483648"), (45, str(2 ** 31), "2147483647"),
+    (48, "-1", "negative"), (48, str(2 ** 32), "4294967295"), (48, str(BIG), "4294967295"),
+    (48, "2.5", "whole number"),
+    (46, "nan", "finite"), (46, "inf", "finite"), (46, "x", "number"), (46, True, "number"),
+])
+def test_values_that_must_not_be_written_are_refused(obj_type, value, why):
+    from bacnet.encoding import encode_write_value, write_value_problem
+    problem = write_value_problem(obj_type, value)
+    assert problem and why in problem, (obj_type, value, problem)
+    with pytest.raises(ValueError):
+        encode_write_value(obj_type, value)
+
+
+@pytest.mark.parametrize("obj_type,value,b3", [
+    (45, "-12", ("Integer", -12)),
+    (45, "5.0", ("Integer", 5)),
+    (45, str(-2 ** 31), ("Integer", -2 ** 31)),
+    (45, str(2 ** 31 - 1), ("Integer", 2 ** 31 - 1)),
+    (45, 7, ("Integer", 7)),
+    (48, str(2 ** 32 - 1), ("Unsigned", 2 ** 32 - 1)),
+    (48, "0", ("Unsigned", 0)),
+    (46, "0.1", ("Double", 0.1)),
+    (46, 123456789.125, ("Double", 123456789.125)),
+    (46, "-1e300", ("Double", -1e300)),
+])
+def test_the_encoding_matches_bacpypes3(obj_type, value, b3):
+    _need_b3()
+    from bacpypes3 import primitivedata
+    from bacnet.encoding import encode_write_value
+    cls, number = getattr(primitivedata, b3[0]), b3[1]
+    expect = b"\x3e" + bytes(cls(number).encode().encode().pduData) + b"\x3f"
+    assert encode_write_value(obj_type, value) == expect
+
+
 # ------------------------------------------------------- against a device
 def test_the_priority_array_decides_commandable_or_direct(api_dev, dev):
     def prio(t):
@@ -126,3 +172,59 @@ def test_a_value_object_without_a_priority_array_needs_the_direct_write_confirma
         server.ip_client.write_property = real
     assert not sent
     assert int(dev.attr("positive-integer-value,1", "presentValue")) == before
+
+
+def test_an_integer_value_write_lands_in_the_slot_and_relinquishes(api_dev, dev):
+    target = _point(dev, 45, "Run Hours Offset")
+    res = api_dev.post("/api/write", json=dict(target, value="-40", priority=8))
+    assert res.status_code == 200, res.get_json()
+    pa = dev.attr("integer-value,1", "priorityArray")
+    assert int(pa[7].integer) == -40
+    assert int(dev.attr("integer-value,1", "presentValue")) == -40
+    res = api_dev.post("/api/write", json=dict(target, relinquish=True, priority=8))
+    assert res.status_code == 200, res.get_json()
+    assert int(dev.attr("integer-value,1", "presentValue")) == -12
+
+
+def test_a_positive_integer_value_write_is_direct_and_exact(api_dev, dev):
+    target = _point(dev, 48, "Pulse Count")
+    value = 2 ** 32 - 1
+    res = api_dev.post("/api/write", json=dict(target, value=str(value),
+                                               confirm_no_priority_array=True))
+    assert res.status_code == 200, res.get_json()
+    assert int(dev.attr("positive-integer-value,1", "presentValue")) == value
+    assert res.get_json()["present_value"] == value
+    dev.set_attr("positive-integer-value,1", "presentValue", BIG)
+
+
+def test_a_large_analog_value_write_is_a_double(api_dev, dev):
+    target = _point(dev, 46, "Energy Total")
+    res = api_dev.post("/api/write", json=dict(target, value="0.1", priority=8))
+    assert res.status_code == 200, res.get_json()
+    assert float(dev.attr("large-analog-value,1", "presentValue")) == 0.1
+    res = api_dev.post("/api/write", json=dict(target, relinquish=True, priority=8))
+    assert res.status_code == 200, res.get_json()
+    assert float(dev.attr("large-analog-value,1", "presentValue")) == 123456789.125
+
+
+@pytest.mark.parametrize("obj_type,value", [(45, "1.5"), (48, "-1"), (46, "nan"),
+                                             (48, str(2 ** 32)), (45, str(2 ** 31))])
+def test_a_refused_value_sends_nothing(server, api_dev, dev, obj_type, value):
+    names = {45: "integer-value,1", 46: "large-analog-value,1", 48: "positive-integer-value,1"}
+    before = dev.attr(names[obj_type], "presentValue")
+    sent = []
+    real = server.ip_client.write_property
+
+    def spy(*args, **kwargs):
+        sent.append(args)
+        return real(*args, **kwargs)
+    server.ip_client.write_property = spy
+    try:
+        res = api_dev.post("/api/write", json=dict(_point(dev, obj_type, "x"), value=value,
+                                                    priority=8,
+                                                    confirm_no_priority_array=True))
+    finally:
+        server.ip_client.write_property = real
+    assert res.status_code == 400, res.get_json()
+    assert not sent
+    assert dev.attr(names[obj_type], "presentValue") == before

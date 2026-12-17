@@ -23,6 +23,7 @@ Two rules matter and are easy to get wrong:
 """
 from __future__ import annotations
 
+import re
 import struct
 
 # ---------------------------------------------------------------------------
@@ -556,6 +557,34 @@ BINARY_TRUE = ("1", "true", "on", "active")
 BINARY_FALSE = ("0", "false", "off", "inactive")
 REAL_MAX = 3.4028234663852886e38          # largest finite IEEE-754 single
 
+# What bacpro writes to an Integer Value (45) or Positive Integer Value (48).
+# The application encoding itself has no fixed width, but bacpypes3 0.2.0, a
+# widely used stack, encodes an Integer outside signed 32 bits wrongly (2**40
+# goes out as 0), and many controllers hold these values in 32 bits.  A wider
+# value might not be stored as sent, so it is refused before anything is
+# sent.  Reads of any width are shown as the device sends them.
+INTEGER_WRITE_RANGE = (-2 ** 31, 2 ** 31 - 1)
+UNSIGNED_WRITE_RANGE = (0, 2 ** 32 - 1)
+_WHOLE = re.compile(r"\s*([+-]?\d+)(?:\.0*)?\s*")
+
+
+def whole_number(value):
+    """*value* as an int, or None when it is not a whole number.
+
+    Exact: text is parsed as text, never through a float, so a large count
+    keeps every digit.  "5" and "5.0" are 5; "1.5", "1e3" and True are not
+    whole numbers."""
+    if isinstance(value, bool):
+        return None
+    if isinstance(value, int):
+        return value
+    if isinstance(value, float):
+        return int(value) if value.is_integer() else None
+    if isinstance(value, str):
+        match = _WHOLE.fullmatch(value)
+        return int(match.group(1)) if match else None
+    return None
+
 
 def write_value_problem(obj_type: int, value, state_text=None):
     """Why *value* must not be written as this object's Present_Value, or None.
@@ -606,16 +635,16 @@ def write_value_problem(obj_type: int, value, state_text=None):
             return f"state {int(number)} is beyond the {len(state_text)} states of this point"
         return None
     if obj_type in (45, 48):                           # INTEGER / Unsigned
-        if isinstance(value, bool):
-            return "integer values must be a whole number"
-        try:
-            number = float(str(value).strip()) if isinstance(value, str) else float(value)
-        except (TypeError, ValueError):
+        number = whole_number(value)
+        if number is None:
             return f"integer values must be a whole number, got {value!r}"
-        if not math.isfinite(number) or number != int(number):
-            return "integer values must be a whole number"
         if obj_type == 48 and number < 0:
             return "positive integer values cannot be negative"
+        low, high = INTEGER_WRITE_RANGE if obj_type == 45 else UNSIGNED_WRITE_RANGE
+        if not low <= number <= high:
+            name = "Integer Value" if obj_type == 45 else "Positive Integer Value"
+            return (f"{name} writes are limited to {low}..{high} (32 bits): a "
+                    "controller may not hold a wider value as sent")
         return None
     return None
 
@@ -646,11 +675,11 @@ def encode_write_value(obj_type: int, value, state_text=None) -> bytes:
     elif obj_type in (24, 54):                       # pulse converter, lighting output
         body = enc_real(float(value))
     elif obj_type == 45:                             # integer value: INTEGER
-        body = enc_signed(int(value))
+        body = enc_signed(whole_number(value))
     elif obj_type == 46:                             # large analog value: Double
         body = enc_double(float(value))
     elif obj_type == 48:                             # positive integer value
-        body = enc_unsigned(int(value))
+        body = enc_unsigned(whole_number(value))
     elif obj_type == 40:                             # characterstring value
         body = enc_string(str(value))
     elif obj_type in (13, 14, 19):                   # multi-state
