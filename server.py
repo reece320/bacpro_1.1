@@ -65,6 +65,34 @@ STATIC_DIR = _static_dir()
 app = Flask(__name__, static_folder=STATIC_DIR, static_url_path="")
 
 
+def _finite(value):
+    """``value`` with every NaN or infinite float replaced by None."""
+    if isinstance(value, float) and (value != value or value in (float("inf"), float("-inf"))):
+        return None
+    if isinstance(value, dict):
+        return {key: _finite(item) for key, item in value.items()}
+    if isinstance(value, (list, tuple)):
+        return [_finite(item) for item in value]
+    return value
+
+
+class _StrictJSON(app.json_provider_class):
+    """Never send a bare NaN or Infinity: they are not JSON, and the console's
+    JSON.parse refuses the whole reply (a controller with one failed sensor
+    reporting NaN made its point list fail to load).  Such values go out as
+    null; the display text names them ("NaN", "+Inf", "-Inf")."""
+
+    def dumps(self, obj, **kwargs):
+        kwargs.setdefault("allow_nan", False)
+        try:
+            return super().dumps(obj, **kwargs)
+        except ValueError:
+            return super().dumps(_finite(obj), **kwargs)
+
+
+app.json = _StrictJSON(app)
+
+
 _LOOPBACK_NAMES = {"127.0.0.1", "localhost", "::1"}
 
 
@@ -1645,6 +1673,8 @@ def _cached_point(cache_key: str, obj_type: int, instance: int):
 def json_safe(value):
     if isinstance(value, bytes):
         return value.hex()
+    if isinstance(value, float) and (value != value or value in (float("inf"), float("-inf"))):
+        return None                     # not JSON; format_value names it
     if isinstance(value, list):
         return [json_safe(item) for item in value]
     if isinstance(value, dict):
@@ -1749,10 +1779,18 @@ def format_value(value, obj_type: int, state_text=None):
     if obj_type in (3, 4, 5) and isinstance(value, int):
         return "On" if value else "Off"
     if obj_type in (13, 14, 19) and isinstance(value, int):
-        if state_text and 1 <= value <= len(state_text):
+        if state_text and 1 <= value <= len(state_text) and state_text[value - 1]:
             return state_text[value - 1]
         return str(value)
     if isinstance(value, float):
+        if value != value:
+            return "NaN"
+        if value in (float("inf"), float("-inf")):
+            return "+Inf" if value > 0 else "-Inf"
+        if value != 0 and abs(value) < 0.005:
+            # Two places would show a non-zero reading as 0.00 (a duct static
+            # of 0.004 inWC, a small negative pressure): show its digits.
+            return f"{value:.2g}"
         return f"{value:.2f}"
     if isinstance(value, list):
         return ", ".join(str(item) for item in value)
@@ -2109,6 +2147,9 @@ def read_metadata_batch(address, inst: int, object_ids, with_live: bool = False,
             texts = state_data.get((obj_type, obj_instance), {})
             state_text = [texts.get((PROPERTIES["state-text"], i))
                           for i in range(1, counts[(obj_type, obj_instance)] + 1)]
+            if not any(state_text):
+                # Number_Of_States without State_Text: there are no names.
+                state_text = None
         item = {
             "type": obj_type,
             "type_name": OBJECT_TYPES.get(obj_type, f"Object {obj_type}"),
