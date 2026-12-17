@@ -3791,6 +3791,11 @@ def api_settings():
             NO_VALUE_TYPES.clear()
         audit({"time": time.time(), "action": "settings",
                "changed": sorted(k for k in after if after.get(k) != before.get(k))})
+    return _settings_payload()
+
+
+def _settings_payload():
+    """The settings in use, with their limits, for the Settings view."""
     payload = settings.snapshot()
     payload["point_types"] = settings.POINT_TYPES
     payload["extra_types"] = settings.EXTRA_TYPES
@@ -3832,7 +3837,9 @@ def api_settings_reset():
     CACHE.clear()
     NO_VALUE_TYPES.clear()
     audit({"time": time.time(), "action": "settings-reset"})
-    return api_settings()
+    # Not api_settings(): inside this POST it would run an empty update and
+    # log a second, empty "settings" entry.
+    return _settings_payload()
 
 
 @app.route("/api/cache/clear", methods=["POST"])

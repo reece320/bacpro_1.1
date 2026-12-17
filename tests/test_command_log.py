@@ -245,3 +245,15 @@ def test_the_command_log_says_when_entries_were_not_saved(server, api, log, monk
     assert marked == {"while full": False, "still full": False, "after": None}, marked
     audit_log.configure(log)                    # a restart: only the file is left
     assert api.get("/api/audit").get_json()["unsaved"] == 0
+
+
+def test_a_settings_reset_is_logged_once(server, api, log):
+    """The reset handler answered through the settings handler, still inside
+    the POST, so it ran an empty update and logged a second entry -- a
+    "settings" change with nothing changed -- after the reset."""
+    import audit_log
+    res = api.post("/api/settings/reset", json={})
+    assert res.status_code == 200
+    actions = [e.get("action") for e in audit_log.recent(5)]
+    assert actions == ["settings-reset"], actions
+    assert res.get_json()["poll_ms"] == res.get_json()["defaults"]["poll_ms"]
