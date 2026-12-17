@@ -26,7 +26,7 @@ jobs:
     timeout-minutes: 30
     env:
       # Fail instead of skip if a reference tool (node/playwright, eslint,
-      # tshark, bacpypes3, pymodbus) is missing: a skipped interop or UI
+      # tshark, bacpypes3, pymodbus, bacnet-stack bacserv) is missing: a skipped interop or UI
       # safety check proves nothing.
       BACPRO_REQUIRE_E2E: "1"
       BACPRO_REQUIRE_ORACLES: "1"
@@ -60,6 +60,14 @@ jobs:
         run: |
           sudo apt-get update
           sudo DEBIAN_FRONTEND=noninteractive apt-get install -y tshark
+
+      - name: Build bacnet-stack's MS/TP server (independent MS/TP stack, pinned commit)
+        run: |
+          git clone --filter=blob:none https://github.com/bacnet-stack/bacnet-stack.git "$RUNNER_TEMP/bacnet-stack"
+          git -C "$RUNNER_TEMP/bacnet-stack" checkout --detach d079897df44b75c0ebaf34a74ef4604547be3902
+          make -C "$RUNNER_TEMP/bacnet-stack" BACDL=mstp server
+          test -x "$RUNNER_TEMP/bacnet-stack/bin/bacserv"
+          echo "BACPRO_BACSERV_MSTP=$RUNNER_TEMP/bacnet-stack/bin/bacserv" >> "$GITHUB_ENV"
 
       - name: Run every test (one command; any failure fails the job)
         run: python run_tests.py
