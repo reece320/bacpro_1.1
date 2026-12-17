@@ -113,6 +113,9 @@ function parseCsv(text) {
     await page.selectOption("#cmdPriority", "8").catch(() => page.fill("#cmdPriority", "8"));
     await writeAndConfirm();
     await page.waitForTimeout(300);
+    const said = await toasts();
+    check("a write held off by a higher priority says which priority is in control",
+      /P5/.test(said) && /30(\.0)?\b/.test(said), said);
     text = await cell("2:1");
     check("the row shows the device's value after that write", text === "30.0", text);
 

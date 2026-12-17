@@ -4138,27 +4138,42 @@ def api_write():
         if direct:
             WRITTEN[wkey]["direct"] = True
 
-    # Return the new value so the UI can update without waiting for a poll.
-    # One ReadPropertyMultiple carries both properties, so this costs a single
-    # round trip instead of two sequential reads.
+    # Read back what the point now is, so the UI can update without waiting
+    # for a poll, and which priority is in control: a write at 8 to a point
+    # held at 5 lands in slot 8 and changes nothing the operator can see.  One
+    # ReadPropertyMultiple carries all three properties: a single round trip.
+    priority_array = None
     try:
         kind, addr = resolve_address(address)
         timeout = max(0.75, inv.timeout_for(_dev_key(address, device), 1.5))
-        values = read_props(address, obj_type, instance,
-                            [PROPERTIES["present-value"],
-                             PROPERTIES["status-flags"]], timeout=timeout,
+        props = [PROPERTIES["present-value"], PROPERTIES["status-flags"]]
+        if not direct and obj_type in (1, 2, 4, 5, 14, 19):
+            props.append(PROPERTIES["priority-array"])
+        values = read_props(address, obj_type, instance, props, timeout=timeout,
                             device=device)
         new_value = values.get(PROPERTIES["present-value"])
         flags = values.get(PROPERTIES["status-flags"])
+        array = values.get(PROPERTIES["priority-array"])
+        if isinstance(array, list) and array:
+            priority_array = (list(array) + [None] * 16)[:16]
     except Exception:
         new_value, flags = None, None
+    # The highest occupied slot (1 beats 16); None when the relinquish default
+    # applies, and also when the array could not be read (then the answer
+    # carries no priority_array either).
+    active_priority = None
+    if priority_array is not None:
+        active_priority = next((slot + 1 for slot, v in enumerate(priority_array)
+                                if v is not None), None)
 
     # Keep the cached row in step so a poll that reuses the cache in the next
     # couple of seconds shows the value we just wrote, not the pre-write one.
     cached = CACHE.get(f"{kind}:{addr}/{device_instance}")
+    state_text = None
     if cached:
         for o in cached.get("objects", []):
             if o["type"] == obj_type and o["instance"] == instance:
+                state_text = o.get("state_text")
                 if new_value is not None:
                     o["present_value"] = json_safe(new_value)
                     o["present_value_display"] = format_value(
@@ -4174,8 +4189,11 @@ def api_write():
         "audit": entry,
         "written": WRITTEN.get(wkey),
         "present_value": json_safe(new_value),
+        "present_value_display": format_value(new_value, obj_type, state_text),
         "status_flags": json_safe(flags),
         "status": status_from_flags(flags),
+        "priority_array": json_safe(priority_array),
+        "active_priority": active_priority,
     })
 
 

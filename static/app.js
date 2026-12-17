@@ -3206,13 +3206,27 @@ async function loadDevice(refresh) {
       // sequence so that reply is discarded.
       loadSeq++;
       const cleared = res.audit && res.audit.priorities_cleared;
-      toast(
-        relinquish
-          ? `Relinquished ${o.name}${cleared && cleared.length ? ` (P${cleared.join(", P")})` : " on all priorities"}`
-          : direct ? `Wrote ${value} to ${o.name} (direct: no priority array)`
-            : `Wrote ${value} to ${o.name} @ P${priority}`,
-        "info"
-      );
+      let said = relinquish
+        ? `Relinquished ${o.name}${cleared && cleared.length ? ` (P${cleared.join(", P")})` : " on all priorities"}`
+        : direct ? `Wrote ${value} to ${o.name} (direct: no priority array)`
+          : `Wrote ${value} to ${o.name} @ P${priority}`;
+      // Which priority is in control now, from the array read back with the
+      // value: a write held off by a higher priority must not read as done.
+      const nowShown = res.present_value !== undefined && res.present_value !== null
+        ? formatDisplay(o, res.present_value) : null;
+      const active = res.active_priority;
+      let held = false;
+      if (!relinquish && !direct && active && active < priority) {
+        held = true;
+        said += `, but P${active} is in control` +
+          (nowShown !== null ? `: the present value is ${nowShown}` : "");
+      } else if (relinquish && Array.isArray(res.priority_array)) {
+        said += active
+          ? `; P${active} is now in control` + (nowShown !== null ? ` (${nowShown})` : "")
+          : "; no priority commands it now (relinquish default" +
+            (nowShown !== null ? `, ${nowShown}` : "") + ")";
+      }
+      toast(said, held ? "warn" : "info", held ? 9000 : undefined);
       // The server says which priorities bacpro now holds on this point
       // (none after a relinquish of all of them).
       o.written = res.written || null;

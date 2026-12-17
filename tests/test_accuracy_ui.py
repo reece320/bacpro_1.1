@@ -39,6 +39,7 @@ CHECKS = [
     "the drawer shows the value as the table does",
     "the CSV holds the values as the table shows them",
     "a written multi-state output shows its state text at once",
+    "a write held off by a higher priority says which priority is in control",
     "the row shows the device's value after that write",
     "the drawer shows the device's present value, not the commanded slot",
     "changing Decimal places changes the table",

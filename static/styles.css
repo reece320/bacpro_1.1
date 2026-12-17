@@ -552,6 +552,7 @@ body.dw-resizing .shell { transition: none; }
 body:has(.shell.drawer-open) .toasts { right: auto; left: 50%; transform: translateX(-50%); align-items: center; }
 .toast.error { border-left-color: var(--red); }
 .toast.info { border-left-color: #4aa3e8; }
+.toast.warn { border-left-color: var(--amber); }
 @keyframes slide-in { from { transform: translateY(8px); opacity: 0; } to { transform: none; opacity: 1; } }
 
 /* status bar */
