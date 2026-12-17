@@ -187,6 +187,15 @@ of a name (`vav`), a vendor, or an address (`192.168.1.10`). The counter switche
 > **UDP port:** bacpro binds to UDP **47808** (the standard BACnet port) for its client
 > socket. If another BACnet tool is already running on your laptop, close it first, or
 > expect discovery to be one-sided.
+>
+> A site that runs its BACnet/IP on another port (47809 and up are common) is set under
+> **Settings → Adapters → BACnet/IP UDP port** (1024–65535). bacpro then listens on that
+> port, sends its Who-Is broadcasts to it, and uses it for any address you type without a
+> port (`10.0.0.5` means `10.0.0.5:<that port>`). An address with a port is used as typed.
+> Devices already found keep the address and port they answered from, so a write to one
+> of them goes exactly where it went before the change. A port outside the range is
+> refused and nothing in the form is saved. The demo network uses UDP 47809, so the two
+> cannot share it.
 
 ### The I-Am decoder (1.2.3)
 
@@ -1006,7 +1015,10 @@ the machine is on a domain policy, inbound UDP 47808 is dropped silently and the
 is indistinguishable from "there are no devices" — ping still works. bacpro handles this
 at both ends: the installer adds an inbound and outbound rule for UDP 47808 on all
 profiles, and at run time `bacnet/firewall.py` checks for the rule and reports it in
-`/api/status` so the condition is visible instead of mysterious.
+`/api/status` so the condition is visible instead of mysterious. With another
+**BACnet/IP UDP port** set, the check is for that port: the installer's rule covers 47808
+only, so run bacpro once as administrator and it rewrites its own rule to cover both
+47808 and the new port, or add the port in Windows Defender Firewall.
 
 ### Servers and multi-homed hosts
 

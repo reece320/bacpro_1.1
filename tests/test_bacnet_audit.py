@@ -64,8 +64,9 @@ def test_demo_simulator_loopback_only():
         sim.stop()
 
 
-def test_client_port_fixed_documented(server):
-    """BN-07 -- gap: the client port is fixed at 0xBAC0 (documented, not configurable)."""
+def test_client_port_defaults_to_bac0(server):
+    """BN-07 -- the client port is 0xBAC0 unless the "BACnet/IP UDP port"
+    setting says otherwise (tests/test_bacnet_port.py covers the setting)."""
     assert server.ip_client.port == 47808
 
 

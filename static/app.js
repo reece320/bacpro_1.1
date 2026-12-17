@@ -917,7 +917,7 @@
     const isMstp =
       device.transport === "mstp" ||
       (device.mac !== null && device.mac !== undefined && !device.port);
-    return isMstp ? String(device.mac) : `${device.address}:${device.port || 47808}`;
+    return isMstp ? String(device.mac) : `${device.address}:${device.port || bacnetPort()}`;
   }
 
   /* ---------------------------------------------------------------- devices */
@@ -1129,7 +1129,7 @@
   // A device that answers Who-Is but ignores ReadProperty is the single most
 // common field failure, and "check the firewall" is usually the wrong answer.
 // Ask the transport what it actually tried: direct on the port it answered
-// from, direct on 47808, routed with DNET/SADR, and back through a BBMD.
+// from, routed with DNET/SADR, and back through a BBMD.
 // Turn the transport's findings into advice an engineer can act on, instead of
 // the same "check the firewall" line for every possible cause.
 function diagAdvice(data) {
@@ -1147,7 +1147,7 @@ function diagAdvice(data) {
   const ports = [...new Set((data.results || []).map((r) => r.source_port))];
   return "The device answered the broadcast but ignored a read from port" +
     (ports.length > 1 ? "s " : " ") + ports.join(", ") + ". On Windows, allow " +
-    "inbound UDP 47808 for bacpro; on a routed or NAT'd link, check that the " +
+    "inbound UDP " + bacnetPort() + " for bacpro; on a routed or NAT'd link, check that the " +
     "device can reach this PC directly.";
 }
 
@@ -1167,7 +1167,7 @@ async function diagnoseDevice() {
     // The port it answered from: a controller on 47809 (or behind NAT) was
     // diagnosed on 47808, where nothing answers.
     const url = "/api/diagnose?address=" +
-      encodeURIComponent(`${device.address}:${device.port || 47808}`) +
+      encodeURIComponent(`${device.address}:${device.port || bacnetPort()}`) +
       "&instance=" + encodeURIComponent(device.instance);
     const res = await fetch(url);
     const data = await res.json();
@@ -1593,7 +1593,7 @@ async function loadDevice(refresh) {
     const mstp = [];
     state.devices.forEach((d) => {
       if (d.transport === "mstp") { mstp.push(d); return; }
-      const key = `${d.address}:${d.port || 47808}`;
+      const key = `${d.address}:${d.port || bacnetPort()}`;
       if (!ip.has(key)) ip.set(key, []);
       ip.get(key).push(d);
     });
@@ -1603,7 +1603,7 @@ async function loadDevice(refresh) {
       const children = list.filter((d) => d.via_router);
       segs.push({
         kind: "ip", key,
-        address: list[0].address, port: list[0].port || 47808,
+        address: list[0].address, port: list[0].port || bacnetPort(),
         parents, children,
       });
     });
@@ -1621,7 +1621,7 @@ async function loadDevice(refresh) {
       ? `MAC ${esc(device.mac)}`
       : device.via_router
         ? `net ${esc(device.network)} \u00b7 MAC ${esc(device.remote_mac || "\u2014")}`
-        : `${esc(device.address)}:${esc(device.port || 47808)}`;
+        : `${esc(device.address)}:${esc(device.port || bacnetPort())}`;
     return (
       `<button type="button" class="arch-node ${role}" data-inst="${esc(device.instance)}">` +
       `<span class="arch-dot ${tone}"></span>` +
@@ -1682,7 +1682,7 @@ async function loadDevice(refresh) {
     const tone = STATUS_TONE[device.status] || "ok";
     const addr = device.transport === "mstp"
       ? `MS/TP \u00b7 MAC ${esc(device.mac)}`
-      : `${esc(device.address)}:${esc(device.port || 47808)}`;
+      : `${esc(device.address)}:${esc(device.port || bacnetPort())}`;
     const net = device.via_router ? esc(device.network) : "\u2014";
     const mac = device.via_router ? esc(device.remote_mac || "\u2014") : "\u2014";
     return (
@@ -3487,7 +3487,7 @@ async function loadDevice(refresh) {
           ]
         : [
             ["Mode", "BACnet/IP"],
-            ["UDP port", "47808"],
+            ["UDP port", String(bacnetPort())],
             ["Local port", st.client_port || "—"],
             ["Simulator", st.simulator && st.simulator.running ? "Running" : "Stopped"],
             ["Demo devices", st.simulator && st.simulator.devices ? st.simulator.devices.length : 0],
@@ -4828,9 +4828,14 @@ async function loadDevice(refresh) {
     {
       id: "adapters",
       title: "Adapters",
-      note: "Pin the socket to one network card, or add a directed broadcast "
-        + "address.",
+      note: "Pin the socket to one network card, add a directed broadcast "
+        + "address, or use the site's own BACnet/IP UDP port.",
       fields: [
+        { key: "bacnet_port", label: "BACnet/IP UDP port", type: "number",
+          min: 1024, max: 65535, step: 1,
+          hint: "47808 unless the site runs BACnet on another port. Scans and "
+            + "addresses typed without a port use it; devices already found keep "
+            + "their own." },
         { key: "adapt_iface", label: "Preferred adapter", type: "iface" },
         { key: "adapt_extra", label: "Extra broadcast addresses", type: "text",
           placeholder: "10.0.10.255, 10.0.20.255" },
@@ -5054,6 +5059,14 @@ async function loadDevice(refresh) {
       toast(err.message, "error");
       buttons.forEach((b) => (b.disabled = false));
     }
+  }
+
+  // The BACnet/IP UDP port in use (Settings): what an address without a port
+  // means.  The server's status is the truth; the saved setting comes next.
+  function bacnetPort() {
+    const st = state.status || {};
+    return Number(st.bacnet_port)
+      || Number(state.settings && state.settings.bacnet_port) || 47808;
   }
 
   // "1 device", "3 devices": every count label goes through here.

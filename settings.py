@@ -53,6 +53,14 @@ MIN_CACHE_HOURS = 0
 MAX_CACHE_HOURS = 720
 DEFAULT_CACHE_HOURS = 168
 
+# The BACnet/IP UDP port of the site's B/IP network.  47808 (0xBAC0) is the
+# default; a site may run its BACnet on another port (47809 and up are
+# common).  Below 1024 is refused: those are other services' well-known ports
+# and need administrator rights to bind on Linux.
+DEFAULT_BACNET_PORT = 47808
+MIN_BACNET_PORT = 1024
+MAX_BACNET_PORT = 65535
+
 DENSITIES = ("comfortable", "compact")
 PACES = ("gentle", "balanced", "fast")
 SCALES = ("auto", "80", "90", "100", "110", "125", "150", "175", "200")
@@ -121,6 +129,38 @@ def _clean_types(raw):
     return sorted(out)
 
 
+def parse_bacnet_port(raw) -> int:
+    """The port as a whole number in range, or ValueError saying why.
+
+    Strict, for the API: a port is never clamped or rounded, because the
+    nearest valid number may be another site's BACnet network."""
+    if isinstance(raw, bool) or raw is None:
+        raise ValueError("The BACnet/IP UDP port must be a whole number")
+    if isinstance(raw, float):
+        if not raw.is_integer():
+            raise ValueError(f"The BACnet/IP UDP port must be a whole number, got {raw}")
+        raw = int(raw)
+    if isinstance(raw, str):
+        text = raw.strip()
+        if not text.isdigit():
+            raise ValueError(f"The BACnet/IP UDP port must be a whole number, got {raw!r}")
+        raw = int(text)
+    if not isinstance(raw, int):
+        raise ValueError("The BACnet/IP UDP port must be a whole number")
+    if not MIN_BACNET_PORT <= raw <= MAX_BACNET_PORT:
+        raise ValueError(f"The BACnet/IP UDP port must be {MIN_BACNET_PORT}-"
+                         f"{MAX_BACNET_PORT}, got {raw}")
+    return raw
+
+
+def _clean_bacnet_port(raw):
+    """For a settings file: a bad value loads the default, never a clamp."""
+    try:
+        return parse_bacnet_port(raw)
+    except ValueError:
+        return DEFAULT_BACNET_PORT
+
+
 def _clean_poll(raw):
     return _as_int(raw, DEFAULT_POLL_MS, MIN_POLL_MS, MAX_POLL_MS)
 
@@ -176,6 +216,7 @@ SPEC = {
     "route_foreign": (lambda v: _as_bool(v, False), False),
     "route_networks": (lambda v: _as_text(v, "", 200), ""),
     # adapters
+    "bacnet_port": (_clean_bacnet_port, DEFAULT_BACNET_PORT),
     "adapt_iface": (lambda v: _as_text(v, "", 120), ""),
     "adapt_extra": (lambda v: _as_text(v, "", 200), ""),
     # cache / export

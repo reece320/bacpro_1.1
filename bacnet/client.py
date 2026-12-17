@@ -484,7 +484,8 @@ class _Gate:
 
 class BacnetClient:
     def __init__(self, port: int = DEFAULT_PORT, timeout: float = 4.0,
-                 demo_target: bool = True, local_ip: str = ""):
+                 demo_target: bool = True, local_ip: str = "",
+                 bacnet_port: Optional[int] = None):
         self.timeout = timeout
         self.demo_target = demo_target
         # Port of the built-in simulator.  Configurable so the demo can be
@@ -492,7 +493,13 @@ class BacnetClient:
         # several simulators without colliding).
         self.demo_port = DEMO_PORT
         self.local_ip = local_ip or ""
+        # Two ports, usually the same one.  ``port`` is where the receiver
+        # binds (0 = any free port, which some tests use).  ``bacnet_port`` is
+        # the UDP port of the site's B/IP network: where Who-Is broadcasts go
+        # and what an address without a port means.  The app's "BACnet/IP UDP
+        # port" setting moves both (set_port).
         self.port = port
+        self.bacnet_port = int(bacnet_port or DEFAULT_PORT)
         # Discovery needs two different kinds of socket, and conflating them is
         # why a scan can come back empty on a multi-homed laptop: one wildcard
         # receiver on 47808 (a specific-address socket cannot receive broadcast
@@ -758,6 +765,26 @@ class BacnetClient:
         if local_ip == self.local_ip:
             return self.local_port
         return self._rebind_moving_foreign(lambda: self._rebind(local_ip))
+
+    def set_port(self, port: int) -> int:
+        """Move to another BACnet/IP UDP port (the "BACnet/IP UDP port" setting).
+
+        The receiver re-binds to the new port, Who-Is broadcasts go to it, and
+        an address given without a port means that port.  Devices already
+        found keep the address and port they answered from: a request to one
+        of them goes exactly where it went before.
+        """
+        port = int(port)
+        if not 1 <= port <= 65535:
+            raise ValueError(f"port {port} is out of range")
+        if port == self.port and port == self.bacnet_port:
+            return self.local_port
+
+        def change():
+            self.port = port
+            self.bacnet_port = port
+            return self._rebind(self.local_ip)
+        return self._rebind_moving_foreign(change)
 
     def _rebind_moving_foreign(self, change) -> int:
         """Run *change* (which closes and re-opens every socket) and move a
@@ -1407,7 +1434,7 @@ class BacnetClient:
             return hit[0]
         probe = socket.socket(socket.AF_INET, socket.SOCK_DGRAM)
         try:
-            probe.connect((host, DEFAULT_PORT))
+            probe.connect((host, self.bacnet_port))
             source = probe.getsockname()[0]
         except OSError:
             source = None
@@ -1451,7 +1478,7 @@ class BacnetClient:
         try:
             port = int(address[1])
         except (TypeError, IndexError, ValueError):
-            port = DEFAULT_PORT
+            port = self.bacnet_port
         route = self.route_for((host, port), device)
         plan: list[tuple] = []
         seen: set = set()
@@ -2168,10 +2195,10 @@ class BacnetClient:
             return ("Answered Who-Is but ignored every read we sent (%s). "
                     "Usually a firewall on this PC dropping inbound UDP, a NAT "
                     "between the two hosts, or a device that only accepts "
-                    "requests from port 47808." % tried)
+                    "requests from port %s." % (tried, self.bacnet_port))
         return ("Answered Who-Is but did not answer ReadProperty. Usually a "
-                "firewall dropping unicast UDP 47808, NAT, or a device still "
-                "booting.")
+                "firewall dropping unicast UDP %s, NAT, or a device still "
+                "booting." % self.bacnet_port)
 
     # ------------------------------------------------------------------
     # BBMD / foreign device
@@ -2513,18 +2540,18 @@ class BacnetClient:
             # subnets, not only the default-route one.
             own = entry.get("broadcast")
             if own and own != "255.255.255.255":
-                plan.append((sock, (own, DEFAULT_PORT)))
+                plan.append((sock, (own, self.bacnet_port)))
             else:
-                plan.append((sock, ("255.255.255.255", DEFAULT_PORT)))
+                plan.append((sock, ("255.255.255.255", self.bacnet_port)))
 
         # Extra broadcasts the operator typed, plus anything the caller passed.
         extra = []
         for addr in ([] if unicast_only else list(broadcasts or [])):
             if addr:
-                extra.append((addr, DEFAULT_PORT))
+                extra.append((addr, self.bacnet_port))
         for addr in (netinfo.directed_broadcasts()
                      if auto_broadcast and not unicast_only else []):
-            candidate = (addr, DEFAULT_PORT)
+            candidate = (addr, self.bacnet_port)
             if candidate not in extra:
                 extra.append(candidate)
         for dest in extra:
@@ -2587,7 +2614,7 @@ class BacnetClient:
             try:
                 return (str(host), int(port))
             except (TypeError, ValueError):
-                return (str(host), DEFAULT_PORT)
+                return (str(host), self.bacnet_port)
 
         expect = ({_endpoint(dest[0], dest[1]) for dest in explicit}
                   if unicast_only and explicit else set())

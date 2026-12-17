@@ -62,21 +62,25 @@ def pytest_skip(reason: str) -> None:
 
 BLOCKED: list = []
 WHO_IS_PORT = 47808
+# The ports a scan may broadcast its Who-Is to: 47808, plus any port a test
+# set as the "BACnet/IP UDP port" (tests/test_bacnet_port.py adds its own).
+WHO_IS_PORTS = {WHO_IS_PORT}
 
 
 def forbidden(entries=None) -> list:
     """Blocked traffic that is *not* an expected Who-Is broadcast.
 
     A broadcast scan legitimately tries 255.255.255.255:47808 and each
-    adapter's directed broadcast (x.x.x.255:47808 on a /24); the guard drops
-    those, which is the point.  Anything else -- a unicast, a TCP connection,
+    adapter's directed broadcast (x.x.x.255:47808 on a /24), or the same on
+    a port a test configured (WHO_IS_PORTS); the guard drops those, which is
+    the point.  Anything else -- a unicast, a TCP connection,
     a broadcast to another port -- means a test tried to talk to a real
     network and is a failure.
     """
     out = []
     for kind, host, port in (BLOCKED if entries is None else entries):
         broadcast = host == "255.255.255.255" or str(host).endswith(".255")
-        if kind == "udp" and port == WHO_IS_PORT and broadcast:
+        if kind == "udp" and port in WHO_IS_PORTS and broadcast:
             continue
         out.append((kind, host, port))
     return out

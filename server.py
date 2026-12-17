@@ -218,7 +218,9 @@ simulator = BacnetSimulator(DEMO_PORT)
 # came back with three simulated devices mixed in with the real controllers.
 # A commissioning tool must never invent a device.  The demo starts only when
 # the operator asks for it, and the client only targets loopback while it runs.
-ip_client = BacnetClient(demo_target=False, timeout=3.0)
+_SAVED_BACNET_PORT = settings.get("bacnet_port", settings.DEFAULT_BACNET_PORT)
+ip_client = BacnetClient(port=_SAVED_BACNET_PORT, bacnet_port=_SAVED_BACNET_PORT,
+                         demo_target=False, timeout=3.0)
 # Every BACnet/IP request obeys the "Network load" setting (requests in flight
 # per controller, per router, per routed controller); read at each request.
 ip_client.pace_source = lambda: settings.get("net_pace", "balanced")
@@ -832,7 +834,8 @@ def parse_address(value: str) -> tuple[str, int]:
     if ":" in value:
         host, port = value.rsplit(":", 1)
         return host, int(port)
-    return value, 47808
+    # No port typed: the site's BACnet/IP UDP port (Settings, 47808 unless set).
+    return value, ip_client.bacnet_port
 
 
 MAX_DEVICE_INSTANCE = 4194302
@@ -938,7 +941,12 @@ def instance_in_ranges(instance, ranges) -> bool:
 
 
 MAX_TARGET_HOSTS = 1024
-BACNET_PORT = 47808
+
+
+def bacnet_port() -> int:
+    """The BACnet/IP UDP port in use: what an address typed without a port
+    means, and where Who-Is broadcasts go (the "BACnet/IP UDP port" setting)."""
+    return ip_client.bacnet_port
 
 
 def _target_chunks(raw: str) -> list[str]:
@@ -969,7 +977,7 @@ def _expand_target(chunk: str) -> list[tuple[str, int]]:
     IPv6 target could never be sent.
     """
     chunk = chunk.strip()
-    port = BACNET_PORT
+    port = bacnet_port()
     # A port suffix only makes sense on a single host or a range.
     if chunk.count(":") == 1 and "/" not in chunk:
         chunk, raw_port = chunk.rsplit(":", 1)
@@ -1082,12 +1090,13 @@ def filter_to_targets(found, targets, by_ip: Optional[bool] = None):
     if not by_ip:
         return found
     wanted = set(targets)
-    any_port = {h for h, p in targets if p == BACNET_PORT}
+    default = bacnet_port()
+    any_port = {h for h, p in targets if p == default}
     kept = []
     for iam in found:
         raw = iam.get("address")
         host = raw[0] if isinstance(raw, (tuple, list)) else raw
-        port = iam.get("port", BACNET_PORT)
+        port = iam.get("port", default)
         if host in any_port or (host, port) in wanted:
             kept.append(iam)
     return kept
@@ -1828,13 +1837,13 @@ def _unreachable_detail(address, device=None) -> str:
                     f"is offline, busy or still booting: check it in {names} or "
                     f"press Try again. If {names} can read it and bacpro cannot, "
                     f"the controller probably sends every reply to UDP "
-                    f"{ip_client.port}, which {names} also holds on this PC; read "
+                    f"{ip_client.bacnet_port}, which {names} also holds on this PC; read "
                     f"it from another PC.")
         return ip_client.explain(addr, device)
     except Exception:  # noqa: BLE001 - never let diagnostics break a scan
         return ("Answered Who-Is but did not answer ReadProperty. Usually a "
-                "firewall dropping unicast UDP 47808, NAT, or a device still "
-                "booting.")
+                f"firewall dropping unicast UDP {ip_client.bacnet_port}, NAT, or a device "
+                "still booting.")
 
 
 # Whole-summary budget per device during a scan: two RPM attempts and, for a
@@ -2789,7 +2798,7 @@ def _row_from_iam(iam: dict, transport: str) -> dict:
     else:
         raw = iam.get("address")
         address = raw[0] if isinstance(raw, (tuple, list)) else raw
-        port = iam.get("port", 47808)
+        port = iam.get("port", ip_client.bacnet_port)
     return {
         "key": _row_key(inst, address, port, transport),
         "instance": inst,
@@ -3321,7 +3330,7 @@ def api_devices_recheck():
             if transport == "mstp":
                 address = int(item.get("mac"))
             else:
-                address = (str(item["address"]), int(item.get("port") or 47808))
+                address = (str(item["address"]), int(item.get("port") or ip_client.bacnet_port))
         except (KeyError, TypeError, ValueError):
             continue
         iam = {"device_instance": inst,
@@ -3417,10 +3426,13 @@ def api_status():
         # its own ephemeral socket, and a device that answers the request's
         # source address -- which is what ASHRAE 135 requires -- replies
         # straight back to us.  So this is a note, not a failure.
-        "firewall": firewall.ensure_rule(),
-        "firewall_warning": firewall.warning(),
+        "firewall": firewall.ensure_rule(ip_client.bacnet_port),
+        "firewall_warning": firewall.warning(ip_client.bacnet_port),
         "client_port_ok": ip_client.local_port == ip_client.port,
         "client_port_wanted": ip_client.port,
+        # The site's BACnet/IP UDP port (Settings): broadcasts and addresses
+        # typed without a port.
+        "bacnet_port": ip_client.bacnet_port,
         "client_port_warning": _port_warning(),
         "client_port_owners": PORT_STATE.get("owners") or [],
         "client_port_reclaimed_at": PORT_STATE.get("reclaimed_at"),
@@ -3439,6 +3451,10 @@ def api_status():
 @app.route("/api/simulator/start", methods=["POST"])
 def api_simulator_start():
     try:
+        if not simulator.running and simulator.port == ip_client.port:
+            return jsonify({"error": f"The demo network needs UDP {simulator.port}, which "
+                                     "is the BACnet/IP UDP port set in Settings. Choose "
+                                     "another BACnet/IP UDP port to run the demo."}), 409
         # Optional: stand in for a BACnet router as well, so the demo network
         # shows the same architecture view a real site with ARCNET / MS-TP
         # downstream devices produces.
@@ -3590,7 +3606,7 @@ def api_discover():
                 iam["address"][0]
                 if isinstance(iam.get("address"), (tuple, list))
                 else iam.get("address"),
-                iam.get("port", 47808),
+                iam.get("port", ip_client.bacnet_port),
             )
             for iam in found
         ]
@@ -3686,11 +3702,27 @@ def api_settings():
     form or an old client can never corrupt the file.  Changing the object-type
     filter or the cache lifetime invalidates the cached object lists, because
     they were built under the old rules.
+
+    The BACnet/IP UDP port is the exception to clamping: a port outside
+    1024-65535, or not a whole number, refuses the whole form (400) and
+    nothing is saved, because the nearest valid number could be another
+    BACnet network.  A new port moves the receiver at once.
     """
     if request.method == "POST":
         body = request.get_json(silent=True) or {}
+        if isinstance(body, dict) and "bacnet_port" in body:
+            try:
+                port = settings.parse_bacnet_port(body["bacnet_port"])
+            except ValueError as exc:
+                return jsonify({"error": f"{exc}. Nothing was saved."}), 400
+            if (port != ip_client.bacnet_port and simulator.running
+                    and port == simulator.port):
+                return jsonify({"error": f"The demo network is using UDP {port}. Stop the "
+                                         "demo network first, or choose another port. "
+                                         "Nothing was saved."}), 409
         before = settings.snapshot()
         after = settings.update(**body)
+        _apply_bacnet_port(after)
         if (after.get("enabled_types") != before.get("enabled_types")
                 or after.get("cache_hours") != before.get("cache_hours")):
             CACHE.clear()
@@ -3719,10 +3751,19 @@ def api_settings():
     return jsonify(payload)
 
 
+def _apply_bacnet_port(saved: dict) -> None:
+    """Move the BACnet/IP receiver to the saved port if it changed.  Devices
+    already found keep the port they answered from (BacnetClient.set_port)."""
+    port = saved.get("bacnet_port") or settings.DEFAULT_BACNET_PORT
+    if port != ip_client.port or port != ip_client.bacnet_port:
+        ip_client.set_port(port)
+        PORT_STATE.pop("sharers", None)
+
+
 @app.route("/api/settings/reset", methods=["POST"])
 def api_settings_reset():
     """Factory defaults for every key, then drop the stale object lists."""
-    settings.reset()
+    _apply_bacnet_port(settings.reset())
     CACHE.clear()
     NO_VALUE_TYPES.clear()
     audit({"time": time.time(), "action": "settings-reset"})
@@ -3769,9 +3810,11 @@ def api_cache_clear():
 def api_diagnose():
     """Why did this device answer Who-Is and then ignore every read?
 
-    Tries each way of reaching it -- direct on the port it answered from, direct
-    on 47808, routed with DNET/SADR when the I-Am came from a router, and back
-    through a BBMD when it was relayed -- and reports what each one did.
+    Tries each way of reaching it from each of bacpro's sockets -- direct on
+    the address and port it answered from, routed with DNET/SADR when the I-Am
+    came from a router, and back through a BBMD when it was relayed -- and
+    reports what each one did.  The destination is always the device's own
+    address and port (BacnetClient._send_plan).
     """
     raw_address = request.args.get("address", "")
     try:
@@ -4323,7 +4366,7 @@ def api_bbmd_delete():
     body = request.get_json(force=True, silent=True) or {}
     raw = str(body.get("bbmd", "")).strip()
     address = str(body.get("address", "")).strip()
-    port = _int_field(body, "port", 47808, 1, 65535, "port")
+    port = _int_field(body, "port", ip_client.bacnet_port, 1, 65535, "port")
     if not raw or not address:
         return jsonify({"error": "bbmd and address are required"}), 400
     try:
