@@ -451,6 +451,11 @@ def register(app, audit=None):
         if function not in (mc.FC_READ_COILS, mc.FC_READ_DISCRETE_INPUTS,
                             mc.FC_READ_HOLDING_REGISTERS, mc.FC_READ_INPUT_REGISTERS):
             return jsonify({"error": "unsupported function code"}), 400
+        if fmt not in mc.FORMATS:
+            # Checked before the read: a misspelt format used to be decoded
+            # as signed 32-bit word-swapped and shown as if it were a value.
+            return jsonify({"error": f"unknown format {fmt!r}; one of "
+                                     + ", ".join(mc.FORMATS)}), 400
         if not 0 <= address <= 65535:
             return jsonify({"error": "address must be 0-65535"}), 400
         limit = mc.MAX_READ_BITS if function in (mc.FC_READ_COILS, mc.FC_READ_DISCRETE_INPUTS) else mc.MAX_READ_REGISTERS

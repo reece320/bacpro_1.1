@@ -359,7 +359,12 @@ def format_registers(registers, fmt: str = "u16"):
     """Render a list of 16-bit registers in *fmt*.
 
     Returns a list of values; 32-bit formats consume two registers at a time.
+    Raises ValueError for a format it does not know: a misspelt one used to
+    fall through to the signed 32-bit word-swapped branch and show a number
+    the device never held.
     """
+    if fmt not in FORMATS:
+        raise ValueError(f"unknown format {fmt!r}")
     registers = [int(r) & 0xFFFF for r in registers]
     if fmt in ("u16", "i16", "hex", "bin"):
         out = []
