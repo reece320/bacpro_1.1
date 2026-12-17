@@ -232,6 +232,12 @@ def build_frame(frame_type: int, dest: int, src: int, data: bytes = b"") -> byte
     Length counts the data octets only; when it is zero the data field *and*
     the data CRC are absent.
     """
+    # Each of these is one octet on the wire.  Never mask: 258 & 0xFF is MAC
+    # 2, another station, and a write would land on it.
+    for name, octet in (("frame type", frame_type), ("destination MAC", dest),
+                        ("source MAC", src)):
+        if not isinstance(octet, int) or not 0 <= octet <= 255:
+            raise ValueError(f"MS/TP {name} must be 0-255, got {octet!r}")
     data = bytes(data or b"")
     if len(data) > MAX_DATA_LENGTH and not (COBS_FIRST_TYPE <= frame_type <= COBS_LAST_TYPE):
         raise MstpFrameTooLong(f"MS/TP data field is limited to {MAX_DATA_LENGTH} "
@@ -1711,6 +1717,8 @@ class MstpTransport:
         self._check_usable()
         if dest == BROADCAST_MAC:
             raise MstpError("a confirmed request cannot be broadcast")
+        if not isinstance(dest, int) or not 0 <= dest < BROADCAST_MAC:
+            raise MstpError(f"MS/TP station address must be 0-254, got {dest!r}")
         invoke = apdu[2] if len(apdu) > 2 else None
         pending = _Pending(dest, invoke)
         with self._pending_lock:

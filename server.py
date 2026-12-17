@@ -844,17 +844,42 @@ MSTP_TARGETS_ERROR = ("Device IP applies to BACnet/IP scans, but this scan would
                       "over MS/TP. Clear Device IP, or scan with transport=ip.")
 
 
+def _mstp_mac(raw) -> int:
+    """An MS/TP station address as typed: 0-254, never wrapped.
+
+    The frame carries it in one octet; 258 would reach MAC 2, another
+    controller.  255 is the broadcast address: every station would act on a
+    write and none can confirm it.
+    """
+    text = str(raw).strip()
+    if isinstance(raw, bool) or not text.isdigit():
+        raise ValueError(f"MS/TP station address must be a whole number 0-254, got {raw!r}")
+    mac = int(text)
+    if mac > 254:
+        raise ValueError(f"MS/TP station address must be 0-254, got {mac}"
+                         + (" (255 is the broadcast address)" if mac == 255 else ""))
+    return mac
+
+
+def _ip_port(raw) -> int:
+    """A UDP port typed in an address: 1-65535, whole digits only."""
+    text = str(raw).strip()
+    if isinstance(raw, bool) or not text.isdigit() or not 1 <= int(text) <= 65535:
+        raise ValueError(f"the UDP port must be 1-65535, got {raw!r}")
+    return int(text)
+
+
 def resolve_address(value) -> tuple:
     """Return (kind, address) where kind is 'ip' or 'mstp'."""
-    if isinstance(value, int):
-        return "mstp", value
+    if isinstance(value, int) and not isinstance(value, bool):
+        return "mstp", _mstp_mac(value)
     if isinstance(value, (tuple, list)) and len(value) == 2:
-        return "ip", (str(value[0]), int(value[1]))
+        return "ip", (str(value[0]), _ip_port(value[1]))
     text = str(value or "").strip()
     if text.lower().startswith("mstp:"):
-        return "mstp", int(text.split(":", 1)[1])
+        return "mstp", _mstp_mac(text.split(":", 1)[1])
     if text.isdigit() and mstp_connected():
-        return "mstp", int(text)
+        return "mstp", _mstp_mac(text)
     return "ip", parse_address(text)
 
 
@@ -864,7 +889,7 @@ def parse_address(value: str) -> tuple[str, int]:
         raise ValueError("address is required")
     if ":" in value:
         host, port = value.rsplit(":", 1)
-        return host, int(port)
+        return host, _ip_port(port)
     # No port typed: the site's BACnet/IP UDP port (Settings, 47808 unless set).
     return value, ip_client.bacnet_port
 
