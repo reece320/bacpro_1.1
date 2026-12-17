@@ -4314,7 +4314,8 @@ def api_write():
 
 @app.route("/api/audit")
 def api_audit():
-    return jsonify({"entries": audit_log.recent(200)})
+    # "unsaved" entries are in memory only: the disk refused them (disk_error).
+    return jsonify({"entries": audit_log.recent(200), **audit_log.status()})
 
 
 @app.route("/api/audit/export")

@@ -7,8 +7,10 @@ before the request returns, so closing bacpro or a crash cannot lose it.  The
 most recent entries are loaded back at start-up.  Past ``MAX_BYTES`` the file
 is rotated, keeping one previous file, so it can never fill a disk.
 
-A disk problem never stops a write: the entry stays in memory and the Command
-log still shows it.
+A disk problem never stops a write: the entry stays in memory, marked
+``"saved": False``, the Command log still shows it and says how many entries
+are in memory only and why, and the CSV export still carries it.  It is lost
+when bacpro stops, which the Command log says too.
 
 The CSV export uses the rules of every other bacpro export (static/csv.js):
 UTF-8 byte-order mark, every cell quoted, CRLF, and an apostrophe before a
@@ -30,6 +32,8 @@ MAX_BYTES = 5 * 1024 * 1024       # rotate the file past this size
 _ENTRIES: list[dict] = []
 _LOCK = threading.Lock()
 _PATH: str | None = None
+_UNSAVED = 0                      # entries the disk refused since configure()
+_DISK_ERROR: str | None = None    # why, the last time it refused
 
 CSV_FIELDS = ["date", "time", "action", "outcome", "device", "address", "object",
               "point", "value", "priority", "priorities_cleared", "priorities_failed",
@@ -43,11 +47,12 @@ _NUMBER = re.compile(r"^[+-]?(\d+(\.\d*)?|\.\d+)([eE][+-]?\d+)?$")
 
 def configure(path: str) -> None:
     """Use *path* for the log and load its most recent entries."""
-    global _PATH
+    global _PATH, _UNSAVED, _DISK_ERROR
     loaded = _read(path)
     with _LOCK:
         _PATH = path
         _ENTRIES[:] = loaded[-MEMORY:]
+        _UNSAVED, _DISK_ERROR = 0, None
 
 
 def path() -> str | None:
@@ -75,6 +80,7 @@ def _read(file_path: str) -> list[dict]:
 
 def record(entry: dict) -> None:
     """Add one entry: in memory for the UI, and on disk for the record."""
+    global _UNSAVED, _DISK_ERROR
     entry = dict(entry)
     stamp = entry.get("time")
     entry.setdefault("timestamp", stamp if isinstance(stamp, (int, float)) else time.time())
@@ -101,8 +107,18 @@ def record(entry: dict) -> None:
                 fh.write(data)
                 fh.flush()
                 os.fsync(fh.fileno())
-        except OSError:
-            pass                        # never let a disk problem block a write
+        except OSError as exc:
+            # Never let a disk problem block a write -- but never pretend the
+            # entry is on record either: the view and the export both say so.
+            entry["saved"] = False
+            _UNSAVED += 1
+            _DISK_ERROR = str(exc)
+
+
+def status() -> dict:
+    """Where the log is kept, and how many entries the disk refused."""
+    with _LOCK:
+        return {"path": _PATH, "unsaved": _UNSAVED, "disk_error": _DISK_ERROR}
 
 
 def recent(limit: int = 200) -> list[dict]:
@@ -136,6 +152,14 @@ def _text(value) -> str:
     return str(value)
 
 
+def _stamp(entry: dict) -> float:
+    for key in ("timestamp", "time"):
+        value = entry.get(key)
+        if isinstance(value, (int, float)) and not isinstance(value, bool):
+            return float(value)
+    return 0.0
+
+
 def _row(entry: dict) -> list[str]:
     stamp = entry.get("timestamp")
     if not isinstance(stamp, (int, float)):
@@ -154,11 +178,15 @@ def _row(entry: dict) -> list[str]:
 
 
 def export_csv() -> str:
-    """The whole log on disk (falling back to memory) as CSV, oldest first."""
+    """The whole log on disk, and the entries the disk refused, as CSV,
+    oldest first."""
     rows: list[dict] = []
     with _LOCK:
         if _PATH:
             rows = _read(_PATH + ".1") + _read(_PATH)
+            refused = [e for e in _ENTRIES if e.get("saved") is False]
+            if rows and refused:
+                rows = sorted(rows + refused, key=_stamp)
         if not rows:
             rows = list(_ENTRIES)
     out = io.StringIO()

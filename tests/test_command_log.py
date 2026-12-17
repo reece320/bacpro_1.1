@@ -197,3 +197,51 @@ def test_the_log_lives_in_the_data_folder(server):
     assert audit_log.path() == os.path.join(server._data_dir(), "audit.jsonl")
     assert os.environ.get("BACPRO_DATA_DIR"), "tests must not touch real data"
     assert audit_log.path().startswith(os.environ["BACPRO_DATA_DIR"])
+
+
+def _refuse_appends(monkeypatch, audit_log):
+    """The disk refuses to append to the log (full, unplugged, read-only)."""
+    import builtins
+    import errno
+    real_open = builtins.open
+
+    def full(path, mode="r", *args, **kwargs):
+        if "a" in mode:
+            raise OSError(errno.ENOSPC, "No space left on device", path)
+        return real_open(path, mode, *args, **kwargs)
+
+    monkeypatch.setattr(audit_log, "open", full, raising=False)
+
+
+def test_an_entry_the_disk_refused_is_still_exported(server, api, log, monkeypatch):
+    """The export read the file and fell back to memory only when the file was
+    empty, so a write logged while the disk refused it was missing from the
+    CSV -- the site record -- with nothing to say so."""
+    import audit_log
+    server.audit({"action": "write", "point": "before", "timestamp": 10.0})
+    with monkeypatch.context() as patch:
+        _refuse_appends(patch, audit_log)
+        server.audit({"action": "write", "point": "while full", "timestamp": 11.0})
+    server.audit({"action": "write", "point": "after", "timestamp": 12.0})
+    points = [r["point"] for r in _rows(api.get("/api/audit/export").get_data(as_text=True))]
+    assert points == ["before", "while full", "after"], points
+
+
+def test_the_command_log_says_when_entries_were_not_saved(server, api, log, monkeypatch):
+    """The view showed the entry as if it were on record; it now says how many
+    entries are in memory only, and why, until bacpro is restarted."""
+    import audit_log
+    assert api.get("/api/audit").get_json().get("unsaved") == 0
+    with monkeypatch.context() as patch:
+        _refuse_appends(patch, audit_log)
+        server.audit({"action": "write", "point": "while full", "timestamp": 11.0})
+        server.audit({"action": "write", "point": "still full", "timestamp": 12.0})
+    server.audit({"action": "write", "point": "after", "timestamp": 13.0})
+    body = api.get("/api/audit").get_json()
+    assert body["unsaved"] == 2, body
+    assert "No space left on device" in body["disk_error"], body
+    assert body["path"] == log
+    marked = {e["point"]: e.get("saved") for e in body["entries"]}
+    assert marked == {"while full": False, "still full": False, "after": None}, marked
+    audit_log.configure(log)                    # a restart: only the file is left
+    assert api.get("/api/audit").get_json()["unsaved"] == 0

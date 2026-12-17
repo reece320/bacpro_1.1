@@ -3428,6 +3428,8 @@ async function loadDevice(refresh) {
     try {
       const data = await api("/api/audit");
       state.audit = data.entries || [];
+      state.auditUnsaved = Number(data.unsaved) || 0;
+      state.auditDiskError = data.disk_error || "";
       if (state.view === "commissioning") renderAuditView();
     } catch (err) {
       /* ignore */
@@ -3462,6 +3464,17 @@ async function loadDevice(refresh) {
       `<button class="btn" id="auditRefresh">${icon("refresh")} Refresh</button></div>`;
     main.appendChild(head);
     head.querySelector("#auditRefresh").addEventListener("click", loadAudit);
+    if (state.auditUnsaved > 0) {
+      // The disk refused these entries: they are not on record yet.
+      const n = state.auditUnsaved;
+      const warn = el("div", "warn-note audit-unsaved",
+        `${n} ${n === 1 ? "entry" : "entries"} could not be saved to the log file` +
+        (state.auditDiskError ? ` (${esc(state.auditDiskError)})` : "") +
+        `. ${n === 1 ? "It is" : "They are"} listed here and in the CSV export, ` +
+        "but will be lost when bacpro stops. Export the CSV now to keep a record.");
+      warn.setAttribute("role", "status");
+      main.appendChild(warn);
+    }
 
     if (!state.audit.length) {
       main.appendChild(
@@ -3489,6 +3502,7 @@ async function loadDevice(refresh) {
           `<div class="audit-sub">${esc(entry.target || "")} \u00b7 unit ${esc(entry.unit)}` +
           (entry.kind ? ` \u00b7 ${esc(entry.kind)}` : "") +
           (entry.error ? " \u00b7 " + esc(entry.error) : "") +
+          (entry.saved === false ? " \u00b7 not saved to the log file" : "") +
           "</div></div>" +
           `<span class="outcome ${entry.error ? "failed" : "ok"}">${entry.error ? "failed" : "ok"}</span>`;
         list.appendChild(row);
@@ -3502,7 +3516,8 @@ async function loadDevice(refresh) {
         `${esc(entry.action)} ${esc(valueText)}` +
         (entry.priority ? ` @ P${esc(entry.priority)}` : "") + "</div>" +
         `<div class="audit-sub">${esc(entry.device || "")} \u00b7 ${esc(entry.address)} \u00b7 ${esc(entry.object)}` +
-        (entry.error ? " \u00b7 " + esc(entry.error) : "") + "</div></div>" +
+        (entry.error ? " \u00b7 " + esc(entry.error) : "") +
+        (entry.saved === false ? " \u00b7 not saved to the log file" : "") + "</div></div>" +
         `<span class="outcome ${entry.outcome === "ok" ? "ok" : "failed"}">${esc(entry.outcome)}</span>`;
       list.appendChild(row);
     });

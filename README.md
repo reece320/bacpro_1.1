@@ -1639,8 +1639,8 @@ unaffected; a web page open in the same browser cannot drive a scan or a write.
 | GET | `/api/priority` | Read a point's 16-slot priority array (`commandable: false`, no array, for a value object that has none) |
 | GET | `/api/binary_texts` | Active_Text / Inactive_Text of a binary object (BI, BO, BV) |
 | POST | `/api/write` | WriteProperty with priority / relinquish (409 `no_priority_array` until `confirm_no_priority_array: true` on a value object without a priority array) |
-| GET | `/api/audit` | Command log |
-| GET | `/api/audit/export` | The whole command log as CSV, oldest first |
+| GET | `/api/audit` | Command log: the latest 200 entries, newest first; `unsaved` counts entries the disk refused (in memory only, with `disk_error` saying why) |
+| GET | `/api/audit/export` | The whole command log as CSV, oldest first, including entries the disk refused |
 | GET \| POST | `/api/settings` | Read or change the settings (a JSON object of keys; a bad BACnet/IP UDP port refuses the whole form) |
 | POST | `/api/settings/reset` | Factory defaults for every setting |
 | POST | `/api/cache/clear` | Forget what was learned about devices (`what`: `all`, `memory`, `disk` or `learned`) |
