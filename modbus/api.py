@@ -6,6 +6,7 @@ registered with :func:`register`, which the server calls once at import time.
 from __future__ import annotations
 
 import importlib.util
+import ipaddress
 import time
 
 from flask import jsonify, request
@@ -41,6 +42,26 @@ def _audit(entry: dict):
         _AUDIT_FN(entry)
     except Exception:  # noqa: BLE001
         pass
+
+
+def _loopback_host(raw) -> str:
+    """The simulator's bind address: IPv4 loopback only.
+
+    A simulator listening on 0.0.0.0 or the plant-network address would put
+    a fake Modbus device on the site network, where a BMS head end or another
+    engineer's tool could poll it and write to it."""
+    host = str(raw if raw is not None else "").strip() or "127.0.0.1"
+    if host.lower() == "localhost":
+        return "127.0.0.1"
+    try:
+        loopback = ipaddress.ip_address(host)
+        ok = loopback.version == 4 and loopback.is_loopback
+    except ValueError:
+        ok = False
+    if not ok:
+        raise BadRequest(f"The simulator listens on loopback only (127.0.0.1); "
+                         f"{host!r} is not an IPv4 loopback address. Nothing was started.")
+    return host
 
 
 READ_BACK = "Read the value back before writing again."
@@ -663,8 +684,8 @@ def register(app, audit=None):
     @app.route("/api/modbus/sim/start", methods=["POST"])
     def api_modbus_sim_start():
         body = request.get_json(silent=True) or {}
-        host = str(body.get("host", "127.0.0.1")).strip() or "127.0.0.1"
         try:
+            host = _loopback_host(body.get("host"))
             units = [_strict_int(u, "unit id", 1, 247)
                      for u in _tokens(body.get("units") or [1, 2, 3])][:32] or [1]
             port = _strict_int(body.get("port", SIM_DEFAULT_PORT), "port", 1, 65535)

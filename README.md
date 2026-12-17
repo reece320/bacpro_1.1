@@ -1403,6 +1403,8 @@ input registers 0–9 hold `500 + 3n`, coils alternate on/off, a float `21.5` si
 100, and a 32-bit counter `123456` at 110. Point the master at `127.0.0.1:5020` and every
 screen can be exercised — reads, formats, writes, scans — with no hardware and no risk.
 Unknown unit IDs deliberately stay silent, which is what makes the scan meaningful.
+The simulator listens on loopback (127.0.0.1) only: since 1.10 the API refuses any other
+address, so it can never appear on the site network as a device.
 
 ---
 
