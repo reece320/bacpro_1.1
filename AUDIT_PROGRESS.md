@@ -481,6 +481,42 @@ timing item. Collisions in the plain runs were between bacnet-stack nodes.
 | Windows 49966632879 | 5712ced | 824 passed, 2 skipped, 1 failed: test_offline_poll_load, 19 requests from 2 sockets, four groups at once (coarse Windows clock; fixed afff081) |
 | Linux 49977046758, Windows 49977044107 | 42a4c45 | pass |
 
+### Section 5 builds and fixes found on the way (17 Dec 2026, later)
+
+* `b6ae903` an adapter switch while registered with a BBMD left the BBMD's
+  Foreign Device Table pointing at the closed sender port until the next
+  renewal (half a TTL: 150 s at the default), so relayed broadcasts were
+  lost. The entry is now deleted before the sockets close and bacpro
+  registers again from the new socket.
+* `03c58ca` **resource leak**: a reader thread whose socket a re-bind had
+  closed never ended (it retried the closed socket every 20 ms for the life
+  of the process), and the re-bind waited a full second for each one. Six
+  adapter switches: 21 reader threads for 3 sockets and 20 s; now 3 threads
+  and under a second.
+* `7e5de89` stopping the demo network could kill its reader thread with an
+  AttributeError (stop() set the socket to None between the loop's check
+  and its read). Deterministic test.
+* `1fb3558` **Section 5: the BACnet/IP UDP port is a setting** (Settings ->
+  Adapters, 1024-65535, default 47808). The receiver re-binds at once, Who-Is
+  broadcasts go to the port, and an address typed without a port means it;
+  a typed port is kept. Devices already found keep the address and port they
+  answered from, so a write goes where it went before the change (test). A
+  bad port refuses the whole form (400, nothing saved, never clamped); the
+  demo network's port is refused while the demo runs (409), and the demo
+  says why it cannot start on the BACnet port. The Windows firewall check
+  and its warning follow the port; the rule keeps 47808 beside it.
+  BacnetClient now separates the receiver's bind port (`port`) from the
+  network's port (`bacnet_port`), because tests bind private receivers.
+  CONFORMANCE BIP-8: Deviation -> Pass (bacpypes3 device on another port,
+  addressed without a port). Browser test: refusal shown, receiver moves,
+  status bar and Network view show the port.
+* `37922dd` test fix: test_adapters' "line released between frames" read
+  the RTS level once while the MS/TP ring was still passing the token, so
+  it failed when the sample landed inside one of bacpro's own frames (once
+  in a full run on a loaded machine). It now checks the recorded order of
+  RTS changes and writes: a release between every two frames. Stricter:
+  with the release removed it fails at the first frame.
+
 ## Findings not yet fixed
 
 * Every attempt of a read walks the source ladder: one datagram per source
@@ -537,6 +573,14 @@ timing item. Collisions in the plain runs were between bacnet-stack nodes.
 * /api/modbus/sim/start accepts any bind host from the request.
 * pyflakes: server.py unused `started`; the `serial` availability import;
   simulator.py ANALOG_TYPES unused.
+* POST /api/settings with a JSON body that is not an object (a list, a
+  number) is a 500, not a 400 (settings.update(**body)). Phase 6.
+* A port typed in an address (`10.0.0.5:99999`) is not range-checked by
+  parse_address; the send fails later with an OS error. Phase 6.
+* README "how a read finds its route" (the ladder) says "direct on 47808";
+  with a port set in Settings that rung uses the set port. Phase 7 rewrite.
+* TEST_REPORT.md still records BN-07 as a fixed port: it is the v1.9
+  baseline report and is left as it was.
 
 ## In progress
 
@@ -555,6 +599,10 @@ timing item. Collisions in the plain runs were between bacnet-stack nodes.
 * Section 5 Modbus types are done: BADC/DCBA, 64-bit types, scaling, bit
   extraction, and a write confirmation showing the registers
   (ad726ee..ae6f198).
+* Section 5 BACnet UDP port is done (1fb3558). Section 5 value editors
+  (Integer, Positive Integer, Large Analog): the direct-write guard and the
+  32-bit exact writes are committed locally; the point list, the editors
+  and the settings migration are being tested.
 
 ## Next
 
@@ -562,9 +610,9 @@ timing item. Collisions in the plain runs were between bacnet-stack nodes.
   it is cheap): BVLC Forwarded-NPDU and foreign-device renewal against a
   bacpypes3 BBMD; Tframe_abort and the 501-octet limit with frames built by
   the test; Modbus gateway exceptions 10/11 against pymodbus.
-* Section 5 remaining builds (not Phase 5, so not held by the
-  checkpoint): a configurable BACnet UDP port (CONFORMANCE BIP-8); editors
-  for Integer, Positive Integer and Large Analog values (types 45, 48, 46).
+* Section 5 remaining build (not Phase 5, so not held by the checkpoint):
+  editors for Integer, Positive Integer and Large Analog values (types 45,
+  48, 46); in progress, see above.
 * Phase 4 after the soak: rerun the full matrix on base and head with the
   updated bench.py (quiet machine) and refresh BENCH.md.
 * tests that use `pytest.importorskip` for bacpypes3/pymodbus skip instead
