@@ -391,11 +391,17 @@ SILENT_AFTER = 2
 SILENT_SECONDS = 2.0
 _LIVENESS: dict[str, dict] = {}
 _LIVENESS_GUARD = threading.Lock()
+# Counts replies.  "Was anything heard after this mark?" compares counts, not
+# clock readings: on Python 3.11 under Windows time.time() moves in ~15.6 ms
+# steps, so a reply and a sweep that started a few milliseconds later had the
+# same timestamp and the sweep looked as if it had heard something.
+_HEARD_COUNT = itertools.count(1)
 
 
 def _heard(key: str) -> None:
     with _LIVENESS_GUARD:
-        _LIVENESS[key] = {"misses": 0, "heard": time.time()}
+        _LIVENESS[key] = {"misses": 0, "heard": time.time(),
+                          "seq": next(_HEARD_COUNT)}
 
 
 def _missed(key: str, count: int = 1) -> None:
@@ -411,7 +417,7 @@ def liveness_mark(key: str) -> tuple:
     """Snapshot to pass to ``silent_since`` once a sweep has finished."""
     with _LIVENESS_GUARD:
         entry = _LIVENESS.get(key) or {"misses": 0, "heard": 0.0}
-        return (time.time(), entry["misses"])
+        return (time.time(), entry["misses"], entry.get("seq", 0))
 
 
 def silent_since(key: str, mark: tuple) -> bool:
@@ -422,12 +428,12 @@ def silent_since(key: str, mark: tuple) -> bool:
     and an offline poll that gives up quickly (as it should) used to finish
     inside those two seconds and report every timed-out value as fresh.
     """
-    started, misses = mark
+    _started, misses, seq = mark
     with _LIVENESS_GUARD:
         entry = _LIVENESS.get(key)
         if not entry:
             return False
-        return entry["heard"] < started and entry["misses"] > misses
+        return entry.get("seq", 0) == seq and entry["misses"] > misses
 
 
 def device_silent(key: str) -> bool:

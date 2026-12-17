@@ -133,3 +133,45 @@ def test_a_retry_is_not_sent_once_the_controller_counts_as_silent(server, bsim_f
     assert sent <= len(ports) + 1, (f"{sent} datagrams from {len(ports)} sockets in "
                                     f"{took:.2f}s: {timeline}")
     assert took < timeout * 1.5, f"{took:.2f}s"
+
+
+class _CoarseClock:
+    """``time`` as Python 3.11 on Windows has it: ``time.time()`` moves in
+    steps of about 15.6 ms (GetSystemTimeAsFileTime; 3.13 changed to the
+    precise call).  Everything else is the real module."""
+    TICK = 1 / 64
+
+    def __getattr__(self, name):
+        return getattr(time, name)
+
+    def time(self):
+        return (time.time() // self.TICK) * self.TICK
+
+
+def test_a_sweep_that_heard_nothing_counts_as_silent_on_a_coarse_clock(server, monkeypatch):
+    """Found by the Windows CI run 49966632879 (Python 3.11): the offline poll
+    above sent four RPM groups at once from one socket (19 datagrams from two
+    sockets, limit 11).  The poll starts within a few milliseconds of the last
+    reply of the previous one, so on a clock that moves in 15.6 ms steps
+    "heard" and the sweep's start mark were the same number.  silent_since
+    compared them with ``<`` and so decided the probe group had heard
+    something: the remaining groups went out in parallel instead of one at a
+    time.  Whether a reply came after the mark is now a count of replies, not
+    a clock reading."""
+    monkeypatch.setattr(server, "time", _CoarseClock())
+    key = "coarse-clock|1"
+    try:
+        # A reply, then the sweep starts in the same tick and hears nothing.
+        server._heard(key)
+        mark = server.liveness_mark(key)
+        server._missed(key)
+        assert server.silent_since(key, mark), "nothing was heard after the mark"
+        # The sweep starts, then a reply comes in the same tick: not silent.
+        mark = server.liveness_mark(key)
+        server._missed(key)
+        server._heard(key)
+        server._missed(key)
+        assert not server.silent_since(key, mark), "a reply came after the mark"
+    finally:
+        with server._LIVENESS_GUARD:
+            server._LIVENESS.pop(key, None)
