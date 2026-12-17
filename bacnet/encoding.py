@@ -1,6 +1,6 @@
 """Minimal BACnet application/context tag encoder + decoder.
 
-Implements just enough of ASHRAE 135 clause 20 to build Who-Is / I-Am,
+Implements just enough of ASHRAE 135 clause 20 to build Who-Is / I-Am,  [clause not verified]
 ReadProperty and WriteProperty requests and to decode the replies.  No
 external dependencies.
 
@@ -14,12 +14,12 @@ Two rules matter and are easy to get wrong:
   caller that does ``data[offset]`` and then ``offset += length`` is only
   correct when ``length == 1``.
 * An *application-tagged* BOOLEAN has no contents octet at all: the value is
-  the tag's length/value/type field (clause 20.2.3), so TRUE is ``0x11`` and
+  the tag's length/value/type field (clause 20.2.3), so TRUE is ``0x11`` and  [clause not verified]
   FALSE is ``0x10``.  ``read_tag`` therefore reports a length of 0 for it and
   ``decode_app`` takes the value from the tag octet.  Reading the next octet
   as the value turned every FALSE into TRUE and shifted the rest of the list.
 * Tag numbers above 14 are carried in an extra octet after the initial one
-  (clause 20.2.1.2); constructed values such as BACnetPropertyStates use them.
+  (clause 20.2.1.2); constructed values such as BACnetPropertyStates use them.  [clause not verified]
 """
 from __future__ import annotations
 
@@ -64,7 +64,7 @@ def _initial(tag: int, context: bool, lvt: int) -> bytes:
 
 
 def tag_header(tag: int, context: bool, length: int) -> bytes:
-    """Encode a tag header for *length* octets of content (clause 20.2.1)."""
+    """Encode a tag header for *length* octets of content (clause 20.2.1).  [clause not verified]"""
     if length <= 4:
         return _initial(tag, context, length)
     if length <= 253:
@@ -75,7 +75,7 @@ def tag_header(tag: int, context: bool, length: int) -> bytes:
 
 
 def _min_unsigned(value: int) -> bytes:
-    """Minimum-octet big-endian unsigned (clause 20.2.4); never masked."""
+    """Minimum-octet big-endian unsigned (clause 20.2.4); never masked.  [clause not verified]"""
     value = int(value)
     if value < 0:
         raise ValueError("unsigned value cannot be negative")
@@ -90,7 +90,7 @@ def enc_null() -> bytes:
 
 def enc_bool(value: bool) -> bytes:
     """Application-tagged BOOLEAN: the value is the LVT field, no contents
-    octet (clause 20.2.3).  TRUE is ``0x11``, FALSE is ``0x10``."""
+    octet (clause 20.2.3).  TRUE is ``0x11``, FALSE is ``0x10``.  [clause not verified]"""
     return _initial(BOOLEAN, False, 1 if value else 0)
 
 
@@ -105,7 +105,7 @@ def enc_unsigned(value: int) -> bytes:
 
 
 def _min_signed(value: int) -> bytes:
-    """Minimum-octet two's-complement (clause 20.2.5)."""
+    """Minimum-octet two's-complement (clause 20.2.5).  [clause not verified]"""
     value = int(value)
     for size in range(1, 9):
         try:
@@ -341,7 +341,7 @@ def decode_app(tag: int, data: bytes, offset: int, length: int):
     if tag == NULL:
         return None, offset
     if tag == BOOLEAN:
-        # No contents octet (clause 20.2.3): the value is the LVT field of the
+        # No contents octet (clause 20.2.3): the value is the LVT field of the  [clause not verified]
         # initial octet, which for tag 1 always sits just before ``offset``.
         return bool(data[offset - 1] & 0x07), offset
     # Every other type carries *length* contents octets.  A frame cut short
@@ -378,7 +378,7 @@ def decode_app(tag: int, data: bytes, offset: int, length: int):
     if tag == ENUMERATED:
         return int.from_bytes(data[offset:offset + length], "big"), offset + length
     if tag == DATE:
-        # X'FF' in any octet means "unspecified" (clause 20.2.12); it is not
+        # X'FF' in any octet means "unspecified" (clause 20.2.12); it is not  [clause not verified]
         # the year 2155 or month 255.
         year, month, day, weekday = data[offset:offset + 4]
         return {"year": None if year == 0xFF else 1900 + year,

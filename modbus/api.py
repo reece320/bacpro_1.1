@@ -109,7 +109,7 @@ TCP_DIRECT_UNIT = 0xFF
 
 
 def _check_unit(raw, tcp: bool):
-    """A unit id, validated (MB-SL 2.2, MB-TCP 4.4.1).
+    """A unit id, validated (MB-SL 2.2, MB-TCP 4.4.1).  [clause not verified]
 
     0 is the broadcast address: every slave on the line acts on it and none
     answers, so a broadcast write cannot be confirmed and is refused here.
@@ -204,7 +204,7 @@ def _plan_write(kind, fmt, body, address):
 
     Returns ``(kind, values)`` where values are coil booleans or raw 16-bit
     registers.  Raises BadRequest for anything that does not fit: a value
-    outside the data type, too many items (MB-AP 6.11 / 6.12), or a block
+    outside the data type, too many items (MB-AP 6.11 / 6.12), or a block  [clause not verified]
     that runs past address 65535.
     """
     if kind in ("coil", "coils"):

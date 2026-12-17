@@ -154,7 +154,7 @@ SPEC = {
     # writes
     # The *default* can never be a life-safety slot (1-2); a one-off write at
     # 1 or 2 is still possible from the drawer, behind its own confirmation.
-    # Nor priority 6: the device's own minimum on/off slot (clause 19.2).
+    # Nor priority 6: the device's own minimum on/off slot (clause 19.2).  [clause not verified]
     "write_priority": (lambda v: _clean_priority(v), DEFAULT_PRIORITY),
     # Kept for old settings files but always True: the write confirmation
     # cannot be switched off.

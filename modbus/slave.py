@@ -100,7 +100,7 @@ class SlaveCore:
 
     def _check(self, start: int, count: int, size: int, function: int,
                limit: int | None = None):
-        """MB-AP 6.x request checks, in the order the standard's diagrams
+        """MB-AP 6.x request checks, in the order the standard's diagrams  [clause not verified]
         give them: quantity first (exception 03), then address (02)."""
         if limit is not None and not 1 <= count <= limit:
             raise mc.ModbusException(function, 0x03)
@@ -162,7 +162,7 @@ class SlaveCore:
                 selected = [(object_id, objects[object_id])]
             elif read_code in (1, 2, 3):
                 # Stream access starts at object_id; an id outside the
-                # category restarts at 0 (MB-AP 6.21).
+                # category restarts at 0 (MB-AP 6.21).  [clause not verified]
                 wanted = sorted(k for k in objects
                                 if k <= (0x02 if read_code == 1 else 0x7F))
                 if object_id not in wanted:
@@ -283,7 +283,7 @@ class ModbusTcpSlave(SlaveCore):
                 if body is None or len(body) < length - 1:
                     break
                 if proto != 0:
-                    continue        # MB-TCP 3.1.3: not a Modbus frame, ignore
+                    continue        # MB-TCP 3.1.3: not a Modbus frame, ignore  [clause not verified]
                 response = self.handle_pdu(unit, body)
                 if not response:
                     continue
@@ -437,7 +437,7 @@ class ModbusRtuSlave(SlaveCore):
         except mc.ModbusError:
             return False
         response = self.handle_pdu(unit, pdu)
-        if response and unit != 0:          # MB-SL 2.1: no reply to broadcast
+        if response and unit != 0:          # MB-SL 2.1: no reply to broadcast  [clause not verified]
             self.serial.write(mc.append_crc(bytes([unit]) + response))
         return True
 

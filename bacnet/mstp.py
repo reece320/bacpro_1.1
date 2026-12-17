@@ -1,11 +1,11 @@
-"""BACnet MS/TP data link layer (ASHRAE 135 clause 9) for USB / RS-485 adapters.
+"""BACnet MS/TP data link layer (ASHRAE 135 clause 9) for USB / RS-485 adapters.  [clause not verified]
 
 Layers, bottom up:
 
-* the frame codec and CRCs (clause 9.3, Annex G);
+* the frame codec and CRCs (clause 9.3, Annex G);  [clause not verified]
 * :class:`FrameReceiver` -- the byte-level Receive Frame state machine
-  (clause 9.5.4): preamble hunt, header CRC, data CRC, Tframe_abort;
-* :class:`MstpTransport` -- the Master Node state machine (clause 9.5.6):
+  (clause 9.5.4): preamble hunt, header CRC, data CRC, Tframe_abort;  [clause not verified]
+* :class:`MstpTransport` -- the Master Node state machine (clause 9.5.6):  [clause not verified]
   token passing, Poll For Master maintenance, token loss and regeneration,
   Reply Postponed -- plus a request queue, reply matching and the adapter
   diagnostics a commissioning engineer needs;
@@ -15,7 +15,7 @@ Layers, bottom up:
 Getting the frame layout exactly right matters more than anything else here:
 the Length field counts the data octets only, and a frame with no data (Token,
 Poll For Master, Reply To Poll For Master) has *no* data CRC.  The reference
-vector from Annex G -- a Token from station 0x05 to 0x10 -- is
+vector from Annex G -- a Token from station 0x05 to 0x10 -- is  [clause not verified]
 ``55 FF 00 10 05 00 00 8C`` and the test suite pins it.
 
 The transport is serial-library agnostic: anything with ``read``/``write``/
@@ -30,7 +30,7 @@ import time
 from typing import Callable, Optional
 
 # ---------------------------------------------------------------------------
-# Frame types (clause 9.3)
+# Frame types (clause 9.3)  [clause not verified]
 # ---------------------------------------------------------------------------
 FRAME_TOKEN = 0x00
 FRAME_POLL_FOR_MASTER = 0x01
@@ -69,7 +69,7 @@ MSTP_MAX_APDU = 480             # Max_APDU_Length_Accepted on MS/TP
 MAX_APDU_CODE_480 = 0x03        # the octet's low nibble for 480 octets
 
 # ---------------------------------------------------------------------------
-# Timing (clause 9.5.3), in seconds
+# Timing (clause 9.5.3), in seconds  [clause not verified]
 # ---------------------------------------------------------------------------
 T_NO_TOKEN = 0.500
 T_SLOT = 0.010
@@ -156,10 +156,10 @@ class _LinkLost(Exception):
 
 
 # ---------------------------------------------------------------------------
-# CRCs (clause 9.4.2 / Annex G)
+# CRCs (clause 9.4.2 / Annex G)  [clause not verified]
 # ---------------------------------------------------------------------------
 def _crc_header_step(data: int, crc: int) -> int:
-    """One octet of the MS/TP header CRC (Annex G.1)."""
+    """One octet of the MS/TP header CRC (Annex G.1).  [clause not verified]"""
     crc = (crc ^ data) & 0xFF
     crc = (crc ^ (crc << 1) ^ (crc << 2) ^ (crc << 3) ^ (crc << 4)
            ^ (crc << 5) ^ (crc << 6) ^ (crc << 7)) & 0xFFFF
@@ -167,7 +167,7 @@ def _crc_header_step(data: int, crc: int) -> int:
 
 
 def _crc_data_step(data: int, crc: int) -> int:
-    """One octet of the MS/TP data CRC (Annex G.2)."""
+    """One octet of the MS/TP data CRC (Annex G.2).  [clause not verified]"""
     low = ((crc & 0xFF) ^ data) & 0xFF
     return ((crc >> 8) ^ (low << 8) ^ (low << 3) ^ (low << 12)
             ^ (low >> 4) ^ (low & 0x0F) ^ ((low & 0x0F) << 7)) & 0xFFFF
@@ -225,7 +225,7 @@ class Frame:
 
 
 def build_frame(frame_type: int, dest: int, src: int, data: bytes = b"") -> bytes:
-    """Encode one MS/TP frame exactly as clause 9.3 lays it out.
+    """Encode one MS/TP frame exactly as clause 9.3 lays it out.  [clause not verified]
 
     ``55 FF | type dest src lenHi lenLo | headerCRC | data... | crcLo crcHi``
 
@@ -247,7 +247,7 @@ def build_frame(frame_type: int, dest: int, src: int, data: bytes = b"") -> byte
 
 
 class FrameReceiver:
-    """The Receive Frame state machine (clause 9.5.4), fed whole chunks.
+    """The Receive Frame state machine (clause 9.5.4), fed whole chunks.  [clause not verified]
 
     ``feed(chunk, now)`` returns a list of events: ``("frame", Frame)`` or
     ``("invalid", reason)``.  Octets are attributed as they arrive: once a
@@ -443,13 +443,13 @@ def parse_frame(buffer: bytes) -> Optional[Frame]:
 
 
 # ---------------------------------------------------------------------------
-# NPDU helpers (clause 6.2)
+# NPDU helpers (clause 6.2)  [clause not verified]
 # ---------------------------------------------------------------------------
 def encode_npdu(apdu: bytes, expecting_reply: bool = False,
                 dnet: Optional[int] = None, dadr: Optional[bytes] = None,
                 hop: int = 255, snet: Optional[int] = None,
                 sadr: Optional[bytes] = None) -> bytes:
-    """An NPDU (clause 6.2): DNET/DLEN/DADR, then SNET/SLEN/SADR, then the
+    """An NPDU (clause 6.2): DNET/DLEN/DADR, then SNET/SLEN/SADR, then the  [clause not verified]
     hop count, which is present only with a destination specifier.
 
     DNET 0xFFFF with an empty DADR is the global broadcast every router
@@ -472,7 +472,7 @@ def encode_npdu(apdu: bytes, expecting_reply: bool = False,
 def parse_npdu(npdu: bytes) -> Optional[dict]:
     """Split an NPDU into its routing information and APDU.
 
-    Field order is fixed by clause 6.2.2: DNET/DLEN/DADR, then SNET/SLEN/SADR,
+    Field order is fixed by clause 6.2.2: DNET/DLEN/DADR, then SNET/SLEN/SADR,  [clause not verified]
     then the hop count (present only with a destination specifier).
     """
     if len(npdu) < 2 or npdu[0] != 0x01:
@@ -531,7 +531,7 @@ def mstp_apdu(apdu: bytes) -> bytes:
 
     The IP encoders advertise a 1476-octet max APDU.  On MS/TP the most a
     frame can carry is 480, and that is what a station on MS/TP must say it
-    accepts (clause 20.1.2.5).  The octet is ``max-segments | max-APDU``.
+    accepts (clause 20.1.2.5).  The octet is ``max-segments | max-APDU``.  [clause not verified]
     """
     if len(apdu) >= 2 and (apdu[0] & 0xF0) == 0x00:
         # Clear segmented-response-accepted too: these requests take no segments.
@@ -600,7 +600,7 @@ class MstpTransport:
     polite: bacpro's safeguards for joining a trunk it does not own (stay
         silent on a line it cannot decode, let an idle sole-master token
         lapse now and then).  Simulated devices turn them off to behave like
-        plain clause 9 controllers.
+        plain clause 9 controllers.  [clause not verified]
     """
 
     def __init__(self, serial_port, mac: int = 1, max_master: int = 127,
@@ -990,7 +990,7 @@ class MstpTransport:
             entry["next_station"] = frame.dest
             entry["tokens"] += 1
 
-    # -- master node state machine (clause 9.5.6) -----------------------------
+    # -- master node state machine (clause 9.5.6) -----------------------------  [clause not verified]
     def _fsm(self, now: float):
         for _ in range(16):
             try:
@@ -2057,7 +2057,7 @@ def choose_mac(survey: dict, max_master: int = MAX_MASTER_MAC, avoid=(),
                ready_in: float = 0.3, now: Optional[float] = None) -> dict:
     """The free MAC that gets bacpro working on the ring soonest.
 
-    Clause 9.5.6.6: a master counts Npoll (50) token passes, then sweeps the
+    Clause 9.5.6.6: a master counts Npoll (50) token passes, then sweeps the  [clause not verified]
     addresses between itself and its next station and starts counting again
     when the sweep is done.  Most masters send one Poll For Master per token
     visit; some (bacnet-stack among them) sweep the whole gap in one hold of
@@ -2071,7 +2071,7 @@ def choose_mac(survey: dict, max_master: int = MAX_MASTER_MAC, avoid=(),
       master, within 50 rotations: bacpro takes the first free one.
 
     Joining is only half of it.  A master that has just joined does not know
-    its next station (clause 9.5.6.5, NextStationUnknown): it polls the
+    its next station (clause 9.5.6.5, NextStationUnknown): it polls the  [clause not verified]
     addresses after its own, one Tusage_timeout each, until a master answers,
     and holds the token -- the whole trunk waits -- while it does.  Joining
     right after the highest master means polling round to the lowest, about

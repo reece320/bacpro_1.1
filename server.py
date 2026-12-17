@@ -674,7 +674,7 @@ def _apdu_batch_size(address, props, cap: int = 64, device=None) -> int:
         props = [None] * max(1, props)
     props = list(props) or [None]
 
-    # BACnet/IP Annex J mandates 1476 bytes, so that is the honest default for
+    # BACnet/IP Annex J mandates 1476 bytes, so that is the honest default for  [clause not verified]
     # a device we have not discovered (loading by address never sees an I-Am).
     # MS/TP and the smaller B-ASC boxes advertise less; once we have heard the
     # device say so (I-Am or its Device object) the batch is sized to fit.
@@ -802,9 +802,9 @@ def parse_address(value: str) -> tuple[str, int]:
 
 
 MAX_DEVICE_INSTANCE = 4194302
-DEFAULT_WRITE_PRIORITY = 8          # ASHRAE 135 Table 19-1: manual operator
-LIFE_SAFETY_PRIORITIES = (1, 2)     # Table 19-1: manual / automatic life safety
-# Clause 19.2 / Table 19-1: priority 6 is the device's own minimum on/off
+DEFAULT_WRITE_PRIORITY = 8          # ASHRAE 135 Table 19-1: manual operator  [clause not verified]
+LIFE_SAFETY_PRIORITIES = (1, 2)     # Table 19-1: manual / automatic life safety  [clause not verified]
+# Clause 19.2 / Table 19-1: priority 6 is the device's own minimum on/off  [clause not verified]
 # slot.  The device writes it itself to hold a binary output for its minimum
 # time; an operator command there, or a NULL that releases it, defeats the
 # equipment protection.  Refused for writes and relinquishes alike.
@@ -3938,7 +3938,7 @@ def api_write():
                                  "minimum on/off timing and is never written "
                                  "or relinquished by bacpro. Use priority 8."}), 400
     if priority in LIFE_SAFETY_PRIORITIES and body.get("confirm_life_safety") is not True:
-        # ASHRAE 135 Table 19-1: 1 = manual life safety, 2 = automatic life
+        # ASHRAE 135 Table 19-1: 1 = manual life safety, 2 = automatic life  [clause not verified]
         # safety.  Writing or releasing one overrides fire/smoke logic, so the
         # caller must say so explicitly; the console asks the operator first.
         return jsonify({"error": f"Priority {priority} is reserved for life safety. "
@@ -4202,7 +4202,7 @@ def api_bbmd_register():
     raw = str(body.get("bbmd", "")).strip()
     if not raw:
         return jsonify({"error": "A BBMD address is required"}), 400
-    # J.5.2.1: Time-to-Live is an Unsigned16 number of seconds.
+    # J.5.2.1: Time-to-Live is an Unsigned16 number of seconds.  [clause not verified]
     ttl = _int_field(body, "ttl", 300, 1, 65535, "TTL (seconds)")
     try:
         target = _bbmd_target(raw)

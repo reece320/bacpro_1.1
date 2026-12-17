@@ -13,7 +13,7 @@ optionally:
   station never talked over another.
 
 :class:`MstpDevice` is a BACnet MS/TP controller on that bus: a full master
-node (the same clause 9.5.6 state machine bacpro runs) with one Device object
+node (the same clause 9.5.6 state machine bacpro runs) with one Device object  [clause not verified]
 and the simulator's point tables behind it.  It answers Who-Is, ReadProperty,
 ReadPropertyMultiple and WriteProperty, can postpone its replies, and Aborts
 anything that would not fit a 480-octet MS/TP APDU -- the way a real VAV
@@ -617,7 +617,7 @@ class MstpSlaveSim(BacnetSimulator):
         self._running = False
 
     def _loop(self):
-        # friendly-bohr's FrameReceiver (clause 9.5.4) replaces the old tuple
+        # friendly-bohr's FrameReceiver (clause 9.5.4) replaces the old tuple  [clause not verified]
         # parse_frame; frames with a bad CRC or length are dropped by it.
         receiver = FrameReceiver(this_station=self.mac)
         while self._running:

@@ -656,7 +656,7 @@ class BacnetSimulator:
                 continue
             if not self._owns(device, route):
                 continue
-            # Standard I-Am (ASHRAE 135 clause 16.9.2 / 21).  I-Am-Request is a
+            # Standard I-Am (ASHRAE 135 clause 16.9.2 / 21).  I-Am-Request is a  [clause not verified]
             # SEQUENCE of untagged fields, so every one is *application*
             # tagged: ObjectIdentifier, Unsigned max-APDU in octets (1476, not
             # the 4-bit size code 5), ENUMERATED segmentation and Unsigned
@@ -1115,7 +1115,7 @@ class BacnetSimulator:
 
     def _send_reject(self, invoke: int, service: int, addr, reason: int = 0,
                      device=None):
-        """Reject-PDU (clause 20.1.5): pdu type 6, original invoke id, reason.
+        """Reject-PDU (clause 20.1.5): pdu type 6, original invoke id, reason.  [clause not verified]
 
         There is no service octet in a Reject (``service`` is accepted only so
         existing callers keep working).  A routed device's reply carries its

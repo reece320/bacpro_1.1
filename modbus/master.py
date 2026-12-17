@@ -51,7 +51,7 @@ class TcpTransport(ModbusTransport):
         sock.setsockopt(socket.IPPROTO_TCP, socket.TCP_NODELAY, 1)
         self._sock = sock
 
-    # MBAP Length counts the unit id plus the PDU (MB-TCP 3.1.3): at least a
+    # MBAP Length counts the unit id plus the PDU (MB-TCP 3.1.3): at least a  [clause not verified]
     # unit and a function code, at most a unit and a 253-octet PDU.
     MBAP_MIN_LENGTH = 2
     MBAP_MAX_LENGTH = 254
@@ -246,7 +246,7 @@ class RtuTransport(ModbusTransport):
 
     @staticmethod
     def _gap_for(baudrate: float) -> float:
-        """t3.5 per Modbus over Serial Line 2.5.1.1.
+        """t3.5 per Modbus over Serial Line 2.5.1.1.  [clause not verified]
 
         3.5 character times (11 bits each) up to 19200 baud; above that the
         spec fixes t3.5 at 1.750 ms because slaves cannot time shorter gaps.
@@ -551,7 +551,7 @@ class ModbusMaster:
 
     @staticmethod
     def _refuse_broadcast(unit: int) -> None:
-        """Unit 0 is broadcast (MB-SL 2.2): every slave acts, none answers.
+        """Unit 0 is broadcast (MB-SL 2.2): every slave acts, none answers.  [clause not verified]
 
         The HTTP API already refuses it; this guard is here so that no other
         caller -- a sweep, a script, a future feature -- can broadcast a
@@ -669,7 +669,7 @@ class ModbusMaster:
         pdu = mc.build_read_request(function, address, count)
         response = self._exchange_pdu(pdu, unit, retries=retries, timeout=timeout)
         values = mc.parse_response(response)
-        # MB-AP 6.1-6.4: the byte count is exactly ceil(N/8) for bits and 2N
+        # MB-AP 6.1-6.4: the byte count is exactly ceil(N/8) for bits and 2N  [clause not verified]
         # for registers.  Any other size is a reply to some other request (a
         # gateway mix-up) and its values must not be shown against these
         # addresses.
@@ -702,7 +702,7 @@ class ModbusMaster:
     def _write(self, pdu: bytes, unit):
         response = self._exchange_pdu(pdu, unit, retries=0)
         mc.parse_response(response)
-        # MB-AP 6.5/6.6 echo the whole request; 6.11/6.12 echo address and
+        # MB-AP 6.5/6.6 echo the whole request; 6.11/6.12 echo address and  [clause not verified]
         # quantity.  Anything else means the slave did not do what we asked.
         expect = pdu if pdu[0] in (mc.FC_WRITE_SINGLE_COIL,
                                    mc.FC_WRITE_SINGLE_REGISTER) else pdu[:5]
@@ -731,7 +731,7 @@ class ModbusMaster:
                                    timeout: float | None = None) -> dict:
         """Read Device Identification (FC 43 / MEI 14) for one unit."""
         # Stream access (codes 1-3) may need several transactions: the slave
-        # sets More Follows and names the next object id (MB-AP 6.21).
+        # sets More Follows and names the next object id (MB-AP 6.21).  [clause not verified]
         objects: dict[int, str] = {}
         result = None
         next_object = object_id

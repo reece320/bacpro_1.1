@@ -60,7 +60,7 @@ BVLC_RESULT_CODES = {
 DEFAULT_PORT = 47808
 DEMO_PORT = 47809
 
-# Confirmed-Request header (clause 20.1.2).  Octet 0 carries the PDU type and
+# Confirmed-Request header (clause 20.1.2).  Octet 0 carries the PDU type and  [clause not verified]
 # the segmented-response-accepted (SA) bit; without SA a conformant device
 # never segments and answers a reply that does not fit in one APDU with
 # Abort segmentation-not-supported -- so a whole object list or a wide
@@ -83,7 +83,7 @@ def confirmed_header(invoke: int, service: int,
     """The four octets that open every Confirmed-Request APDU we send.
 
     Octet 1 is the PDU type with the segmented-response-accepted bit set only
-    when *segs_apdu* advertises segments (clause 20.1.2.4)."""
+    when *segs_apdu* advertises segments (clause 20.1.2.4).  [clause not verified]"""
     pdu = CONFIRMED_REQUEST if segs_apdu & 0x70 else 0x00
     return bytes([pdu, segs_apdu & 0x7F, invoke & 0xFF, service & 0xFF])
 
@@ -110,7 +110,7 @@ def _malformed_is_value_error(parse):
 def parse_iam(apdu: bytes):
     """Decode an I-Am APDU into ``(instance, max_apdu, segmentation, vendor)``.
 
-    ASHRAE 135 clause 16.9.2 (ASN.1 in clause 21) defines I-Am as
+    ASHRAE 135 clause 16.9.2 (ASN.1 in clause 21) defines I-Am as  [clause not verified]
 
         I-Am-Request ::= SEQUENCE {
             iAmDeviceIdentifier     BACnetObjectIdentifier,
@@ -979,7 +979,7 @@ class BacnetClient:
             return
 
         if pdu_type == 0x30 and (apdu[0] & 0x08):
-            # Segmented ComplexACK (clause 20.1.5): sequence number and proposed
+            # Segmented ComplexACK (clause 20.1.5): sequence number and proposed  [clause not verified]
             # window size sit between the invoke ID and the service-ACK choice,
             # and the service data arrives over several APDUs.
             self._handle_segment(apdu, addr, info)
@@ -1006,7 +1006,7 @@ class BacnetClient:
             elif pdu_type == 0x50:
                 slot["error"] = self._parse_error(apdu)
             elif pdu_type == 0x60:
-                # Reject-PDU (clause 20.1.5): type, original invoke ID, reason.
+                # Reject-PDU (clause 20.1.5): type, original invoke ID, reason.  [clause not verified]
                 # Keeping the reason in the message lets the caller tell a
                 # definitive "I do not implement this service" (reason 9) from
                 # a recoverable "that request was too big" (reason 7).  It is
@@ -1016,7 +1016,7 @@ class BacnetClient:
                 slot["error"] = BacnetError(
                     f"Request rejected by device ({reject_text(reason)})")
             else:
-                # Abort-PDU (clause 20.1.9): type|server, invoke ID, reason.
+                # Abort-PDU (clause 20.1.9): type|server, invoke ID, reason.  [clause not verified]
                 reason = apdu[2] if len(apdu) > 2 else None
                 slot["error"] = BacnetError(
                     f"Request aborted by device ({abort_text(reason)})")
@@ -1062,7 +1062,7 @@ class BacnetClient:
     def _handle_segment(self, apdu: bytes, addr, info=None):
         """Receive one segment of a segmented ComplexACK (ASHRAE 135 5.4.4).
 
-        Header (clause 20.1.5): type|SEG|MOR, invoke ID, sequence number,
+        Header (clause 20.1.5): type|SEG|MOR, invoke ID, sequence number,  [clause not verified]
         proposed window size, service-ACK choice -- the service choice is
         repeated in *every* segment and is not part of the service data.  The
         last segment is the one with MOR (more-follows) clear.
@@ -1132,7 +1132,7 @@ class BacnetClient:
 
     def _send_segment_ack(self, slot: dict, invoke: int, seq: int, window: int,
                           nak: bool = False):
-        """SegmentACK-PDU (clause 20.1.6), sent the way the request went."""
+        """SegmentACK-PDU (clause 20.1.6), sent the way the request went.  [clause not verified]"""
         # PDU type 4, negative-ACK bit, server bit clear (we are the client).
         ack = bytes([0x40 | (0x02 if nak else 0x00), invoke & 0xFF,
                      seq & 0xFF, window & 0xFF])
@@ -1395,10 +1395,10 @@ class BacnetClient:
         47808 receiver, then each adapter for a multi-homed host).  The
         destination never does:
 
-        * A B/IP address is an IP address *and* a UDP port (Annex J.1).  The
+        * A B/IP address is an IP address *and* a UDP port (Annex J.1).  The  [clause not verified]
           same host on 47808 is a different BACnet node, so a request for a
           device that answered from :47809 is never re-sent to :47808.
-        * A BBMD relays broadcasts only (Annex J.4.5).  A plain unicast sent to
+        * A BBMD relays broadcasts only (Annex J.4.5).  A plain unicast sent to  [clause not verified]
           a BBMD is processed by the BBMD itself, and a BBMD that is also a
           controller wrote its own object and reported success.  A relayed
           device is reached at its own B/IP address.
@@ -1992,7 +1992,7 @@ class BacnetClient:
 
         A segmented ComplexACK can legitimately take longer than one APDU
         timeout to arrive in full.  Each segment restarts the clock (the
-        segment timeout of clause 5.4), so a long object list is not cut off
+        segment timeout of clause 5.4), so a long object list is not cut off  [clause not verified]
         mid-transfer while a silent device still times out on schedule.
         """
         if event.wait(wait):
@@ -2396,7 +2396,7 @@ class BacnetClient:
         device-instance-range parameters, so a scan can be narrowed to a single
         controller or a block of ids instead of sweeping the whole network.
 
-        ASHRAE 135 clause 16.10.1 defines those parameters as context-tagged
+        ASHRAE 135 clause 16.10.1 defines those parameters as context-tagged  [clause not verified]
         UNSIGNED values ([0] low limit, [1] high limit) encoded with the minimum
         number of octets -- not as object identifiers.
 
@@ -2732,7 +2732,7 @@ class BacnetClient:
     def read_property_multiple(self, address: tuple, specs,
                                timeout: Optional[float] = None, retries: int = 0,
                                device: Optional[int] = None):
-        """Read many properties in one request (Clause 15.7 ReadPropertyMultiple).
+        """Read many properties in one request (Clause 15.7 ReadPropertyMultiple).  [clause not verified]
 
         ``specs`` is ``[(obj_type, instance, [prop_id | (prop_id, index), ...])]``.
         Returns ``{(obj_type, instance): {"properties": {...}, "errors": {...}}}``.

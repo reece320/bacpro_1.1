@@ -3716,7 +3716,7 @@ async function loadDevice(refresh) {
       (!tcp
         ? '<div class="field-row" style="margin-top:8px">' +
           '<label class="field" style="flex:0 0 92px"><span>Framing</span><select id="modParity" ' +
-          'title="Modbus over Serial Line 2.5.1: even parity is the standard default; no parity calls for 2 stop bits">' +
+          'title="Modbus serial line: even parity is the usual default; with no parity, use 2 stop bits">' +
           // value = parity + stop bits; 8N2 is the standard's no-parity mode,
           // 8N1 the common field variant.
           [["N1", "8N1"], ["E1", "8E1"], ["O1", "8O1"], ["N2", "8N2"]]
