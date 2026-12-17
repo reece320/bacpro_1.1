@@ -757,8 +757,35 @@ class BacnetClient:
         local_ip = local_ip or ""
         if local_ip == self.local_ip:
             return self.local_port
+        return self._rebind_moving_foreign(lambda: self._rebind(local_ip))
+
+    def _rebind_moving_foreign(self, change) -> int:
+        """Run *change* (which closes and re-opens every socket) and move a
+        foreign-device registration with it.
+
+        BVLC requests leave from a sender on an ephemeral port, and that port
+        is the address in the BBMD's Foreign Device Table.  A re-bind closes
+        it, so the entry would point at a dead port until the next renewal,
+        half a TTL later, and the BBMD's forwarded broadcasts would be lost
+        in between.  The entry is deleted while the old socket still exists,
+        and bacpro registers again from the new one.
+        """
+        foreign = getattr(self, "_foreign", None)
+        if foreign:
+            bbmd, ttl = tuple(foreign["bbmd"]), int(foreign["ttl"])
+            self.stop_foreign_registration(unregister=True)
         with self._sock_lock:
-            return self._rebind(local_ip)
+            local = change()
+        if foreign:
+            try:
+                result = self.start_foreign_registration(bbmd, ttl)
+            except Exception as exc:  # noqa: BLE001 - reported, never fatal
+                result = {"ok": False, "message": str(exc) or type(exc).__name__}
+            if not result.get("ok"):
+                log.warning("could not register with BBMD %s:%s again after the "
+                            "sockets changed: %s", bbmd[0], bbmd[1],
+                            result.get("message"))
+        return local
 
     def _rebind(self, local_ip: str) -> int:
         old = list(self.socks)
