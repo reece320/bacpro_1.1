@@ -1,0 +1,237 @@
+{
+ "1280x720": {
+  "errors": [],
+  "axe": [
+   {
+    "id": "color-contrast",
+    "impact": "serious",
+    "help": "Elements must meet minimum color contrast ratio thresholds",
+    "n": 60,
+    "targets": [
+     ".rail-foot",
+     "section[data-panel=\"bacnet\"] > .panel-head > h2",
+     "div[data-field=\"iface\"] > label > span > em",
+     "div[data-field=\"instance\"] > label > span > em"
+    ]
+   }
+  ],
+  "axeDrawer": [
+   {
+    "id": "aria-required-attr",
+    "impact": "critical",
+    "help": "Required ARIA attributes must be provided",
+    "n": 1,
+    "targets": [
+     ".drawer-resize"
+    ]
+   },
+   {
+    "id": "color-contrast",
+    "impact": "serious",
+    "help": "Elements must meet minimum color contrast ratio thresholds",
+    "n": 68,
+    "targets": [
+     ".rail-foot",
+     "section[data-panel=\"bacnet\"] > .panel-head > h2",
+     "div[data-field=\"iface\"] > label > span > em",
+     "div[data-field=\"instance\"] > label > span > em"
+    ]
+   }
+  ],
+  "facts": {
+   "docScrollX": false,
+   "wrapScrollX": false,
+   "visibleRows": 10,
+   "innerWidth": 1280,
+   "innerHeight": 720
+  }
+ },
+ "1366x768": {
+  "errors": [],
+  "axe": [
+   {
+    "id": "color-contrast",
+    "impact": "serious",
+    "help": "Elements must meet minimum color contrast ratio thresholds",
+    "n": 67,
+    "targets": [
+     ".rail-foot",
+     "section[data-panel=\"bacnet\"] > .panel-head > h2",
+     "div[data-field=\"iface\"] > label > span > em",
+     "div[data-field=\"instance\"] > label > span > em"
+    ]
+   }
+  ],
+  "axeDrawer": [
+   {
+    "id": "aria-required-attr",
+    "impact": "critical",
+    "help": "Required ARIA attributes must be provided",
+    "n": 1,
+    "targets": [
+     ".drawer-resize"
+    ]
+   },
+   {
+    "id": "color-contrast",
+    "impact": "serious",
+    "help": "Elements must meet minimum color contrast ratio thresholds",
+    "n": 75,
+    "targets": [
+     ".rail-foot",
+     "section[data-panel=\"bacnet\"] > .panel-head > h2",
+     "div[data-field=\"iface\"] > label > span > em",
+     "div[data-field=\"instance\"] > label > span > em"
+    ]
+   }
+  ],
+  "facts": {
+   "docScrollX": false,
+   "wrapScrollX": false,
+   "visibleRows": 12,
+   "innerWidth": 1366,
+   "innerHeight": 768
+  }
+ },
+ "1920x1080": {
+  "errors": [],
+  "axe": [
+   {
+    "id": "color-contrast",
+    "impact": "serious",
+    "help": "Elements must meet minimum color contrast ratio thresholds",
+    "n": 69,
+    "targets": [
+     ".rail-foot",
+     "section[data-panel=\"bacnet\"] > .panel-head > h2",
+     "div[data-field=\"iface\"] > label > span > em",
+     "div[data-field=\"instance\"] > label > span > em"
+    ]
+   }
+  ],
+  "axeDrawer": [
+   {
+    "id": "aria-required-attr",
+    "impact": "critical",
+    "help": "Required ARIA attributes must be provided",
+    "n": 1,
+    "targets": [
+     ".drawer-resize"
+    ]
+   },
+   {
+    "id": "color-contrast",
+    "impact": "serious",
+    "help": "Elements must meet minimum color contrast ratio thresholds",
+    "n": 78,
+    "targets": [
+     ".rail-foot",
+     "section[data-panel=\"bacnet\"] > .panel-head > h2",
+     "div[data-field=\"iface\"] > label > span > em",
+     "div[data-field=\"instance\"] > label > span > em"
+    ]
+   }
+  ],
+  "facts": {
+   "docScrollX": false,
+   "wrapScrollX": false,
+   "visibleRows": 13,
+   "innerWidth": 1920,
+   "innerHeight": 1080
+  }
+ },
+ "125pct": {
+  "errors": [],
+  "axe": [
+   {
+    "id": "color-contrast",
+    "impact": "serious",
+    "help": "Elements must meet minimum color contrast ratio thresholds",
+    "n": 71,
+    "targets": [
+     ".rail-foot",
+     "section[data-panel=\"bacnet\"] > .panel-head > h2",
+     "div[data-field=\"iface\"] > label > span > em",
+     "div[data-field=\"instance\"] > label > span > em"
+    ]
+   }
+  ],
+  "axeDrawer": [
+   {
+    "id": "aria-required-attr",
+    "impact": "critical",
+    "help": "Required ARIA attributes must be provided",
+    "n": 1,
+    "targets": [
+     ".drawer-resize"
+    ]
+   },
+   {
+    "id": "color-contrast",
+    "impact": "serious",
+    "help": "Elements must meet minimum color contrast ratio thresholds",
+    "n": 78,
+    "targets": [
+     ".rail-foot",
+     "section[data-panel=\"bacnet\"] > .panel-head > h2",
+     "div[data-field=\"iface\"] > label > span > em",
+     "div[data-field=\"instance\"] > label > span > em"
+    ]
+   }
+  ],
+  "facts": {
+   "docScrollX": false,
+   "wrapScrollX": false,
+   "visibleRows": 13,
+   "innerWidth": 1536,
+   "innerHeight": 864
+  }
+ },
+ "150pct": {
+  "errors": [],
+  "axe": [
+   {
+    "id": "color-contrast",
+    "impact": "serious",
+    "help": "Elements must meet minimum color contrast ratio thresholds",
+    "n": 60,
+    "targets": [
+     ".rail-foot",
+     "section[data-panel=\"bacnet\"] > .panel-head > h2",
+     "div[data-field=\"iface\"] > label > span > em",
+     "div[data-field=\"instance\"] > label > span > em"
+    ]
+   }
+  ],
+  "axeDrawer": [
+   {
+    "id": "aria-required-attr",
+    "impact": "critical",
+    "help": "Required ARIA attributes must be provided",
+    "n": 1,
+    "targets": [
+     ".drawer-resize"
+    ]
+   },
+   {
+    "id": "color-contrast",
+    "impact": "serious",
+    "help": "Elements must meet minimum color contrast ratio thresholds",
+    "n": 68,
+    "targets": [
+     ".rail-foot",
+     "section[data-panel=\"bacnet\"] > .panel-head > h2",
+     "div[data-field=\"iface\"] > label > span > em",
+     "div[data-field=\"instance\"] > label > span > em"
+    ]
+   }
+  ],
+  "facts": {
+   "docScrollX": false,
+   "wrapScrollX": false,
+   "visibleRows": 10,
+   "innerWidth": 1280,
+   "innerHeight": 720
+  }
+ }
+}

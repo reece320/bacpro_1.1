@@ -1,0 +1,67 @@
+{
+ "label": "head",
+ "repo": "/home/user/bacpro_1.1",
+ "commit": "ae6f198",
+ "when": "2026-12-17 07:29:51",
+ "python": "3.13.18",
+ "runs": [
+  {
+   "scenario": "load_200",
+   "condition": "40/0",
+   "median": 0.30980619199999637,
+   "runs": [
+    {
+     "open_s": 0.30980619199999637,
+     "poll_s": 0.13579425299997183,
+     "status": 200,
+     "points": 200,
+     "with_value": 200,
+     "poll_with_value": 200,
+     "stale": false,
+     "expected": 200,
+     "max_in_flight": 4,
+     "datagrams_in": 28,
+     "datagrams_out": 41
+    }
+   ]
+  },
+  {
+   "scenario": "load_3000",
+   "condition": "40/0",
+   "median": 2.1621713449999334,
+   "runs": [
+    {
+     "open_s": 2.1621713449999334,
+     "poll_s": 0.8416688620000059,
+     "status": 200,
+     "points": 3000,
+     "with_value": 3000,
+     "poll_with_value": 3000,
+     "stale": false,
+     "expected": 3000,
+     "max_in_flight": 4,
+     "datagrams_in": 251,
+     "datagrams_out": 264
+    }
+   ]
+  },
+  {
+   "scenario": "write",
+   "condition": "40/0",
+   "median": 0.08448558999998568,
+   "runs": [
+    {
+     "write_s": 0.08448558999998568,
+     "write_cold_s": 0.12616576700008864,
+     "status": 200,
+     "open_status": 200,
+     "read_back": 20.700000762939453,
+     "value": 20.7,
+     "max_in_flight": 1,
+     "datagrams_in": 12,
+     "datagrams_out": 13
+    }
+   ]
+  }
+ ]
+}

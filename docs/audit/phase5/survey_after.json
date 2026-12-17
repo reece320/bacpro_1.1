@@ -1,0 +1,62 @@
+{
+ "1280x720": {
+  "errors": [],
+  "axe": [],
+  "axeDrawer": [],
+  "facts": {
+   "docScrollX": false,
+   "wrapScrollX": false,
+   "visibleRows": 12,
+   "innerWidth": 1280,
+   "innerHeight": 720
+  }
+ },
+ "1366x768": {
+  "errors": [],
+  "axe": [],
+  "axeDrawer": [],
+  "facts": {
+   "docScrollX": false,
+   "wrapScrollX": false,
+   "visibleRows": 13,
+   "innerWidth": 1366,
+   "innerHeight": 768
+  }
+ },
+ "1920x1080": {
+  "errors": [],
+  "axe": [],
+  "axeDrawer": [],
+  "facts": {
+   "docScrollX": false,
+   "wrapScrollX": false,
+   "visibleRows": 14,
+   "innerWidth": 1920,
+   "innerHeight": 1080
+  }
+ },
+ "125pct": {
+  "errors": [],
+  "axe": [],
+  "axeDrawer": [],
+  "facts": {
+   "docScrollX": false,
+   "wrapScrollX": false,
+   "visibleRows": 14,
+   "innerWidth": 1536,
+   "innerHeight": 864
+  }
+ },
+ "150pct": {
+  "errors": [],
+  "axe": [],
+  "axeDrawer": [],
+  "facts": {
+   "docScrollX": false,
+   "wrapScrollX": false,
+   "visibleRows": 12,
+   "innerWidth": 1280,
+   "innerHeight": 720
+  }
+ }
+}

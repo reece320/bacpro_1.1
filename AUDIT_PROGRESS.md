@@ -540,12 +540,21 @@ timing item. Collisions in the plain runs were between bacnet-stack nodes.
 
 ## In progress
 
-* Phase 4: tools/bench.py (a8b5bf1) full matrix on baseline c0991fa and
-  head; then fixes for what misses a target or is slower than baseline.
-  First smoke figures: the Modbus sweep takes 3.2 s on both (8 rounds of
-  0.4 s, 32 probes wide, one new TCP connection per probe); 3,000 points
-  open in 0.3 s at 0 ms but 2.3 s at 40 ms round trip, bounded by the
-  Balanced pace (4 requests in flight per controller).
+* **Waiting for approval (brief section 6): Phase 5.** The before and
+  proposed after of the points screen, with the change list, are in
+  docs/audit/PHASE5_PROPOSAL.md and docs/audit/phase5/. The proposed code
+  is on a local branch only (not pushed, not on audit/v1.10). The same
+  document asks for two Phase 4 decisions: (A) requests in flight per
+  controller at the Balanced pace (4 now, v1.9 had 8), and (B) the Modbus
+  sweep's 32 parallel TCP connections. No Phase 5 change is made until
+  the answer comes.
+* Phase 4: the full matrix ran (docs/audit/BENCH.md). Fixed: the RPM probe
+  reads the object count (bf55455); bench.py times load and write the way
+  the console does them (2149768). The 4-hour soak (tools/soak.py) started
+  07:34 UTC; its verdict goes here when it ends.
+* Section 5 Modbus types are done: BADC/DCBA, 64-bit types, scaling, bit
+  extraction, and a write confirmation showing the registers
+  (ad726ee..ae6f198).
 
 ## Next
 
@@ -553,8 +562,11 @@ timing item. Collisions in the plain runs were between bacnet-stack nodes.
   it is cheap): BVLC Forwarded-NPDU and foreign-device renewal against a
   bacpypes3 BBMD; Tframe_abort and the 501-octet limit with frames built by
   the test; Modbus gateway exceptions 10/11 against pymodbus.
-* Phase 3 remainder: Modbus point accuracy (scaling, word order, signed
-  types) against pymodbus belongs with the Section 5 data-type work.
+* Section 5 remaining builds (not Phase 5, so not held by the
+  checkpoint): a configurable BACnet UDP port (CONFORMANCE BIP-8); editors
+  for Integer, Positive Integer and Large Analog values (types 45, 48, 46).
+* Phase 4 after the soak: rerun the full matrix on base and head with the
+  updated bench.py (quiet machine) and refresh BENCH.md.
 * tests that use `pytest.importorskip` for bacpypes3/pymodbus skip instead
   of failing under BACPRO_REQUIRE_ORACLES; route them through
   testenv.pytest_skip (Phase 6).
