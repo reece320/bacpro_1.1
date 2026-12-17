@@ -3631,16 +3631,34 @@ async function loadDevice(refresh) {
     { value: 1, label: "Coils (01)" },
     { value: 2, label: "Discrete inputs (02)" },
   ];
+  // The byte order is spelt out: the same four bytes read as four different
+  // numbers, and a wrong guess shows a plausible wrong value.
+  const MOD_ORDERS = {
+    32: [["", "ABCD"], ["s", "CDAB, word swap"], ["b", "BADC, byte swap"], ["r", "DCBA"]],
+    64: [["", "ABCDEFGH"], ["s", "GHEFCDAB, word swap"], ["b", "BADCFEHG, byte swap"],
+         ["r", "HGFEDCBA"]],
+  };
   const MOD_FORMATS = [
-    { value: "u16", label: "Unsigned 16-bit" },
-    { value: "i16", label: "Signed 16-bit" },
-    { value: "u32", label: "Unsigned 32-bit" },
-    { value: "i32", label: "Signed 32-bit" },
-    { value: "f32", label: "Float 32-bit" },
-    { value: "f32s", label: "Float 32-bit (word swap)" },
-    { value: "hex", label: "Hex" },
-    { value: "bin", label: "Binary" },
+    { value: "u16", label: "Unsigned 16-bit", group: "16-bit" },
+    { value: "i16", label: "Signed 16-bit", group: "16-bit" },
   ];
+  [32, 64].forEach((bits) => {
+    [["u", "Unsigned"], ["i", "Signed"], ["f", "Float"]].forEach(([kind, name]) => {
+      MOD_ORDERS[bits].forEach(([suffix, order]) => {
+        MOD_FORMATS.push({ value: `${kind}${bits}${suffix}`,
+                           label: `${name} ${bits}-bit (${order})`, group: `${bits}-bit` });
+      });
+    });
+  });
+  MOD_FORMATS.push({ value: "hex", label: "Hex", group: "Raw" },
+                   { value: "bin", label: "Binary", group: "Raw" });
+
+  /* Registers one value of a format takes (the server's format_width). */
+  function modFormatWidth(fmt) {
+    if (/64/.test(fmt)) return 4;
+    if (/32/.test(fmt)) return 2;
+    return 1;
+  }
 
   function modFraming(m) {
     return `${m.parity || "N"}${m.stopbits || 1}`;
@@ -3731,12 +3749,18 @@ async function loadDevice(refresh) {
   }
 
   function modOption(list, selected) {
-    return list
-      .map(
-        (item) =>
-          `<option value="${item.value}"${String(item.value) === String(selected) ? " selected" : ""}>${esc(item.label)}</option>`
-      )
-      .join("");
+    let html = "";
+    let group = null;
+    list.forEach((item) => {
+      if (item.group !== group) {
+        if (group) html += "</optgroup>";
+        group = item.group || null;
+        if (group) html += `<optgroup label="${esc(group)}">`;
+      }
+      html += `<option value="${item.value}"${String(item.value) === String(selected) ? " selected" : ""}>${esc(item.label)}</option>`;
+    });
+    if (group) html += "</optgroup>";
+    return html;
   }
 
   function renderModbusPanel() {
@@ -4138,8 +4162,7 @@ async function loadDevice(refresh) {
     }
     const bits = m.function === 1 || m.function === 2;
     const formatted = m.formatted || [];
-    const wide = ["u32", "i32", "f32", "u32s", "i32s", "f32s"].includes(m.format);
-    const width = wide ? 2 : 1;
+    const width = modFormatWidth(m.format);
     const rows = m.rows
       .map((row, index) => {
         if (bits) {
@@ -4359,7 +4382,9 @@ async function loadDevice(refresh) {
     } else if (m.writeKind === "coils") {
       body.values = raw.split(/[\s,]+/).filter(Boolean).map((tok) => /^(1|true|on)$/i.test(tok));
     } else if (m.writeKind === "register") {
-      body.value = m.writeFormat === "f32" || m.writeFormat === "f32s" ? Number(raw) : raw;
+      // Sent as typed: the server parses it in the chosen format (a 64-bit
+      // integer would lose digits as a JavaScript number).
+      body.value = raw;
     } else {
       body.values = raw.split(/[\s,]+/).filter(Boolean);
       // Every token is validated and encoded by the server in the chosen format.

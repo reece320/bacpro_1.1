@@ -336,23 +336,72 @@ def parse_device_id_response(pdu: bytes) -> dict:
 # ---------------------------------------------------------------------------
 # Register data formats
 # ---------------------------------------------------------------------------
-FORMATS = (
-    "u16", "i16", "u32", "i32", "f32", "f32s",
-    "u32s", "i32s", "hex", "bin",
-)
+# Multi-register formats are <kind><bits><order>: kind u (unsigned), i
+# (signed) or f (IEEE-754 float); bits 32 or 64; order "" for the value's
+# bytes in natural order (ABCD, ABCDEFGH), "s" for the registers in reverse
+# order (word swap: CDAB, GHEFCDAB), "b" for the bytes swapped inside each
+# register (BADC, BADCFEHG) and "r" for both (DCBA, HGFEDCBA).  The names
+# that existed before v1.10 keep their meaning.
+_KINDS = {"u": "Unsigned", "i": "Signed", "f": "Float"}
+_ORDERS = {"": ("ABCD", "ABCDEFGH"), "s": ("CDAB", "GHEFCDAB"),
+           "b": ("BADC", "BADCFEHG"), "r": ("DCBA", "HGFEDCBA")}
+_WIDE = tuple(f"{kind}{bits}{order}" for bits in (32, 64) for order in ("", "s", "b", "r")
+              for kind in ("u", "i", "f"))
+
+FORMATS = ("u16", "i16", "hex", "bin") + _WIDE
 
 FORMAT_LABELS = {
     "u16": "Unsigned 16",
     "i16": "Signed 16",
-    "u32": "Unsigned 32",
-    "i32": "Signed 32",
-    "f32": "Float 32 (ABCD)",
-    "f32s": "Float 32 (CDAB)",
-    "u32s": "Unsigned 32 (CDAB)",
-    "i32s": "Signed 32 (CDAB)",
     "hex": "Hex",
     "bin": "Binary",
 }
+for _fmt in _WIDE:
+    _bits = 32 if "32" in _fmt else 64
+    _order = _fmt[len(_fmt[0]) + 2:]
+    FORMAT_LABELS[_fmt] = (f"{_KINDS[_fmt[0]]} {_bits} "
+                           f"({_ORDERS[_order][0 if _bits == 32 else 1]})")
+# The pre-v1.10 labels, unchanged ("Unsigned 32" was always ABCD).
+FORMAT_LABELS.update({"u32": "Unsigned 32", "i32": "Signed 32"})
+
+
+def format_width(fmt: str) -> int:
+    """Registers one value of *fmt* takes: 1, 2 or 4."""
+    if fmt not in FORMATS:
+        raise ValueError(f"unknown format {fmt!r}")
+    if fmt in ("u16", "i16", "hex", "bin"):
+        return 1
+    return 2 if "32" in fmt else 4
+
+
+def _wide_spec(fmt: str):
+    """(struct code, word reverse?, byte swap?) for a multi-register format."""
+    kind, bits, order = fmt[0], (32 if "32" in fmt else 64), fmt[3:]
+    code = {("u", 32): ">I", ("i", 32): ">i", ("f", 32): ">f",
+            ("u", 64): ">Q", ("i", 64): ">q", ("f", 64): ">d"}[(kind, bits)]
+    return code, order in ("s", "r"), order in ("b", "r")
+
+
+def _swap_bytes(data: bytes) -> bytes:
+    out = bytearray(data)
+    out[0::2], out[1::2] = data[1::2], data[0::2]
+    return bytes(out)
+
+
+def _registers_to_bytes(registers, fmt: str) -> bytes:
+    """The value's bytes in natural (big-endian) order from its registers."""
+    _code, reverse, swap = _wide_spec(fmt)
+    words = list(registers)[::-1] if reverse else list(registers)
+    data = struct.pack(f">{len(words)}H", *words)
+    return _swap_bytes(data) if swap else data
+
+
+def _bytes_to_registers(data: bytes, fmt: str) -> list[int]:
+    _code, reverse, swap = _wide_spec(fmt)
+    if swap:
+        data = _swap_bytes(data)
+    words = list(struct.unpack(f">{len(data) // 2}H", data))
+    return words[::-1] if reverse else words
 
 
 def format_registers(registers, fmt: str = "u16"):
@@ -379,29 +428,27 @@ def format_registers(registers, fmt: str = "u16"):
                 out.append(f"{r:016b}")
         return out
 
+    width = format_width(fmt)
+    code = _wide_spec(fmt)[0]
     out = []
-    for i in range(0, len(registers) - 1, 2):
-        hi, lo = registers[i], registers[i + 1]
-        if fmt in ("f32", "u32", "i32"):
-            raw = struct.pack(">HH", hi, lo)
-        else:  # word-swapped
-            raw = struct.pack(">HH", lo, hi)
-        if fmt in ("f32", "f32s"):
-            out.append(struct.unpack(">f", raw)[0])
-        elif fmt in ("u32", "u32s"):
-            out.append(struct.unpack(">I", raw)[0])
-        else:
-            out.append(struct.unpack(">i", raw)[0])
+    for i in range(0, len(registers) - width + 1, width):
+        raw = _registers_to_bytes(registers[i:i + width], fmt)
+        out.append(struct.unpack(code, raw)[0])
     return out
 
 
 RANGES = {
     "u16": (0, 0xFFFF), "hex": (0, 0xFFFF), "bin": (0, 0xFFFF),
     "i16": (-0x8000, 0x7FFF),
-    "u32": (0, 0xFFFFFFFF), "u32s": (0, 0xFFFFFFFF),
-    "i32": (-0x80000000, 0x7FFFFFFF), "i32s": (-0x80000000, 0x7FFFFFFF),
 }
+for _fmt in _WIDE:
+    if _fmt[0] == "u":
+        RANGES[_fmt] = (0, (1 << (32 if "32" in _fmt else 64)) - 1)
+    elif _fmt[0] == "i":
+        _half = 1 << (31 if "32" in _fmt else 63)
+        RANGES[_fmt] = (-_half, _half - 1)
 F32_MAX = 3.4028234663852886e38
+F64_MAX = 1.7976931348623157e308
 
 
 def parse_value(value, fmt: str = "u16"):
@@ -415,10 +462,11 @@ def parse_value(value, fmt: str = "u16"):
         raise ValueError(f"unknown format {fmt}")
     if isinstance(value, bool):
         raise ValueError("a register value cannot be true/false")
-    if fmt in ("f32", "f32s"):
+    if fmt[0] == "f":
         number = float(value)
-        if number != number or abs(number) > F32_MAX:
-            raise ValueError(f"{value!r} does not fit a 32-bit float")
+        limit = F32_MAX if "32" in fmt else F64_MAX
+        if number != number or abs(number) > limit:
+            raise ValueError(f"{value!r} does not fit a {32 if '32' in fmt else 64}-bit float")
         return number
     if isinstance(value, str):
         text = value.strip()
@@ -448,16 +496,7 @@ def encode_registers(value, fmt: str = "u16") -> list[int]:
         return [number]
     if fmt == "i16":
         return [struct.unpack(">H", struct.pack(">h", number))[0]]
-    if fmt in ("f32", "f32s"):
-        raw = struct.pack(">f", number)
-    elif fmt in ("u32", "u32s"):
-        raw = struct.pack(">I", number)
-    else:
-        raw = struct.pack(">i", number)
-    hi, lo = struct.unpack(">HH", raw)
-    if fmt.endswith("s"):
-        return [lo, hi]
-    return [hi, lo]
+    return _bytes_to_registers(struct.pack(_wide_spec(fmt)[0], number), fmt)
 
 
 def registers_to_int(registers) -> int:

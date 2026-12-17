@@ -172,10 +172,12 @@ def test_known_vectors_decode(fmt, value, regs):
     assert mc.format_registers(regs, fmt)[0] == pytest.approx(value)
 
 
-def test_byte_order_gap_documented():
-    """MB-11 -- gap: BADC/DCBA, FLOAT64 and INT64 are not offered."""
-    for fmt in ("f32bs", "f64", "i64"):
-        assert fmt not in mc.FORMATS
+def test_byte_orders_and_64_bit_types_are_offered():
+    """MB-11 -- the gap this test used to record (BADC/DCBA, FLOAT64 and
+    INT64 not offered) is closed in v1.10; the values are checked against
+    pymodbus and hand-worked vectors in tests/test_modbus_types.py."""
+    for fmt in ("f32b", "f32r", "u32b", "i32r", "f64", "i64", "u64s", "f64r"):
+        assert fmt in mc.FORMATS
 
 
 # ---------------------------------------------------------------- exceptions

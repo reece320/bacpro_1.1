@@ -1303,10 +1303,13 @@ The viewer reads 1–125 registers or 1–2000 coils at a time from any of the f
 | Discrete inputs | 02 | 0–65535 (10001–) |
 
 Each row shows the address, the raw register word(s), hex, and a decoded value. **Format**
-changes the decoding without another read: unsigned/signed 16-bit, unsigned/signed 32-bit,
-32-bit float, hex, binary, ASCII, and both word orders for 32-bit values. 32-bit formats
-consume two registers and the second row is marked as a continuation, so a float spread
-across 40001/40002 reads as one number.
+changes the decoding without another read: unsigned/signed 16-bit, unsigned/signed/float
+32-bit and 64-bit, hex and binary. Every 32- and 64-bit type comes in all four byte orders,
+named by where the value's bytes land: ABCD (natural), CDAB (word swap), BADC (byte swap)
+and DCBA for 32-bit, and ABCDEFGH, GHEFCDAB, BADCFEHG and HGFEDCBA for 64-bit. A 32-bit
+value takes two registers and a 64-bit one four; the rows after the first are marked as a
+continuation, so a float spread across 40001/40002 reads as one number. 64-bit integers are
+sent to the server as typed, so no digits are lost.
 
 ### Writing
 
