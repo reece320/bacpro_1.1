@@ -819,7 +819,7 @@ behaviour rather than decoration:
 | Routing & BBMD | BBMD address, foreign-device TTL, auto-registration, hidden networks |
 | Adapters | Preferred network card, extra directed broadcast addresses |
 | Cache & export | Cache lifetime in hours, CSV or JSON export, three cache-clearing buttons |
-| Object types | The nine point types plus the ten optional non-point types |
+| Object types | The point types (the nine standard ones, and since 1.10 Integer, Positive Integer and Large Analog Value) plus the ten optional non-point types |
 
 Every key is clamped on the server (`settings.SPEC` holds a cleaner and a default for each),
 so an old file or a hand-edited one still loads. Clearing the cache drops the in-memory
@@ -962,7 +962,9 @@ records `(device, type)` in `NO_VALUE_TYPES` and stops asking. A controller that
 with the map pays for the discovery once, not on every poll.
 
 **Settings.** A new Settings view in the rail lets the operator choose which object types
-are discovered at all. The nine point types are on by default; Calendar, File, Program,
+are discovered at all. The point types are on by default (since 1.10 that includes Integer,
+Positive Integer and Large Analog Value; a settings file still holding the old default list
+gains them, any other list is left as the operator chose it); Calendar, File, Program,
 Trend Log, Event Log, Notification Class, Event Enrollment, Schedule and Network Port are
 off. Turning a type off means the walk never asks for it, which is the single biggest lever
 on load time for a controller like this one. The choice is saved to `settings.json` in the
@@ -1193,9 +1195,12 @@ value** link discards your pending entry and re-syncs immediately.
 | AO, BO, MSO | Yes — commandable (always have a priority array) |
 | AV, BV, MSV with a priority array | Yes — commandable |
 | AV, BV, MSV without a priority array | Yes — **direct write** (see below) |
+| Integer Value (45), Large Analog Value (46), Positive Integer Value (48) | Yes — commandable with a priority array, **direct write** without one |
 | AI, BI, MSI | No — inputs are read-only; the device returns *write access denied* |
+| Device object | Read-only properties only |
 
-A priority array is optional on Analog, Binary and Multi-state Value objects. Where a
+A priority array is optional on Analog, Binary and Multi-state Value objects, and on
+Integer, Large Analog and Positive Integer Value objects. Where a
 controller has none, a write ignores the priority, replaces the value outright and stays
 until someone writes another value; there is nothing to relinquish. bacpro reads the
 point's priority array once before the first write. Where there is none, the drawer
@@ -1203,7 +1208,19 @@ offers a **direct write** with no priority and no Relinquish button, and the con
 says the value cannot be relinquished. The API refuses such a write with HTTP 409
 (`no_priority_array: true`) until it is resent with `confirm_no_priority_array: true`,
 then sends it without a priority; it refuses a relinquish before anything is sent.
-| Device object | Read-only properties only |
+
+**Integer, Positive Integer and Large Analog Values (1.10).** These are walked like the
+other point types and shown exactly: a Positive Integer Value of 9007199254740993 reads as
+that number, not rounded through a float. The drawer gives Integer and Positive Integer
+Values a whole-number editor and Large Analog Values a number editor, with the same
+priority, confirmation and relinquish rules as an Analog Value. A whole number is sent
+exactly as typed. bacpro refuses, before the confirmation and before anything is sent, a
+fraction for an integer, a negative number for a Positive Integer Value, and anything
+outside 32 bits (Integer Value -2147483648 to 2147483647, Positive Integer Value 0 to
+4294967295). The 32-bit limit is deliberate: bacpypes3 0.2.0, a widely used stack, encodes
+an Integer outside signed 32 bits wrongly, so a controller may not hold a wider value as
+sent. Wider values already in a controller are still read and shown. A Large Analog Value
+is written as a Double, so 0.1 arrives as the Double 0.1.
 
 bacpro surfaces the device's own error, decoded with the ASHRAE 135 enumerations — for
 example `write-access-denied (class property, code 40)`, `value-out-of-range`,

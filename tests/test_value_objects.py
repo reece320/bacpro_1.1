@@ -13,9 +13,15 @@ widely used stack, encodes an Integer outside signed 32 bits wrongly (2**40
 goes out as 0), so a controller may not hold a wider value as sent.  A Large
 Analog Value is a Double: 0.1 goes out as the Double 0.1.
 
+Walk and display: the three types are walked by default (a settings file
+from before 1.10 with the old default list gains them; any other list is
+the operator's choice), Positive Integer Value can be enabled at all (the
+type filter refused 48), and values are shown exactly.
+
 Independent evidence: a bacpypes3 device holds the objects; the encodings
 are compared with bacpypes3's own encoder.
 """
+import importlib.util
 import os
 import sys
 
@@ -32,9 +38,7 @@ BIG = 9007199254740993          # 2**53 + 1: not representable as a float
 
 
 def _need_b3():
-    try:
-        import bacpypes3  # noqa: F401
-    except ImportError:
+    if importlib.util.find_spec("bacpypes3") is None:
         testenv.pytest_skip("bacpypes3 is not installed")
 
 
@@ -99,6 +103,38 @@ def _point(dev, obj_type, name):
             "device_instance": INST, "point_name": name, "device_name": "B3-Values"}
 
 
+# ------------------------------------------------------------- settings
+def test_the_three_types_are_walked_by_default(server):
+    for t in (45, 46, 48):
+        assert t in server.settings.POINT_TYPES
+        assert t in server.settings.DEFAULT_ENABLED
+    clean = server.settings.SPEC["enabled_types"][0]
+    assert clean([0, 48, 45]) == [0, 45, 48]
+
+
+def test_an_old_settings_file_with_the_old_default_gains_the_new_types(tmp_path, server):
+    import json
+    import settings as S
+    path = tmp_path / "settings.json"
+    old = [0, 1, 2, 3, 4, 5, 13, 14, 19]
+    keep = S.snapshot()
+    try:
+        path.write_text(json.dumps({"version": 2, "enabled_types": old}))
+        S.configure(str(path))
+        assert S.get("enabled_types") == old + [45, 46, 48]
+        # A list the operator chose is kept as it is.
+        path.write_text(json.dumps({"version": 2, "enabled_types": [0, 1, 2]}))
+        S.configure(str(path))
+        assert S.get("enabled_types") == [0, 1, 2]
+        # Version 3 is never touched: the operator may have turned them off.
+        path.write_text(json.dumps({"version": 3, "enabled_types": old}))
+        S.configure(str(path))
+        assert S.get("enabled_types") == old
+    finally:
+        S.configure(os.path.join(testenv.DATA_DIR, "settings.json"))
+        S.update(**keep)
+
+
 # ------------------------------------------------------------- encoding
 @pytest.mark.parametrize("obj_type,value,why", [
     (45, "1.5", "whole number"), (45, "1e3", "whole number"), (45, True, "whole number"),
@@ -138,6 +174,17 @@ def test_the_encoding_matches_bacpypes3(obj_type, value, b3):
 
 
 # ------------------------------------------------------- against a device
+def test_the_point_list_shows_the_device_values_exactly(api_dev, dev):
+    data = api_dev.get(f"/api/device?address={_addr(dev)}&instance={INST}").get_json()
+    rows = {(o["type"], o["instance"]): o for o in data["objects"]}
+    iv, piv, lav = rows[(45, 1)], rows[(48, 1)], rows[(46, 1)]
+    assert iv["name"] == "Run Hours Offset" and iv["present_value"] == -12
+    assert iv["present_value_display"] == "-12"
+    assert piv["present_value"] == BIG and piv["present_value_display"] == str(BIG)
+    assert lav["present_value"] == 123456789.125
+    assert iv["units_id"] == int(dev.attr("integer-value,1", "units"))
+
+
 def test_the_priority_array_decides_commandable_or_direct(api_dev, dev):
     def prio(t):
         return api_dev.get(f"/api/priority?address={_addr(dev)}&object_type={t}"

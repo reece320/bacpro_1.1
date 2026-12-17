@@ -31,8 +31,13 @@
   const OBJ_BADGE = {
     0: "AI", 1: "AO", 2: "AV", 3: "BI", 4: "BO", 5: "BV",
     8: "DEV", 13: "MSI", 14: "MSO", 19: "MSV",
+    45: "IV", 46: "LAV", 48: "PIV",
   };
-  const COMMANDABLE = new Set([1, 2, 4, 5, 14, 19]);
+  // Integer (45), Large Analog (46) and Positive Integer (48) Values are
+  // commandable when they have a priority array (optional, as on AV/BV/MSV):
+  // the priority read tells which, and isDirectWrite() takes the other case.
+  const COMMANDABLE = new Set([1, 2, 4, 5, 14, 19, 45, 46, 48]);
+  const INTEGER_TYPES = new Set([45, 48]);
   const POLL_MS = 4000;
 
   // Every tunable lives on the server (settings.py) and arrives in
@@ -1893,15 +1898,18 @@ async function loadDevice(refresh) {
   }
 
   /* ---------------------------------------------------------------- points */
+  // The chip a type belongs to.  Read from FILTER_TYPES, the list a refresh
+  // on that chip asks the server for, so the rows shown and the rows
+  // refreshed are the same types.
   function pointGroup(type) {
-    if (type === 0 || type === 1 || type === 2) return "analog";
-    if (type === 3 || type === 4 || type === 5) return "binary";
-    if (type === 13 || type === 14 || type === 19) return "multistate";
+    for (const [group, types] of Object.entries(FILTER_TYPES)) {
+      if (types.includes(type)) return group;
+    }
     return "other";
   }
 
   const FILTER_TYPES = {
-    analog: [0, 1, 2],
+    analog: [0, 1, 2, 46],
     binary: [3, 4, 5],
     multistate: [13, 14, 19],
   };
@@ -2040,7 +2048,8 @@ async function loadDevice(refresh) {
   // A row the last poll did not read keeps its last value, marked (server
   // read_live_batch ``stale``): never shown as if it were live.
   const STALE_TITLE = "Not read in the last poll: this is the last value read";
-  const ANALOG = new Set([0, 1, 2]);
+  // Real and Double values: the "Decimal places" setting applies to them.
+  const ANALOG = new Set([0, 1, 2, 46]);
 
   /* An analog value with the operator's "Decimal places", everywhere it is
    * shown (table, drawer, alarms, CSV, the value after a write).  A non-zero
@@ -2481,6 +2490,9 @@ async function loadDevice(refresh) {
     25: "Alarm event log",
     27: "Multi trend",
     42: "Network interface",
+    45: "Whole-number value",
+    46: "High-precision value",
+    48: "Unsigned count",
   };
 
   const TYPE_UNKNOWN_BLURB = "Vendor-specific or uncommon object type";
@@ -2600,6 +2612,18 @@ async function loadDevice(refresh) {
       });
       const data = await api("/api/priority?" + params.toString());
       state.priority = data.priority_array || null;
+      if (data.commandable === true && (o.commandable === false ||
+                                        state.noPriorityArray[pointKey(o)])) {
+        // The device has a priority array: whatever the list said before,
+        // this point takes priority writes and relinquish, never a direct
+        // write at no priority.
+        delete state.noPriorityArray[pointKey(o)];
+        o.commandable = true;
+        if (state.point && state.point.type === o.type &&
+            state.point.instance === o.instance && $("#directNote")) {
+          renderDrawer();
+        }
+      }
       if (data.commandable === false) {
         state.noPriorityArray[pointKey(o)] = true;
         o.commandable = false;
@@ -2911,6 +2935,16 @@ async function loadDevice(refresh) {
           .map((t, i) => `<option value="${i + 1}">${esc(i + 1)} — ${esc(t)}</option>`)
           .join("") +
         "</select>";
+    } else if (INTEGER_TYPES.has(o.type)) {
+      // A whole number, started from the device's own digits: a JSON number
+      // past 2**53 is rounded by the browser, and writing that back unchanged
+      // would send a different value.
+      const shown = String(o.present_value_display || "");
+      const current = /^-?\d+$/.test(shown) ? shown
+        : (Number.isInteger(o.present_value) ? String(o.present_value) : "");
+      valueControl =
+        `<input id="cmdValue" type="number" step="1"${o.type === 48 ? ' min="0"' : ""} ` +
+        `value="${esc(current)}" placeholder="whole number">`;
     } else {
       const current = typeof o.present_value === "number"
         ? (Number.isInteger(o.present_value) ? o.present_value : o.present_value.toFixed(2))
@@ -3080,6 +3114,33 @@ async function loadDevice(refresh) {
     Object.keys(pendingConfirms).forEach(mountConfirm);
   }
 
+  // The server's rules for a typed value (bacnet/encoding.write_value_problem),
+  // checked before the confirmation so a value that cannot be sent is never
+  // offered.  Integers stay text (BigInt for the range), never a float.
+  const INT_RANGE = { 45: [-(2n ** 31n), 2n ** 31n - 1n], 48: [0n, 2n ** 32n - 1n] };
+  function valueProblem(type, raw) {
+    const text = String(raw).trim();
+    if (INTEGER_TYPES.has(type)) {
+      const m = /^([+-]?\d+)(?:\.0*)?$/.exec(text);
+      if (!m) return `Integer values must be a whole number, got "${text}"`;
+      const n = BigInt(m[1]);
+      if (type === 48 && n < 0n) return "Positive integer values cannot be negative";
+      const [low, high] = INT_RANGE[type];
+      if (n < low || n > high) {
+        return `${type === 45 ? "Integer Value" : "Positive Integer Value"} writes are ` +
+          `limited to ${low}..${high} (32 bits): a controller may not hold a wider value as sent`;
+      }
+      return null;
+    }
+    if (type === 46) {
+      const n = Number(text);
+      if (text === "" || !Number.isFinite(n)) {
+        return "Large analog values must be a finite number (no NaN or infinity)";
+      }
+    }
+    return null;
+  }
+
   async function submitWrite(o, relinquish) {
     if (!state.selected) return;
     // One write at a time: a double-click or a key repeat must never send the
@@ -3108,6 +3169,11 @@ async function loadDevice(refresh) {
         return;
       }
       value = raw;
+      const problem = valueProblem(o.type, raw);
+      if (problem) {
+        toast(problem + ". Nothing was written.", "error");
+        return;
+      }
       if (o.type === 3 || o.type === 4 || o.type === 5) value = raw === "1" || raw === "true";
       else if (o.type === 19) value = Number(raw);
       else if (o.type === 0 || o.type === 1 || o.type === 2) value = Number(raw);
@@ -4915,6 +4981,9 @@ async function loadDevice(refresh) {
     16: "Controller program block",
     17: "Weekly schedule driving a setpoint or output",
     19: "Multi-state setpoint or mode selector",
+    45: "Whole-number setpoint or count, can be negative",
+    46: "High-precision analogue value \u2014 energy totals, meters",
+    48: "Whole-number count or setpoint, never negative",
     20: "Logged trend of one value",
     25: "Logged record of alarm events",
     27: "Logged trend of several values at once",

@@ -352,6 +352,7 @@ table.points tbody tr:last-child td { border-bottom: 0; }
 .obj-0 { background: #1a6fb5; } .obj-1 { background: #6b4fbb; } .obj-2 { background: #0f7f7a; }
 .obj-3 { background: #b07d00; } .obj-4 { background: #c25a12; } .obj-5 { background: #b0306f; }
 .obj-13 { background: #4a6572; } .obj-14 { background: #4a6572; } .obj-19 { background: #b0306f; }
+.obj-45 { background: #4b6b1d; } .obj-46 { background: #0b6a8a; } .obj-48 { background: #7a5a12; }
 .obj-other { background: #6b7d8f; }
 .inst { font-family: var(--mono); font-size: 11px; color: var(--ink-3); }
 .point-name { font-weight: 600; display: flex; align-items: center; gap: 6px; min-width: 0; }

@@ -2173,15 +2173,21 @@ def read_metadata_batch(address, inst: int, object_ids, with_live: bool = False,
             "name": name or f"{OBJECT_SHORT.get(obj_type, obj_type)}-{obj_instance}",
             "description": description or "",
             "state_text": state_text,
+            # Until the priority array is read, a value object that may have
+            # one counts as commandable: the console then reads it, and a
+            # point without one becomes a direct write.  Counting it as not
+            # commandable showed a commandable point as a direct write.
             "commandable": PRIORITY_ARRAY_PRESENT.get(
                 _priority_array_key(address, obj_type, obj_instance, device),
-                obj_type in (1, 2, 4, 5, 14, 19)),
+                obj_type in (1, 4, 14) or obj_type in OPTIONAL_COMMANDABLE),
         }
         if with_live:
             present = values.get(PROPERTIES["present-value"])
             flags = values.get(PROPERTIES["status-flags"])
+            # Every type whose units the metadata read asked for (the live
+            # read uses the same set): 45, 46 and 48 lost theirs here.
             units_id = (values.get(PROPERTIES["units"])
-                        if obj_type in (0, 1, 2) else None)
+                        if obj_type in ANALOG_TYPES else None)
             item["present_value"] = json_safe(present)
             item["present_value_display"] = format_value(present, obj_type, state_text)
             item["units_id"] = units_id

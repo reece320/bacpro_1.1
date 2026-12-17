@@ -19,9 +19,17 @@ import json
 import os
 import threading
 
-# The nine standard point types.  These are what a commissioning engineer
-# actually reads, writes and trends, so they are on out of the box.
-POINT_TYPES = [0, 1, 2, 3, 4, 5, 13, 14, 19]
+# The standard point types: the nine classic ones plus Integer Value (45),
+# Large Analog Value (46) and Positive Integer Value (48).  These are what a
+# commissioning engineer actually reads, writes and trends, so they are on
+# out of the box.
+POINT_TYPES = [0, 1, 2, 3, 4, 5, 13, 14, 19, 45, 46, 48]
+# The default before 1.10 added 45, 46 and 48.  A settings file of version 2
+# or older whose list is exactly this one never chose to leave them out, so
+# it gains them on load (load()); any other list is the operator's choice.
+OLD_DEFAULT_TYPES = [0, 1, 2, 3, 4, 5, 13, 14, 19]
+NEW_POINT_TYPES = [45, 46, 48]
+SETTINGS_VERSION = 3
 
 # Types that are worth offering but are off by default because they have no
 # present-value and add nothing to the point table.
@@ -124,7 +132,9 @@ def _clean_types(raw):
             value = int(item)
         except (TypeError, ValueError):
             continue
-        if 0 <= value <= 47 and value not in ALWAYS_TYPES and value not in out:
+        # 0-63: the standard object types (48 Positive Integer Value was
+        # refused by the old 0-47 limit, so it could never be enabled).
+        if 0 <= value <= 63 and value not in ALWAYS_TYPES and value not in out:
             out.append(value)
     return sorted(out)
 
@@ -253,13 +263,19 @@ def load():
         for key, (clean, _default) in SPEC.items():
             if key in payload:
                 _STATE[key] = clean(payload[key])
+        try:
+            version = int(payload.get("version", 1))
+        except (TypeError, ValueError):
+            version = 1
+        if version < 3 and _STATE["enabled_types"] == OLD_DEFAULT_TYPES:
+            _STATE["enabled_types"] = sorted(OLD_DEFAULT_TYPES + NEW_POINT_TYPES)
 
 
 def save():
     if not _PATH:
         return
     with _LOCK:
-        payload = {"version": 2}
+        payload = {"version": SETTINGS_VERSION}
         for key in SPEC:
             value = _STATE[key]
             payload[key] = list(value) if isinstance(value, list) else value
