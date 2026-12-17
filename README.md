@@ -1399,7 +1399,11 @@ bacpro uses a fixed three-pane console layout:
 
 Values are polled every 4 seconds (configurable in Settings) and patched into the table in
 place, so the screen stays live without flicker. **Refresh** re-reads every point value for
-the open device immediately. **CSV** exports the currently filtered table.
+the open device immediately. **CSV** exports the currently filtered table, with each value
+as the table shows it (the Decimal places setting) and a `value_note` column that marks a
+last value: a point the last poll did not read, or every point of a device that is not
+answering. A JSON export carries the same mark as `stale` and `value_note` on each point,
+and `device_answering` for the device.
 
 **Polling never rebuilds the page.** That is a deliberate rule, applied everywhere: the
 point table updates cell by cell, the drawer updates only its read-only parts, the device

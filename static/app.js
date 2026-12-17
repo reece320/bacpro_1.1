@@ -5255,6 +5255,18 @@ async function loadDevice(refresh) {
       : `${kind} exported: ${rows.length} of ${plural(total, "point")} (the filtered table)`;
   }
 
+  /* What the screen says about a value besides the value: every row of a
+   * device that stopped answering, and a row the last poll did not read,
+   * shows its last value, marked.  The exports carry the same mark, so a
+   * CSV taken on site never passes an old value off as a fresh reading. */
+  function valueNote(o) {
+    if (state.deviceStale) {
+      return "last value: device not answering" +
+        (state.lastUpdatedLabel ? ` (last read ${state.lastUpdatedLabel})` : "");
+    }
+    return o.stale ? "last value: not read in the last poll" : "";
+  }
+
   function exportCsv() {
     if (!state.data) return;
     const name = state.selected ? state.selected.device.name.replace(/[^\w-]+/g, "_") : "device";
@@ -5266,11 +5278,14 @@ async function loadDevice(refresh) {
               address: state.selected.address }
           : null,
         exported: new Date().toISOString(),
+        device_answering: !state.deviceStale,
+        values_read_at: state.lastUpdatedLabel || null,
         objects: table.rows.map((o) => ({
           type: o.type, type_name: o.type_name, instance: o.instance,
           name: o.name, description: o.description || "",
           present_value: o.present_value, display: valueText(o),
           units: o.units || "", status: o.status,
+          stale: !!(state.deviceStale || o.stale), value_note: valueNote(o),
         })),
       };
       const blob = new Blob([JSON.stringify(payload, null, 2)],
@@ -5283,7 +5298,8 @@ async function loadDevice(refresh) {
       toast(exportedNote("JSON", table.rows, table.total), "info");
       return;
     }
-    const rows = [["type", "instance", "name", "description", "present_value", "units", "status"]];
+    const rows = [["type", "instance", "name", "description", "present_value", "units", "status",
+                   "value_note"]];
     table.rows.forEach((o) => {
       rows.push([
         o.type_name,
@@ -5293,6 +5309,7 @@ async function loadDevice(refresh) {
         valueText(o),
         o.units || "",
         o.status,
+        valueNote(o),
       ]);
     });
     const blob = new Blob([window.bacproCsv.text(rows)],

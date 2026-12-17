@@ -6,8 +6,12 @@ device (4004), told to lose every read that asks for Analog Input 1299 while
 the browser script asks it to.  The controller keeps answering the other
 batches of each poll, as in the case Windows CI found.  (The last point,
 not the first: the first batch of a poll goes alone as a probe, and a
-device that answers nothing for two seconds is "not answering".)  The console is the
-real app in a guarded process.
+device that answers nothing for two seconds is "not answering".)  Then the
+controller stops answering altogether, and a JSON export must say so.  The
+console is the real app in a guarded process.
+
+The exports used to carry no mark: a CSV taken while a point (or the whole
+device) was not answering showed its last value as if it had just been read.
 """
 import json
 import os
@@ -38,6 +42,10 @@ CHECKS = [
     "the mark clears once the point is read again",
     "and the drawer note goes with it",
     "and the status bar no longer counts it",
+    "the CSV marks the value the last poll did not read",
+    "and leaves the values it did read unmarked",
+    "a JSON export from a device that is not answering says so",
+    "and marks every value as a last value",
     "no page errors",
 ]
 LOST = b"\x0c" + struct.pack(">I", (0 << 22) | 1299)    # Analog Input 1299
@@ -52,14 +60,15 @@ def run():
 
     class Lossy(BacnetSimulator):
         losing = False
+        muted = False
 
         def _handle_rpm(self, apdu, addr, route=None):
-            if self.losing and LOST in apdu:
+            if self.muted or (self.losing and LOST in apdu):
                 return None
             return super()._handle_rpm(apdu, addr, route)
 
         def _handle_read_property(self, apdu, addr, route=None):
-            if self.losing and LOST in apdu:
+            if self.muted or (self.losing and LOST in apdu):
                 return None
             return super()._handle_read_property(apdu, addr, route)
 
@@ -85,6 +94,10 @@ def run():
                 sim.losing = True
             elif item.get("phase") == "restore":
                 sim.losing = False
+            elif item.get("phase") == "mute":
+                sim.muted = True
+            elif item.get("phase") == "unmute":
+                sim.muted = False
             else:
                 rows.append(item)
                 continue
