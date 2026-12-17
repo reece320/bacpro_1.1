@@ -613,9 +613,15 @@ class MstpTransport:
         mac = int(mac)
         if not 0 <= mac <= MAX_MASTER_MAC:
             raise ValueError("MS/TP master MAC address must be 0-127")
+        max_master = int(max_master)
+        # Max_Master decides which stations are polled and handed the token:
+        # use it as given or refuse it, never change it quietly.
+        if not mac <= max_master <= MAX_MASTER_MAC:
+            raise ValueError(f"MS/TP Max_Master must be {mac}-{MAX_MASTER_MAC} "
+                             f"(at least this station's MAC {mac}), got {max_master}")
         self.serial = serial_port
         self.mac = mac
-        self.max_master = max(mac, min(int(max_master), MAX_MASTER_MAC))
+        self.max_master = max_master
         self.max_info_frames = max(1, min(int(max_info_frames), 100))
         self.baud = int(baud or getattr(serial_port, "baudrate", 0) or 38400)
         self.adapter = adapter or {}
