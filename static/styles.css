@@ -378,6 +378,22 @@ table.points thead th.sorted { color: var(--blue); }
 table.points thead th.sorted .sort-arrow { opacity: 1; }
 .pv { font-family: var(--mono); font-size: 12.5px; font-weight: 600; text-align: right; font-variant-numeric: tabular-nums; }
 .units { font-size: 10.5px; color: var(--ink-3); text-align: left; padding-left: 4px !important; }
+/* A value the last poll did not read: the last value read, marked so it is
+   never taken for a live one (not by colour alone: the "last" tag). */
+.pv.stale { color: var(--ink-3); font-style: italic; }
+.stale-tag {
+  display: inline-block; margin-left: 4px; vertical-align: 1px;
+  font-family: var(--mono); font-style: normal; font-size: 8.5px; font-weight: 700;
+  letter-spacing: .6px; text-transform: uppercase; line-height: 1.5;
+  padding: 0 4px; border-radius: 9px;
+  color: #44505c; background: #eef2f6; border: 1px solid #c9d3dd;
+}
+.drawer-stale {
+  display: flex; align-items: center; gap: 5px; margin-top: 6px;
+  font-size: 11px; line-height: 1.4; color: #6b4a00;
+}
+.drawer-stale[hidden] { display: none; }
+.drawer-stale .ico { width: 12px; height: 12px; flex: 0 0 auto; }
 .spark { width: 96px; height: 22px; display: block; }
 /* With the point drawer open the table has ~700 px: drop the sparkline
    column so Status (the column that matters) is never clipped. */

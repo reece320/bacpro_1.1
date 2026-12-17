@@ -1608,6 +1608,12 @@ status bar reads **Not answering · last values**, the controller has stopped re
 table keeps its last values, and each poll sends one cheap probe until the controller
 answers again.
 
+A point with a grey **LAST** tag beside its value (shown in italics) was not read in the last
+poll. The controller answered the rest of the poll, but this point's request was lost or not
+answered in time. The value shown is the last one read, not a live reading. The status bar
+counts these as **N points not read**, and the point's drawer says the same. The tag clears
+as soon as a poll reads the point again. In `/api/device` such a row carries `"stale": true`.
+
 **Write returns "write access denied"**
 The point is an input (AI/BI/MSI), the device is in a locked/handoff state, or your BACnet
 client is not in the device's write list. Check the object type first.

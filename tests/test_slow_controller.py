@@ -57,19 +57,25 @@ def test_a_controller_that_slows_down_is_read_again(server, bsim_factory, slowdo
         sim.latency = 0.8
     else:
         sim.delay = 0.2
+    # A poll is done with the slowdown when the device answered and every
+    # row was read in it.  A poll that answered but lost a batch is not:
+    # its rows are marked stale (test_partial_sweep), and the next poll
+    # must read them.
     polls = []
     try:
         for _ in range(4):
             started = time.time()
             data = server.load_device(addr, 4004, refresh=True)
-            polls.append((round(time.time() - started, 2), bool(data["stats"].get("stale"))))
-            if not data["stats"].get("stale"):
+            unread = sum(1 for o in data["objects"] if o.get("stale"))
+            polls.append((round(time.time() - started, 2), bool(data["stats"].get("stale")), unread))
+            if not data["stats"].get("stale") and not unread:
                 break
             time.sleep(0.5)
     finally:
         sim.latency = 0
         sim.delay = 0
     assert not polls[-1][1], f"still 'not answering' after {len(polls)} polls: {polls}"
+    assert not polls[-1][2], f"rows still not read after {len(polls)} polls: {polls}"
     values = _fresh_values(data)
     want = {p["instance"]: 55.0 + p["instance"] % 7 for p in sim.devices[4004]["points"]}
     wrong = {i: v for i, v in values.items()

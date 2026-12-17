@@ -1280,9 +1280,11 @@ async function loadDevice(refresh) {
         // "Updated" time the operator saw before the device went quiet.
         state.lastUpdatedLabel = data.loaded_at || state.lastUpdated.toLocaleTimeString();
       }
+      const notRead = staleCount(data.objects);
       $("#statusUpdated").textContent = stale
         ? `Not answering \u00b7 last values ${state.lastUpdatedLabel || ""}`.trim()
-        : `Updated ${state.lastUpdatedLabel}`;
+        : `Updated ${state.lastUpdatedLabel}` +
+          (notRead ? ` \u00b7 ${notRead} point${notRead === 1 ? "" : "s"} not read` : "");
       renderMain();
       renderDevices();
       updateAlarmBanner();
@@ -1356,7 +1358,7 @@ async function loadDevice(refresh) {
 
   function recordHistory(objects) {
     objects.forEach((o) => {
-      if (typeof o.present_value !== "number") return;
+      if (typeof o.present_value !== "number" || o.stale) return;
       const key = `${o.type}:${o.instance}`;
       const arr = state.history.get(key) || [];
       arr.push(o.present_value);
@@ -2028,6 +2030,12 @@ async function loadDevice(refresh) {
   const OVERSCAN = 8;
   const rowH = () => (cfg("disp_density") === "compact" ? ROW_H_DENSE : ROW_H);
 
+  // A row the last poll did not read keeps its last value, marked (server
+  // read_live_batch ``stale``): never shown as if it were live.
+  const STALE_TITLE = "Not read in the last poll: this is the last value read";
+  const staleCount = (objects) =>
+    (objects || []).filter((o) => o.type !== 8 && o.stale).length;
+
   function pointRowHtml(o) {
     const badge = OBJ_BADGE[o.type] || String(o.type);
     const objClass = OBJ_BADGE[o.type] ? `obj-${o.type}` : "obj-other";
@@ -2049,7 +2057,10 @@ async function loadDevice(refresh) {
       (o.description && cfg("disp_description")
         ? `<div class="point-desc">${esc(o.description)}</div>` : "") +
       "</td>" +
-      `<td class="pv">${esc(o.present_value_display)}</td>` +
+      (o.stale
+        ? `<td class="pv stale" title="${esc(STALE_TITLE)}">${esc(o.present_value_display)}` +
+          '<span class="stale-tag">last</span></td>'
+        : `<td class="pv">${esc(o.present_value_display)}</td>`) +
       `<td class="units">${esc(cfg("disp_units") ? (o.units || "") : "")}</td>` +
       `<td class="spark-cell col-trend">${sparkline(o)}</td>` +
       `<td><span class="status-badge ${statusClass(o.status)}">${esc(o.status)}</span></td>` +
@@ -2642,7 +2653,9 @@ async function loadDevice(refresh) {
         `<div class="drawer-typehint">${icon("info")}${esc(typeBlurb(o.type))}</div>`) +
       `<div class="drawer-value"><span class="big" id="drawerBig">${esc(controlDisplay(o).text)}</span>` +
       `<span class="u">${esc(o.units || "")}</span>` +
-      `<span class="status-badge ${statusClass(o.status)}" id="drawerStatus" style="margin-left:auto">${esc(o.status)}</span></div>`;
+      `<span class="status-badge ${statusClass(o.status)}" id="drawerStatus" style="margin-left:auto">${esc(o.status)}</span></div>` +
+      `<div class="drawer-stale" id="drawerStale"${o.stale ? "" : " hidden"}>${icon("info")}` +
+      "Not read in the last poll: this is the last value read.</div>";
     drawer.appendChild(head);
     head.querySelector("#drawerClose").addEventListener("click", closeDrawer);
 
@@ -2738,6 +2751,8 @@ async function loadDevice(refresh) {
     if (!o) return;
     const big = $("#drawerBig");
     if (big) big.textContent = controlDisplay(o).text;
+    const staleNote = $("#drawerStale");
+    if (staleNote) staleNote.hidden = !o.stale;
     const badge = $("#drawerStatus");
     if (badge) {
       badge.textContent = o.status;

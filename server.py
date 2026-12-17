@@ -2164,6 +2164,9 @@ def read_live_batch(address, objects, device=None) -> list[dict]:
     batch_size = _apdu_batch_size(address, sample, LIVE_BATCH, device=device)
 
     groups = []
+    # The rows whose present-value this sweep asks for: one of them that does
+    # not come back is shown with its last value, marked ``stale``.
+    asked = set()
     for batch in _batches(objects, batch_size):
         specs = []
         for obj in batch:
@@ -2176,6 +2179,8 @@ def read_live_batch(address, objects, device=None) -> list[dict]:
             if not props:
                 continue
             specs.append((obj["type"], obj["instance"], props))
+            if PROPERTIES["present-value"] in props:
+                asked.add((obj["type"], obj["instance"]))
         if specs:
             groups.append(specs)
     silent = False
@@ -2235,7 +2240,12 @@ def read_live_batch(address, objects, device=None) -> list[dict]:
         # A property that did not come back is not a change: keep the last
         # good value and status rather than blanking the row or flashing
         # "Unknown".  One lost datagram used to make a healthy AI look like an
-        # unknown point until the device was reloaded.
+        # unknown point until the device was reloaded.  But say so: a value
+        # carried over from an earlier sweep is marked ``stale``, or a lost
+        # batch among answered ones shows old values as live (the device
+        # answered, so the device-wide flag stays clear).
+        item["stale"] = bool(present is None and obj.get("present_value") is not None
+                             and (obj["type"], obj["instance"]) in asked)
         if present is None and obj.get("present_value") is not None:
             present = obj["present_value"]
         if flags is None and obj.get("status_flags") is not None:
