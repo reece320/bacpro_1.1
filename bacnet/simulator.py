@@ -439,7 +439,11 @@ class BacnetSimulator:
         """
         pending: list = []
         seq = 0
-        while self._running and self.sock:
+        # This thread's own socket.  stop() sets self.sock to None from
+        # another thread; reading self.sock between the check and the call
+        # killed the thread with an AttributeError instead of ending it.
+        sock = self.sock
+        while self._running and sock is not None and self.sock is sock:
             now = time.monotonic()
             while pending and pending[0][0] <= now:
                 _, _, data, addr = heapq.heappop(pending)
@@ -451,8 +455,8 @@ class BacnetSimulator:
             if pending:
                 wait = max(0.001, min(0.25, pending[0][0] - time.monotonic()))
             try:
-                self.sock.settimeout(wait)
-                data, addr = self.sock.recvfrom(65535)
+                sock.settimeout(wait)
+                data, addr = sock.recvfrom(65535)
             except socket.timeout:
                 continue
             except OSError:
