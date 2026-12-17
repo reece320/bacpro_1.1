@@ -24,6 +24,11 @@ sweep_247      a Modbus TCP sweep of unit ids 1-247 through /api/modbus/scan
                (three units present).  Target: under 3 s.
 start          launcher start (run.py --no-browser) to the first HTTP 200
                from the console.  Target: under 3 s.
+scroll_10k     the real console in Chromium (tools/bench_scroll.js) opens a
+               10,000-point controller and scrolls the table end to end, six
+               rows a frame: the 95th-percentile frame interval.  Target:
+               under 20 ms (smooth at 60 Hz allows 16.7 ms; headless frames
+               carry a little jitter).
 =============  =============================================================
 
 Conditions are ``latency/loss``: the added round-trip time in milliseconds
@@ -63,7 +68,7 @@ import urllib.request
 HERE = os.path.dirname(os.path.dirname(os.path.abspath(__file__)))
 
 SCENARIOS = ["scan_1", "scan_50", "scan_250", "load_200", "load_3000", "load_10000",
-             "write", "sweep_247", "start"]
+             "write", "sweep_247", "start", "scroll_10k"]
 CONDITIONS = ["0/0", "40/0", "200/0", "0/2", "40/2", "200/2"]
 # (metric, limit in seconds): the figure each scenario is judged on.
 TARGETS = {
@@ -73,6 +78,7 @@ TARGETS = {
     "write": ("write_s", 1.0),
     "sweep_247": ("sweep_s", 3.0),
     "start": ("start_s", 3.0),
+    "scroll_10k": ("p95_frame_s", 0.020),
 }
 # The figure compared with the baseline for scenarios without a target.
 HEADLINE = {"load_200": "open_s", "load_10000": "open_s"}
@@ -359,6 +365,46 @@ def _sweep(S, rig):
             "scanned": body.get("scanned")}
 
 
+def _free_tcp_port():
+    probe = socket.socket()
+    probe.bind(("127.0.0.1", 0))
+    port = probe.getsockname()[1]
+    probe.close()
+    return port
+
+
+def _scroll(repo, rig):
+    """The subject's console in its own process, Chromium driving it."""
+    port = _free_tcp_port()
+    data = tempfile.mkdtemp(prefix="bacpro-bench-scroll-")
+    env = dict(os.environ, BACPRO_DATA_DIR=data)
+    proc = subprocess.Popen([sys.executable, "run.py", "--no-browser", "--port", str(port)],
+                            cwd=repo, env=env, stdout=subprocess.DEVNULL,
+                            stderr=subprocess.DEVNULL)
+    try:
+        for _ in range(300):
+            try:
+                with urllib.request.urlopen(f"http://127.0.0.1:{port}/", timeout=1):
+                    break
+            except OSError:
+                time.sleep(0.05)
+        out = subprocess.run(["node", os.path.join(HERE, "tools", "bench_scroll.js"),
+                              f"http://127.0.0.1:{port}", f"127.0.0.1:{rig.ports[0]}", "4004"],
+                             capture_output=True, text=True, timeout=CAP_S, cwd=HERE)
+        lines = [ln for ln in out.stdout.splitlines() if ln.startswith("{")]
+        result = json.loads(lines[-1]) if lines else {"errors": [out.stderr[-600:]]}
+    finally:
+        proc.terminate()
+        try:
+            proc.wait(timeout=10)
+        except subprocess.TimeoutExpired:
+            proc.kill()
+        shutil.rmtree(data, ignore_errors=True)
+    if isinstance(result.get("p95_ms"), (int, float)):
+        result["p95_frame_s"] = result["p95_ms"] / 1000.0
+    return result
+
+
 def _start(repo):
     probe = socket.socket()
     probe.bind(("127.0.0.1", 0))
@@ -406,9 +452,19 @@ def worker_main(repo: str, scenario: str, latency_ms: int, loss_pct: float) -> N
         spec = dict(base, kind="bacnet", count=1)
     elif scenario == "sweep_247":
         spec = dict(base, kind="modbus", units=[1, 2, 3])
+    elif scenario == "scroll_10k":
+        spec = dict(base, kind="bacnet", count=1, large_points=10000)
     else:
         raise SystemExit(f"unknown scenario {scenario}")
     rig = Rig(spec)
+    if scenario == "scroll_10k":
+        try:
+            result = _scroll(repo, rig)
+        finally:
+            result_stats = rig.stop()
+        result.update(result_stats)
+        print(json.dumps(result), flush=True)
+        return
     sys.path.insert(0, repo)
     os.chdir(repo)
     try:
@@ -490,7 +546,8 @@ def main():
     out_path = args.out or os.path.join(HERE, "docs", "audit", f"bench_{args.label}.json")
     os.makedirs(os.path.dirname(out_path), exist_ok=True)
     for scenario in [s for s in args.scenarios.split(",") if s]:
-        conditions = ["0/0"] if scenario == "start" else args.conditions.split(",")
+        conditions = (["0/0"] if scenario in ("start", "scroll_10k")
+                      else args.conditions.split(","))
         for condition in conditions:
             runs = [run_one(repo, scenario, condition) for _ in range(args.repeat)]
             median = summarise(scenario, runs)

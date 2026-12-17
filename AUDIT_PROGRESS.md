@@ -355,6 +355,52 @@ floor); counted against Phase 4.
   supported, 4 Deviation, 3 Needs hardware, no Fail) with a draft PICS;
   tests/test_conformance_doc.py checks the table.
 
+### Phase 3: accuracy (17 Dec 2026)
+
+Evidence is a bacpypes3 controller (independent stack) read through the
+API (tests/test_point_accuracy.py, tests/test_write_readback.py) and the
+real console in Chromium (tests/test_accuracy_ui.py, test_stale_rows_ui.py).
+
+* `bd5adfe` NaN/Inf readings put a bare NaN token in /api/device (the
+  browser's JSON.parse refuses it: the page failed to load); 0.004 shown
+  as "0.00"; "nan"/"inf" labels; a multi-state input without State_Text
+  showed nothing.  Strict JSON provider, NaN/+Inf/-Inf named, two
+  significant digits for tiny values, the number when a state text is
+  missing.  7 of 17 checks failed before.
+* `afff081` Windows CI 49966632879 (Python 3.11): an offline poll sent its
+  groups in parallel because time.time() moves in ~15.6 ms steps there and
+  "heard after the mark" compared timestamps.  Replies are now counted.
+  Reproduced locally with a 1/64 s clock (28 datagrams, 4 groups at once).
+* `b0e3ab2` Decimal places reached only the value shown after a write (the
+  table showed 21.46, then 21.5 after a write, then 21.46); a written MSO
+  showed its number; the drawer's big value was the commanded slot, not
+  Present_Value (a fan in hand showed "Stopped" while running).  All 8
+  browser checks failed before.
+* `42a4c45` the write answer carries priority_array and active_priority
+  (same RPM, one round trip); the toast says "but P5 is in control: the
+  present value is 30.0" when a higher slot holds the point, and who took
+  over after a relinquish.
+* `98c602c` search, sort, type filter, chips and the Live pill redrew the
+  table from the point list captured when the device was opened: the first
+  values came back (and "last" marks vanished) until the next poll, for
+  good while paused.
+* `6556c2c` CSV/JSON exports carry the "last value" mark (`value_note`,
+  `stale`, `device_answering`), as the screen does.
+* `906a2bf` every default point type (AI AO AV BI BO BV MSI MSO MSV) read
+  from bacpypes3: value, display, units, status; binary texts as the
+  drawer reads them.
+
+Phase 3 closed: full local run at 906a2bf (oracles and e2e required,
+bacserv MS/TP interop included) ALL PASSED: every legacy script, pytest
+889 passed.  CI at 42a4c45: Linux 49977046758 and Windows 49977044107
+both pass.
+
+Display decisions: the table follows the Decimal places setting (default
+1, as before for the value after a write); the server's
+present_value_display keeps two places for API users.  The binary table
+still shows On/Off rather than the device's active/inactive texts (the
+drawer shows the texts): proposed for the Phase 5 list, not changed.
+
 ### 3c decisions
 
 * **`_send_plan` on a PC that also runs a BMS server.** Decided: while
@@ -431,6 +477,9 @@ timing item. Collisions in the plain runs were between bacnet-stack nodes.
 | Linux 49961571460, Windows 49961568859 | 8e30ef9 | cancelled by later dispatches |
 | Linux 49963372828 | f029128 | every legacy script passed (test_discovery 180); pytest 815/3: the three Modbus pcap tests, tshark 4.6.4 shows FC 6 values in another field (fixed 5712ced) |
 | Windows 49963370251 | f029128 | the same two Modbus pcap tests (RTU socket, TCP); 811 passed, 2 skipped; every legacy script passed |
+| Linux 49966635338 | 5712ced | pass |
+| Windows 49966632879 | 5712ced | 824 passed, 2 skipped, 1 failed: test_offline_poll_load, 19 requests from 2 sockets, four groups at once (coarse Windows clock; fixed afff081) |
+| Linux 49977046758, Windows 49977044107 | 42a4c45 | pass |
 
 ## Findings not yet fixed
 
@@ -491,7 +540,12 @@ timing item. Collisions in the plain runs were between bacnet-stack nodes.
 
 ## In progress
 
-* Phase 2 closing: CI at 5712ced/ee4a252 on both workflows. Then Phase 3.
+* Phase 4: tools/bench.py (a8b5bf1) full matrix on baseline c0991fa and
+  head; then fixes for what misses a target or is slower than baseline.
+  First smoke figures: the Modbus sweep takes 3.2 s on both (8 rounds of
+  0.4 s, 32 probes wide, one new TCP connection per probe); 3,000 points
+  open in 0.3 s at 0 ms but 2.3 s at 40 ms round trip, bounded by the
+  Balanced pace (4 requests in flight per controller).
 
 ## Next
 
@@ -499,8 +553,8 @@ timing item. Collisions in the plain runs were between bacnet-stack nodes.
   it is cheap): BVLC Forwarded-NPDU and foreign-device renewal against a
   bacpypes3 BBMD; Tframe_abort and the 501-octet limit with frames built by
   the test; Modbus gateway exceptions 10/11 against pymodbus.
-* Phase 3: accuracy for every point type; CSV must match the screen (the
-  "last" marker is not in the CSV/JSON export yet).
+* Phase 3 remainder: Modbus point accuracy (scaling, word order, signed
+  types) against pymodbus belongs with the Section 5 data-type work.
 * tests that use `pytest.importorskip` for bacpypes3/pymodbus skip instead
   of failing under BACPRO_REQUIRE_ORACLES; route them through
   testenv.pytest_skip (Phase 6).
