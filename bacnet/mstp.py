@@ -74,7 +74,7 @@ MAX_APDU_CODE_480 = 0x03        # the octet's low nibble for 480 octets
 T_NO_TOKEN = 0.500
 T_SLOT = 0.010
 T_USAGE_DELAY = 0.015
-T_USAGE_TIMEOUT = 0.020         # standard minimum; "not to exceed 100 ms"
+T_USAGE_TIMEOUT = 0.020         # standard minimum; implementations "not to exceed 35 ms"
 T_USAGE_TIMEOUT_MAX = 0.095
 T_REPLY_DELAY = 0.250
 T_REPLY_TIMEOUT = 0.300         # 255 ms minimum, 300 ms maximum
@@ -678,9 +678,14 @@ class MstpTransport:
         baud = max(300, self.baud)
         self.octet_time = 10.0 / baud
         self.t_turnaround = T_TURNAROUND_BITS / baud
-        # Our own waits stretch to absorb the adapter's receive buffering: an
-        # answer that left the wire on time still reaches us one latency
-        # timer late.  The standard lets Tusage_timeout grow to 100 ms.
+        # Our own waits stretch to absorb the adapter's buffering.  Tusage_timeout
+        # is 20 ms minimum and "not to exceed 35 milliseconds" (the standard's
+        # text as bacnet-stack src/bacnet/datalink/mstp.h quotes it; clause not
+        # verified).  This timer runs at the PC: our token reaches the wire one
+        # latency late and the successor's first octet reaches us one latency
+        # late, so 20 ms + 2 x latency + 5 ms is a 25 ms wait on the wire.  The
+        # 95 ms cap only bites with a latency timer over 35 ms, which
+        # rs485.latency_advice already tells the operator to lower.
         self.t_usage_timeout = min(T_USAGE_TIMEOUT_MAX,
                                    max(0.025, T_USAGE_TIMEOUT + 2 * self.latency + 0.005))
         self.t_reply_timeout = T_REPLY_TIMEOUT
