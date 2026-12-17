@@ -207,12 +207,38 @@ class RtsSimPort(SimPort):
         super().__init__(bus, name=name)
         bus._ports.append(self)
         self.tx_level = tx_level
-        self.rts = not tx_level
+        self.events = []                # ("rts", level) and ("write", level), in order
+        self._rts = not tx_level
         self.dropped = 0
         self.rts_log = []
 
+    @property
+    def rts(self):
+        return self._rts
+
+    @rts.setter
+    def rts(self, level):
+        self._rts = level
+        self.events.append(("rts", level))
+
+    def released_between_frames(self):
+        """Whether the line was released between every two frames written.
+
+        Read from the recorded order of RTS changes and writes, not from the
+        RTS level at one moment: the ring keeps passing the token while a check
+        runs, so a single sample can land inside a frame."""
+        events = list(self.events)
+        writes = [i for i, (kind, _) in enumerate(events) if kind == "write"]
+        gaps = 0
+        for first, second in zip(writes, writes[1:]):
+            if ("rts", not self.tx_level) not in events[first + 1:second]:
+                return False, f"frame {gaps + 1} of {len(writes)} not released"
+            gaps += 1
+        return gaps >= 3, f"{gaps} gaps between {len(writes)} frames"
+
     def write(self, data):
         self.rts_log.append(self.rts)
+        self.events.append(("write", self.rts))
         if self.rts != self.tx_level:
             self.dropped += 1           # transmitter off: nothing reaches the line
             return len(data)
@@ -249,7 +275,7 @@ def test_direction_control():
               MstpClient(transport).read_property(3, 8, 1001, 77) == "AHU-1")
         check("every frame sent with the transmitter on", sim.dropped == 0
               and all(sim.rts_log), sim.dropped)
-        check("line released between frames", sim.rts is False)
+        check("line released between frames", *sim.released_between_frames())
         check("no bus collisions", bus.collisions == 0, bus.collisions)
     finally:
         transport.stop()
