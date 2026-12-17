@@ -472,6 +472,8 @@ def test_routed_requests_carry_dnet_and_dadr(tmpdir_path):
     first_write = rows.index(writes[0])
     whois = [r for r in rows[:first_write] if _f(r, "bacapp.unconfirmed_service") == ["8"]]
     assert any(_f(r, "bacnet.dnet") == ["65535"] and _f(r, "bacnet.hopc") == ["255"] for r in whois)
+    assert all(_f(r, "bacapp.who_is.low_limit") == [str(routed)]
+               and _f(r, "bacapp.who_is.high_limit") == [str(routed)] for r in whois)
     i_am = [r for r in rows[:first_write] if _f(r, "bacapp.unconfirmed_service") == ["0"]]
     assert i_am and all(_f(r, "bacnet.snet") == ["100"] and _f(r, "bacnet.sadr_mstp") == ["5"]
                         for r in i_am)
@@ -482,6 +484,11 @@ def test_routed_requests_carry_dnet_and_dadr(tmpdir_path):
         assert _f(r, "bacnet.dnet") == ["100"], r["fields"].get("bacnet.dnet")
         assert _f(r, "bacnet.dlen") == ["1"] and _f(r, "bacnet.dadr_mstp") == ["5"]
         assert _f(r, "bacnet.hopc") == ["255"]
+        assert _f(r, "bacnet.control_expect") == ["True"]
+        # Not segmented, segmented reply accepted, 64 segments of 1476 octets.
+        assert _f(r, "bacapp.segmented_request") == ["False"] and _f(r, "bacapp.SA") == ["True"]
+        assert _f(r, "bacapp.max_adpu_size") == ["5"] and _f(r, "bacapp.response_segments") == ["6"], \
+            (r["fields"].get("bacapp.max_adpu_size"), r["fields"].get("bacapp.response_segments"))
         answers = _answered(rows, r)
         assert len(answers) == 1, "one answer per request"
         assert _f(answers[0], "bacnet.snet") == ["100"] and _f(answers[0], "bacnet.sadr_mstp") == ["5"]
