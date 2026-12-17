@@ -3448,12 +3448,66 @@ async function loadDevice(refresh) {
       : when.toLocaleDateString() + " " + when.toLocaleTimeString();
   }
 
+  // The outcome the CSV export gives an entry (audit_log._row): its own
+  // outcome, else failed when it carries an error or ok: false.
+  function auditOutcome(entry) {
+    if (entry.outcome) return String(entry.outcome);
+    return entry.error || entry.ok === false ? "failed" : "ok";
+  }
+
+  // [name, what was done, detail parts] for one Command log entry.
+  function auditDescription(entry) {
+    const action = String(entry.action || entry.type || "");
+    switch (action) {
+      case "write":
+      case "relinquish": {
+        const value = action === "relinquish" ? "RELINQUISH" : JSON.stringify(entry.value);
+        return [entry.point || entry.object || "Point",
+          `${action} ${value}` + (entry.priority ? ` @ P${entry.priority}` : ""),
+          [entry.device, entry.address, entry.object]];
+      }
+      case "modbus-write":
+        return ["Modbus", `write ${(entry.values || []).join(", ")} @ ${entry.address}`,
+          [entry.target, `unit ${entry.unit}`, entry.kind]];
+      case "modbus-connect":
+        return ["Modbus", "connect",
+          [entry.target, entry.unit === undefined || entry.unit === null ? "" : `unit ${entry.unit}`]];
+      case "modbus-detect":
+        return ["Modbus", "line search", [entry.target, entry.result]];
+      case "settings": {
+        const changed = Array.isArray(entry.changed) ? entry.changed : [];
+        return ["Settings changed", changed.length ? changed.join(", ") : "nothing changed", []];
+      }
+      case "settings-reset":
+        return ["Settings reset", "back to the defaults", []];
+      case "cache-clear":
+        return ["Cache cleared", entry.what || "",
+          [entry.removed === undefined ? "" : `${entry.removed} removed`]];
+      case "bbmd-register":
+        return ["BBMD registration", entry.target || "",
+          [entry.ttl ? `TTL ${entry.ttl} s` : "", entry.automatic ? "automatic" : "", entry.message]];
+      case "bbmd-unregister":
+        return ["BBMD unregistration", entry.target || "", [entry.message]];
+      case "mstp-connect":
+        return ["MS/TP connected", entry.port || "",
+          [entry.baud ? `${entry.baud} baud` : "",
+            entry.mac === undefined ? "" : `MAC ${entry.mac}`,
+            entry.max_master === undefined ? "" : `Max_Master ${entry.max_master}`,
+            entry.adapter]];
+      case "adapter-check":
+        return ["Adapter check", entry.port || "",
+          [entry.adapter, entry.verdict ? `verdict ${entry.verdict}` : ""]];
+      default:
+        return [action || "Command", "", [entry.target, entry.message]];
+    }
+  }
+
   function renderAuditView() {
     const main = $("#main");
     main.innerHTML = "";
     const head = el("div", "device-header");
-    const ok = state.audit.filter((e) => e.outcome === "ok" || (!e.outcome && !e.error)).length;
-    const failed = state.audit.filter((e) => e.outcome === "failed" || (!e.outcome && e.error)).length;
+    const ok = state.audit.filter((e) => auditOutcome(e) === "ok").length;
+    const failed = state.audit.filter((e) => auditOutcome(e) === "failed").length;
     head.innerHTML =
       '<div class="device-title"><h1>Command log</h1>' +
       `<div class="chips"><span class="chip">${plural(state.audit.length, "operation")}</span>` +
@@ -3485,40 +3539,18 @@ async function loadDevice(refresh) {
     const list = el("div", "audit-list");
     state.audit.forEach((entry) => {
       const row = el("div", "audit-row");
-      const isModbus = String(entry.type || "").startsWith("modbus");
-      const stamp = auditStamp(entry);
-      if (isModbus) {
-        const verb =
-          entry.type === "modbus-connect"
-            ? "connect"
-            : entry.type === "modbus-write"
-            ? `write ${(entry.values || []).join(", ")}`
-            : String(entry.type);
-        row.innerHTML =
-          `<span class="audit-time">${esc(stamp)}</span>` +
-          `<div><div class="audit-main"><b>Modbus</b> \u00b7 ${esc(verb)}` +
-          (entry.type === "modbus-write" ? ` @ ${esc(entry.address)}` : "") +
-          "</div>" +
-          `<div class="audit-sub">${esc(entry.target || "")} \u00b7 unit ${esc(entry.unit)}` +
-          (entry.kind ? ` \u00b7 ${esc(entry.kind)}` : "") +
-          (entry.error ? " \u00b7 " + esc(entry.error) : "") +
-          (entry.saved === false ? " \u00b7 not saved to the log file" : "") +
-          "</div></div>" +
-          `<span class="outcome ${entry.error ? "failed" : "ok"}">${entry.error ? "failed" : "ok"}</span>`;
-        list.appendChild(row);
-        return;
-      }
-      const valueText =
-        entry.action === "relinquish" ? "RELINQUISH" : JSON.stringify(entry.value);
+      const [name, what, detail] = auditDescription(entry);
+      const outcome = auditOutcome(entry);
+      const sub = detail.filter((part) => part !== "" && part !== null && part !== undefined);
+      if (entry.error) sub.push(entry.error);
+      if (entry.saved === false) sub.push("not saved to the log file");
       row.innerHTML =
-        `<span class="audit-time">${esc(stamp)}</span>` +
-        `<div><div class="audit-main"><b>${esc(entry.point || entry.object)}</b> \u00b7 ` +
-        `${esc(entry.action)} ${esc(valueText)}` +
-        (entry.priority ? ` @ P${esc(entry.priority)}` : "") + "</div>" +
-        `<div class="audit-sub">${esc(entry.device || "")} \u00b7 ${esc(entry.address)} \u00b7 ${esc(entry.object)}` +
-        (entry.error ? " \u00b7 " + esc(entry.error) : "") +
-        (entry.saved === false ? " \u00b7 not saved to the log file" : "") + "</div></div>" +
-        `<span class="outcome ${entry.outcome === "ok" ? "ok" : "failed"}">${esc(entry.outcome)}</span>`;
+        `<span class="audit-time">${esc(auditStamp(entry))}</span>` +
+        `<div><div class="audit-main"><b>${esc(name)}</b>` +
+        (what ? ` \u00b7 ${esc(what)}` : "") + "</div>" +
+        (sub.length ? `<div class="audit-sub">${sub.map(esc).join(" \u00b7 ")}</div>` : "") +
+        "</div>" +
+        `<span class="outcome ${outcome === "ok" ? "ok" : "failed"}">${esc(outcome)}</span>`;
       list.appendChild(row);
     });
     main.appendChild(list);
