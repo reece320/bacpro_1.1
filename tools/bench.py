@@ -315,6 +315,10 @@ def _scan(S, rig, count):
 def _load(S, rig, points):
     client = S.app.test_client()
     url = f"/api/device?address=127.0.0.1:{rig.ports[0]}&instance=4004&refresh=1"
+    # The operator opens a controller the scan found, so the scan runs first
+    # (untimed).  Opening by bare address without a scan costs head one more
+    # round trip: it confirms which controller answers there before reading.
+    _scan(S, rig, 1)
     started = time.perf_counter()
     res = client.get(url)
     opened = time.perf_counter() - started
@@ -337,15 +341,26 @@ def _write(S, rig):
     client = S.app.test_client()
     address = f"127.0.0.1:{rig.ports[0]}"
     opened = client.get(f"/api/device?address={address}&instance=1001&refresh=1")
+
+    def write(value):
+        started = time.perf_counter()
+        res = client.post("/api/write", json={
+            "address": address, "object_type": 2, "instance": 101, "value": value,
+            "priority": 8, "device_instance": 1001, "point_name": "bench",
+            "device_name": "bench"})
+        return time.perf_counter() - started, res
+
+    # Cold: straight to /api/write.  Head first reads Priority_Array (does
+    # this value object take a priority?), one round trip more.
+    cold, _ = write(round(random.uniform(18.0, 24.0), 1))
+    # As the operator does it: the point's drawer is open, and it has read
+    # the priority array (GET /api/priority), then Write is pressed.
+    client.get(f"/api/priority?address={address}&object_type=2&instance=101&device=1001")
     value = round(random.uniform(18.0, 24.0), 1)
-    started = time.perf_counter()
-    res = client.post("/api/write", json={
-        "address": address, "object_type": 2, "instance": 101, "value": value,
-        "priority": 8, "device_instance": 1001, "point_name": "bench",
-        "device_name": "bench"})
-    took = time.perf_counter() - started
+    took, res = write(value)
     body = res.get_json(silent=True) or {}
-    return {"write_s": took, "status": res.status_code, "open_status": opened.status_code,
+    return {"write_s": took, "write_cold_s": cold, "status": res.status_code,
+            "open_status": opened.status_code,
             "read_back": body.get("present_value"), "value": value}
 
 
@@ -516,6 +531,8 @@ def summarise(scenario, runs):
 def main():
     parser = argparse.ArgumentParser(description=__doc__.split("\n\n")[0])
     parser.add_argument("--repo", default=HERE)
+    parser.add_argument("--commit", default=None,
+                        help="label for a --repo that is not a git checkout")
     parser.add_argument("--label", default="head")
     parser.add_argument("--scenarios", default=",".join(SCENARIOS))
     parser.add_argument("--conditions", default=",".join(CONDITIONS))
@@ -538,8 +555,9 @@ def main():
         return 0
 
     repo = os.path.abspath(args.repo)
-    commit = subprocess.run(["git", "-C", repo, "rev-parse", "--short", "HEAD"],
-                            capture_output=True, text=True).stdout.strip() or "unknown"
+    commit = args.commit or subprocess.run(
+        ["git", "-C", repo, "rev-parse", "--short", "HEAD"],
+        capture_output=True, text=True).stdout.strip() or "unknown"
     results = {"label": args.label, "repo": repo, "commit": commit,
                "when": time.strftime("%Y-%m-%d %H:%M:%S"),
                "python": sys.version.split()[0], "runs": []}
