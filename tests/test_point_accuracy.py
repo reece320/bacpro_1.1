@@ -13,7 +13,9 @@ response must be strict JSON so the console can parse it:
 * a reverse-polarity Binary Input is shown as the device reports it (the
   device applies polarity, not bacpro);
 * multi-state values with and without State_Text;
-* a Multi-state Value is listed (bacpro's other interop tests skip it).
+* a Multi-state Value is listed (bacpro's other interop tests skip it);
+* every type in the default point list (AI, AO, AV, BI, BO, BV, MSI, MSO,
+  MSV) is listed with the device's value, display, units and status.
 """
 from __future__ import annotations
 
@@ -29,10 +31,13 @@ INST = 432200
 
 
 def _objects():
-    from bacpypes3.local.analog import AnalogInputObject, AnalogValueObjectCmd
-    from bacpypes3.local.binary import BinaryInputObject
+    from bacpypes3.local.analog import (AnalogInputObject, AnalogOutputObject,
+                                        AnalogValueObjectCmd)
+    from bacpypes3.local.binary import (BinaryInputObject, BinaryOutputObject,
+                                        BinaryValueObject)
     from bacpypes3.local.device import DeviceObject
-    from bacpypes3.local.multistate import MultiStateInputObject, MultiStateValueObject
+    from bacpypes3.local.multistate import (MultiStateInputObject, MultiStateOutputObject,
+                                            MultiStateValueObject)
 
     from bacpypes3.basetypes import StatusFlags
 
@@ -86,6 +91,19 @@ def _objects():
         AnalogValueObjectCmd(objectIdentifier=("analog-value", 1), objectName="Commanded SP",
                              presentValue=20.0, statusFlags=[0, 0, 0, 0], units="degreesCelsius",
                              outOfService=False, relinquishDefault=20.0),
+        AnalogOutputObject(objectIdentifier=("analog-output", 1), objectName="Valve",
+                           presentValue=55.5, statusFlags=[0, 0, 0, 0], units="percent",
+                           outOfService=False, relinquishDefault=0.0),
+        BinaryOutputObject(objectIdentifier=("binary-output", 1), objectName="Pump",
+                           presentValue="inactive", statusFlags=[0, 0, 0, 0],
+                           outOfService=False, polarity="normal", relinquishDefault="inactive"),
+        BinaryValueObject(objectIdentifier=("binary-value", 1), objectName="Occupancy",
+                          presentValue="active", statusFlags=[0, 0, 0, 0], outOfService=False,
+                          activeText="Occupied", inactiveText="Unoccupied"),
+        MultiStateOutputObject(objectIdentifier=("multi-state-output", 1), objectName="Speed",
+                               presentValue=1, numberOfStates=3,
+                               stateText=["Low", "Medium", "High"], statusFlags=[0, 0, 0, 0],
+                               outOfService=False, relinquishDefault=1),
     ]
 
 
@@ -178,3 +196,37 @@ def test_multistate_with_and_without_state_text(loaded):
     msv = loaded["rows"][(19, 1)]
     assert msv["present_value"] == 3 and msv["present_value_display"] == "Off"
     assert msv["state_text"] == ["Auto", "Hand", "Off"]
+
+
+@pytest.mark.parametrize("key, value, shown, units_id", [
+    ((0, 7), 21.456, "21.46", 62),            # AI, degreesCelsius
+    ((1, 1), 55.5, "55.50", 98),              # AO, percent
+    ((2, 1), 20.0, "20.00", 62),              # AV (commandable)
+    ((3, 1), 1, "On", None),                  # BI
+    ((4, 1), 0, "Off", None),                 # BO
+    ((5, 1), 1, "On", None),                  # BV
+    ((13, 1), 2, "2", None),                  # MSI without State_Text
+    ((14, 1), 1, "Low", None),                # MSO
+    ((19, 1), 3, "Off", None),                # MSV
+])
+def test_every_default_point_type_reads_back_as_the_device_holds_it(loaded, key, value,
+                                                                    shown, units_id):
+    row = loaded["rows"].get(key)
+    assert row is not None, f"{key} not listed"
+    assert row["present_value"] == pytest.approx(value, abs=1e-4)
+    assert row["present_value_display"] == shown
+    assert row["status"] == "Normal"
+    if units_id is not None:
+        assert row["units_id"] == units_id
+
+
+def test_binary_texts_are_the_devices(loaded, dev, server):
+    """The table shows On/Off; the drawer reads the device's own texts when
+    it opens (/api/binary_texts), so they must come through as the device
+    has them, and a point without texts gets none."""
+    api = server.app.test_client()
+    base = f"/api/binary_texts?address=127.0.0.1:{dev.port}&device={INST}"
+    got = api.get(f"{base}&object_type=5&instance=1").get_json()
+    assert got == {"active_text": "Occupied", "inactive_text": "Unoccupied"}, got
+    got = api.get(f"{base}&object_type=4&instance=1").get_json()
+    assert got == {}, got
