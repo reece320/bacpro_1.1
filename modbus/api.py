@@ -523,10 +523,13 @@ def register(app, audit=None):
         }
         if not bits:
             payload["formatted"] = mc.format_registers(values, fmt)
+            payload["text"] = [mc.value_text(v, fmt) for v in payload["formatted"]]
             payload["format_label"] = mc.FORMAT_LABELS.get(fmt, fmt)
             if not (scale == 1 and offset == 0):
                 payload["scaled"] = [mc.scale_value(v, scale, offset)
                                      for v in payload["formatted"]]
+                payload["scaled_text"] = [mc.value_text(v, "scaled")
+                                          for v in payload["scaled"]]
                 payload["scale"] = mc.decimal_text(scale)
                 payload["offset"] = mc.decimal_text(offset)
             if bit is not None:

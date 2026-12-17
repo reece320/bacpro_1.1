@@ -488,6 +488,43 @@ def parse_value(value, fmt: str = "u16"):
     return number
 
 
+def value_text(value, fmt: str = "u16") -> str:
+    """The text the register viewer shows for one decoded value.
+
+    NaN and the infinities are named ("NaN", "+Inf", "-Inf"): they are not
+    JSON, and sent as numbers they arrived as null and showed as nothing.  A
+    32-bit float is written with the fewest digits that name it exactly, so
+    0x42F6E979 reads 123.456 rather than 123.45600128173828.
+    """
+    if isinstance(value, str):
+        return value
+    if isinstance(value, float):
+        if math.isnan(value):
+            return "NaN"
+        if math.isinf(value):
+            return "+Inf" if value > 0 else "-Inf"
+        if fmt.startswith("f32"):
+            for digits in range(1, 10):
+                text = f"{value:.{digits}g}"
+                try:
+                    same = struct.unpack(">f", struct.pack(">f", float(text)))[0] == value
+                except OverflowError:       # rounded past the largest float32
+                    continue
+                if same:
+                    return _plain(text)
+        return repr(value)
+    return str(value)
+
+
+def _plain(text: str) -> str:
+    """'1e+02' -> '100', '1.5e-05' kept: only drop an exponent that hides digits."""
+    if "e" in text:
+        number = float(text)
+        if 1e-4 <= abs(number) < 1e16:
+            return repr(number) if number != int(number) else str(int(number))
+    return text
+
+
 # ------------------------------------------------------------- scaling ----
 # Engineering value = raw x scale + offset.  Worked in decimal so that 219 at
 # scale 0.1 reads 21.9, not 21.900000000000002, and so that a write can be

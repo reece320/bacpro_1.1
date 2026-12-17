@@ -164,6 +164,7 @@ E2E_IDS = [
     "MB-SCALE scaled write puts the raw register",
     "MB-SCALE inexact value refused before any card",
     "MB-SCALE read shows raw and scaled",
+    "MB-NAN float register holding NaN shows NaN",
 ]
 
 

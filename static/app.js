@@ -4220,8 +4220,10 @@ async function loadDevice(refresh) {
       return;
     }
     const bits = m.function === 1 || m.function === 2;
-    const formatted = m.formatted || [];
-    const scaled = !bits && Array.isArray(m.scaled) ? m.scaled : null;
+    // The server's text for each value: NaN and the infinities are not JSON
+    // numbers and would otherwise show as an empty cell.
+    const formatted = m.valueText || m.formatted || [];
+    const scaled = !bits && Array.isArray(m.scaled) ? (m.scaledText || m.scaled) : null;
     const bitList = !bits && Array.isArray(m.bits) ? m.bits : null;
     const width = modFormatWidth(m.readFormat || m.format);
     const rows = m.rows
@@ -4403,6 +4405,8 @@ async function loadDevice(refresh) {
       const data = await postJson("/api/modbus/read", body);
       m.rows = data.rows || [];
       m.formatted = data.formatted || [];
+      m.valueText = data.text || null;
+      m.scaledText = data.scaled_text || null;
       // What this reply was decoded with, so the table never mixes a new
       // format or scale with an old reply.
       m.readFormat = data.format || m.format;

@@ -218,6 +218,26 @@ async function api(path, body) {
     await page.fill("#modScale", "1");
     await page.locator("#modScale").dispatchEvent("change");
 
+    // ---- A float register holding NaN shows "NaN", not an empty cell
+    await page.selectOption("#modWriteKind", "registers");
+    await page.waitForTimeout(200);
+    await page.selectOption("#modWriteFormat", "hex");
+    await page.fill("#modWriteAddress", "16");
+    await page.fill("#modWriteValue", "0x7FC0, 0x0000");
+    await page.click("#modWriteBtn");
+    const nanCard = await cardText("mod").catch(() => "");
+    if (nanCard) await page.click(".confirm-ok");
+    await page.waitForTimeout(800);
+    await page.fill("#modAddress", "16");
+    await page.fill("#modCount", "2");
+    await page.selectOption("#modFormat", "f32");
+    await page.waitForTimeout(300);
+    await page.click("#modReadBtn");
+    await page.waitForTimeout(800);
+    const nanCell = (await page.locator("#modRegWrap td.val").first().innerText()).trim();
+    check("MB-NAN float register holding NaN shows NaN", nanCell === "NaN",
+      `${JSON.stringify(nanCell)} card: ${nanCard}`);
+
     // ---- Command log: kept on disk, exported as CSV with the writes above
     await page.click('[data-view="commissioning"]');
     await page.locator("#auditExport").waitFor({ timeout: 10000 });
