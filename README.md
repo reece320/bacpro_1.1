@@ -1622,18 +1622,28 @@ unaffected; a web page open in the same browser cannot drive a scan or a write.
 
 | Method | Route | Purpose |
 |---|---|---|
+| GET \| POST | `/api/ping` | Heartbeat from the open console; the launcher closes bacpro once no window has called it for a while |
 | GET | `/api/status` | Transport, simulator, MS/TP link state |
 | GET | `/api/modbus/traffic` | Last transactions as raw hex (`limit` 1–200) |
 | POST | `/api/modbus/traffic/clear` | Empty the traffic buffer |
 | GET | `/api/interfaces` | Local IPv4 adapters, netmasks and directed broadcast addresses |
 | GET | `/api/discover` | Who-Is scan (`transport`, `timeout`, `targets`, `instances`, `iface`) |
 | POST | `/api/scan/start` | Two-phase scan job, JSON body (same fields); poll `/api/scan/status?id=` |
+| GET | `/api/scan/status` | Progress, rows and log of a scan job (`id`) |
+| POST | `/api/scan/cancel` | Stop a scan job (`id`); rows already found are kept |
+| POST | `/api/devices/recheck` | Re-read the Device object of the listed controllers (`devices`) without a new Who-Is; reads only |
+| GET | `/api/inventory` | The saved device registry, with each device's address history |
+| GET | `/api/diagnose` | Why a device that answered Who-Is ignores reads (`address`): which routes were tried and what came back |
 | GET | `/api/device` | Full object inventory for one device |
-| GET | `/api/read` | Read one property |
+| POST | `/api/read` | Read one property (`address`, `object_type`, `instance`, `property`, optional `array_index`, `device_instance`) |
 | GET | `/api/priority` | Read a point's 16-slot priority array (`commandable: false`, no array, for a value object that has none) |
 | GET | `/api/binary_texts` | Active_Text / Inactive_Text of a binary object (BI, BO, BV) |
 | POST | `/api/write` | WriteProperty with priority / relinquish (409 `no_priority_array` until `confirm_no_priority_array: true` on a value object without a priority array) |
 | GET | `/api/audit` | Command log |
+| GET | `/api/audit/export` | The whole command log as CSV, oldest first |
+| GET \| POST | `/api/settings` | Read or change the settings (a JSON object of keys; a bad BACnet/IP UDP port refuses the whole form) |
+| POST | `/api/settings/reset` | Factory defaults for every setting |
+| POST | `/api/cache/clear` | Forget what was learned about devices (`what`: `all`, `memory`, `disk` or `learned`) |
 | GET | `/api/mstp/ports` | Enumerate serial ports, with the converter each one is (`refresh=1` re-reads USB driver problems) |
 | POST | `/api/mstp/connect` | Open the RS-485 link (`port`, `baud` or `auto`, `mac` or `auto`, `max_master`, `max_info_frames`, `direction`, `join_wait`) |
 | POST | `/api/mstp/check` | Test adapter: identify the converter, check its driver and settings, listen to the line (`port`, `baud`, `direction`, `transmit`) |
@@ -1648,9 +1658,11 @@ unaffected; a web page open in the same browser cannot drive a scan or a write.
 | POST | `/api/modbus/connect` \| `/disconnect` | Open / close a Modbus link |
 | GET | `/api/modbus/status` | Connection + simulator state |
 | POST | `/api/modbus/scan` | Scan a range of unit IDs |
+| POST | `/api/modbus/detect` | Find an RTU line's baud rate, parity and stop bits (`serial_port`); listens first and transmits only on a silent line |
 | POST | `/api/modbus/read` | Read registers or coils. Optional `format`, `scale`, `offset` (adds `scaled`) and `bit` 0–15 for 16-bit formats (adds `bits`) |
 | POST | `/api/modbus/write` | Write registers or coils. Optional `scale`/`offset` (value in engineering units, exact inverse or 400); `dry_run: true` returns the function code and registers without sending; `expect` (the registers from the dry run) makes the server refuse with 409 if what it would send differs |
-| POST | `/api/modbus/sim/start` \| `/stop` \| `/status` \| `/registers` | Built-in slave simulator |
+| POST | `/api/modbus/sim/start` \| `/stop` | Start (loopback only) or stop the built-in slave simulator |
+| GET | `/api/modbus/sim/status` \| `/registers` | Simulator state; its register image (`unit`, `start`, `count`) without a protocol round trip |
 
 ---
 
