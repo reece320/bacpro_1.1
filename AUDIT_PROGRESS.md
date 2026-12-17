@@ -298,6 +298,43 @@ floor); counted against Phase 4.
   111/111.
 * BRANCH_RECONCILIATION.md: friendly-bohr complete.
 
+### Phase 1c and fixes found on the way (17 Dec 2026)
+
+* `4dfb8a0` **new safety/accuracy defect**: an AV, BV or MSV without a
+  priority array (optional on value objects) was written "at P8" and the
+  console then claimed to hold slot 8 and offered relinquish.  Such a
+  device ignores the priority and replaces the value.  Now bacpro checks
+  for the array first; the write needs `confirm_no_priority_array`, the
+  confirmation says "direct write, cannot be relinquished", and relinquish
+  is refused with nothing sent.  bacpypes3 device in the tests.
+* `cb4fc4c` a device opened while the scan was still reading it kept the
+  placeholder "Device-<instance>" in the header and in every write
+  confirmation; it now takes the name the controller gives itself.
+* `82abab7` **simulator encoding** (found by the interop suite): RP-ACK
+  scalars had no [3] wrapper, list kinds put a stray [3] inside the RPM
+  [4], MSI/MSO present value was ENUMERATED, binary priority slots were
+  Unsigned.  bacpro's lenient decoder hid all four.  BACnet interop suite
+  (bacpypes3 both ways, 26 tests) committed with it.
+* `325dd34` Modbus interop suite (pymodbus both ways, TCP and RTU; RTU on
+  a pty and on socket://, so it runs on Windows with no skip), 14 tests.
+* `7c3aa63` pcap replay: BACnet/IP, MS/TP, Modbus TCP and RTU exchanges
+  recorded on loopback and dissected by tshark (7 tests).  The BACnet/IP
+  simulator test fails on the pre-82abab7 simulator.
+* `7ce7e1f`, `8d944e0` test_browser races (rail version read before the
+  status reply; a point row clicked before the rows were drawn).
+* `15a39bf`, `5e4094c` launcher tests on Windows: the runner's installed
+  Chrome was found because Windows re-sets ProgramFiles for each 64-bit
+  process; guarded_run.py now points the browser search at an empty folder
+  in-process, and any app window started is closed.
+* **Accuracy defect, fix in the next commit:** a poll in which one RPM
+  batch is lost while the others are answered left that batch's rows
+  showing the previous poll's values as live (device not flagged, rows not
+  marked).  Found by Windows CI at 5e4094c (test_slow_controller: 48 of
+  300 rows old, `stale` false).  Each row now carries `stale`; the row
+  shows the last value in italics with a "last" tag and a title, the
+  drawer says so, the status bar counts "N points not read", and trend
+  history skips such rows.
+
 ### 3c decisions
 
 * **`_send_plan` on a PC that also runs a BMS server.** Decided: while
@@ -367,6 +404,10 @@ timing item. Collisions in the plain runs were between bacnet-stack nodes.
 | Linux 49863405369, Windows 49863400308 | 5b10a8a | pass |
 | Linux 49910091843 | 6e871a4 | test_offline_poll_load: 21 requests from 4 source sockets (fixed f39db4c: per-socket limit, no retry once silent) |
 | Windows 49910088653 | 6e871a4 | test_launcher_shutdown idle timeout hung 40 s: the runner's own browser was opened (fixed 3849df1) |
+| Linux 49918762978 | b6518cf | pass |
+| Windows 49925020369 | 15a39bf | pytest 689/2: launcher idle and heartbeat tests found the runner's Chrome (fixed 5e4094c); every legacy script passed, test_browser 47/0 |
+| Linux 49928824080 | 5e4094c | pytest 714/0; test_browser stopped: a point row clicked before it was drawn (fixed 8d944e0) |
+| Windows 49928819645 | 5e4094c | launcher tests pass; test_slow_controller found the partial-poll accuracy defect (48 of 300 rows old, not marked) |
 
 ## Findings not yet fixed
 
@@ -427,20 +468,26 @@ timing item. Collisions in the plain runs were between bacnet-stack nodes.
 
 ## In progress
 
-* Phase 1a closing: CI on the new head. Every branch commit now has a
-  status in BRANCH_RECONCILIATION.md; the one Pending item is
-  safety-review's Modbus sweep (one probe per unit on a few persistent
-  connections, paced), done with the sweep rework.
+* Phase 1 closing: the partial-poll accuracy fix (tests/test_partial_sweep.py,
+  tests/test_stale_rows_ui.py) is waiting on a full run; then push and CI
+  on both workflows.  BRANCH_RECONCILIATION has one Pending item:
+  safety-review's Modbus sweep (done with the sweep rework, Phase 4).
 
 ## Next
 
-* Modbus sweep rework (safety-review item; Phase 4 sets the 3 s target).
-* Phase 1b: 3c (`_send_plan` and the source ladder, 250 ms floor,
-  10,000-object load, TEST_REPORT section 4 risks: RTU echo, Binary Input
-  state texts, Integer / Positive Integer / Large Analog commanding).
-  N1-N7 are done (above).
-* Phase 1c: interop suite both ways (bacpypes3, pymodbus), pcap replay
-  against tshark.
+* Phase 2: CONFORMANCE.md (BACnet 135-2024 including changes since 2020,
+  MS/TP timing at every baud, draft PICS, Modbus FCs, t1.5/t3.5, CRC,
+  parity, MBAP, split/merged frames, unit ID through gateways).  Record
+  there that bacpro's client decoder accepts an RP-ACK value without its
+  [3] wrapper (lenient, found with 82abab7).
+* Phase 3: accuracy for every point type; CSV must match the screen (the
+  new "last" marker is not in the CSV/JSON export yet).
+* test_discovery reports 177 checks in the local namespace and on some
+  Windows runs, 180 on Linux CI: the three adapter-switch checks run only
+  when the client opened a per-adapter sender (`if pinned:`), and the
+  receive-buffer check prints a bare SKIP when the OS caps SO_RCVBUF.
+  Make both explicit (a reported skip with a reason) so check_release can
+  count them (Phase 7).
 
 ## Decisions
 
