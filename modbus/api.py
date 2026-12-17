@@ -43,6 +43,40 @@ def _audit(entry: dict):
         pass
 
 
+READ_BACK = "Read the value back before writing again."
+
+
+def _write_failure_text(exc: Exception, sent: bool, applied: bool) -> str:
+    """What a failed write means for the plant, in the operator's words.
+
+    A write is sent once.  Whether the device may have acted on it decides
+    what the operator does next: write again, or read the value back first.
+    """
+    text = str(exc).strip()
+    if "may have applied" in text.lower():
+        return text                       # the transport already said so
+    text = text.rstrip(". ")
+    if isinstance(exc, mc.ModbusException):
+        if not applied:
+            return f"{text}. The device refused the write: nothing was written."
+        if exc.code == 0x05:
+            return (f"{text}. The device accepted the write and is still carrying "
+                    f"it out. {READ_BACK}")
+        if exc.code == 0x04:
+            return (f"{text}. The device failed while acting on the write: it may "
+                    f"have applied it, or part of it. {READ_BACK}")
+        if exc.code == 0x0B:
+            return (f"{text}. The gateway passed the write on and its target did "
+                    f"not answer: the target may have applied it. {READ_BACK}")
+        return f"{text}. The device may have applied the write. {READ_BACK}"
+    if not sent:
+        if text.lower().endswith("nothing was sent"):
+            text = text[:-len("nothing was sent")].rstrip(". ")
+        return f"{text}. Nothing was sent, so nothing was written."
+    return (f"{text}. The write was sent once and not confirmed: the device may "
+            f"have applied it. {READ_BACK}")
+
+
 def _status_payload() -> dict:
     master = STATE["master"]
     payload = {
@@ -578,24 +612,10 @@ def register(app, audit=None):
                                          "confirmed; nothing was written",
                                 "planned": planned, "confirmed": expected}), 409
 
-        try:
-            if plan[0] == "coil":
-                master.write_coil(address, plan[1][0], unit=unit)
-            elif plan[0] == "coils":
-                master.write_coils(address, plan[1], unit=unit)
-            elif plan[0] == "register":
-                master.write_register(address, plan[1][0], unit=unit)
-            else:
-                master.write_registers(address, plan[1], unit=unit)
-            written = [int(v) for v in plan[1]]
-        except mc.ModbusException as exc:
-            return jsonify({"error": str(exc), "exception": True, "code": exc.code}), 502
-        except Exception as exc:  # noqa: BLE001
-            return jsonify({"error": str(exc)}), 502
-
         entry = {"type": "modbus-write", "target": STATE["target"], "kind": kind,
-                 "address": address, "values": written,
-                 "unit": unit if unit is not None else master.unit, "time": time.time()}
+                 "address": address, "values": planned,
+                 "unit": unit if unit is not None else master.unit, "time": time.time(),
+                 "outcome": "pending"}
         if registers:
             typed = body.get("value") if kind == "register" else body.get("values")
             typed = ", ".join(str(t) for t in typed) if isinstance(typed, list) else str(typed)
@@ -607,6 +627,32 @@ def register(app, audit=None):
                 "" if scale == 1 and offset == 0 else
                 f", x{mc.decimal_text(scale)} {'+' if offset >= 0 else '-'} "
                 f"{mc.decimal_text(abs(offset))}") + ")"
+
+        try:
+            if plan[0] == "coil":
+                master.write_coil(address, plan[1][0], unit=unit)
+            elif plan[0] == "coils":
+                master.write_coils(address, plan[1], unit=unit)
+            elif plan[0] == "register":
+                master.write_register(address, plan[1][0], unit=unit)
+            else:
+                master.write_registers(address, plan[1], unit=unit)
+            written = [int(v) for v in plan[1]]
+        except Exception as exc:  # noqa: BLE001
+            # Logged like a failed BACnet write, so the command log is the
+            # whole record of what was tried on site, not only what worked.
+            sent = getattr(exc, "sent", True) is not False
+            applied = bool(getattr(exc, "may_have_applied", sent))
+            message = _write_failure_text(exc, sent, applied)
+            entry.update({"outcome": "failed", "error": message,
+                          "may_have_applied": applied})
+            _audit(entry)
+            reply = {"error": message, "sent": sent, "may_have_applied": applied}
+            if isinstance(exc, mc.ModbusException):
+                reply.update({"exception": True, "code": exc.code})
+            return jsonify(reply), 502
+
+        entry.update({"outcome": "ok", "values": written})
         _audit(entry)
         return jsonify({"ok": True, "address": address, "values": written,
                         "unit": unit if unit is not None else master.unit})

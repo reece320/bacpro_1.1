@@ -48,6 +48,15 @@ EXCEPTION_CODES = {
     0x0B: "gateway target failed to respond",
 }
 
+# Exception codes that mean the device, or the gateway in front of it, did
+# not act on the request: illegal function, data address or data value,
+# device busy, gateway path unavailable.  Any other code may follow an action
+# taken: 0x04 a failure while acting, 0x05 accepted and still being carried
+# out, 0x0B a gateway passed the request on and its target did not answer,
+# and codes this table does not know.  Meanings as in the Modbus Application
+# Protocol's exception code table; clause not verified.
+NOT_ACTED_CODES = frozenset({0x01, 0x02, 0x03, 0x06, 0x0A})
+
 MAX_READ_REGISTERS = 125
 MAX_READ_BITS = 2000
 MAX_WRITE_REGISTERS = 123

@@ -4593,7 +4593,10 @@ async function loadDevice(refresh) {
       await modRead();
       loadAudit();
     } catch (err) {
+      // The server says whether the device may have applied it; the failure
+      // is in the command log either way.
       toast(err.message, "error");
+      loadAudit();
     } finally {
       const again = $("#modWriteBtn");
       if (again) again.disabled = false;

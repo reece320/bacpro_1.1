@@ -91,7 +91,11 @@ class TcpTransport(ModbusTransport):
         wait = self.timeout if timeout is None else float(timeout)
         with self._lock:
             try:
-                self._connect()
+                try:
+                    self._connect()
+                except OSError as exc:
+                    exc.sent = False      # no connection: nothing reached the wire
+                    raise
                 self._sock.sendall(adu)
                 deadline = time.monotonic() + wait
                 while True:
@@ -369,7 +373,11 @@ class RtuTransport(ModbusTransport):
     def exchange(self, adu: bytes, timeout: float | None = None) -> bytes:
         with self._lock:
             if getattr(self, "_serial", None) is None:
-                self._reopen()
+                try:
+                    self._reopen()
+                except Exception as exc:
+                    exc.sent = False      # no port: nothing reached the line
+                    raise
             try:
                 return self._exchange_locked(adu, timeout)
             except mc.ModbusError:
@@ -558,9 +566,11 @@ class ModbusMaster:
         write to every device on a line, or through a gateway onto one.
         """
         if unit == 0:
-            raise mc.ModbusError(
+            exc = mc.ModbusError(
                 "unit 0 is the Modbus broadcast address: every device on the "
                 "line would act on it and none can confirm. Nothing was sent.")
+            exc.sent = False
+            raise exc
 
     def _exchange_pdu(self, pdu: bytes, unit: int | None = None,
                       retries: int | None = None,
@@ -608,7 +618,10 @@ class ModbusMaster:
                 time.sleep(0.05)
         message = str(last_error) if last_error else "no response"
         self._record(adu, b"", unit, pdu, started, message)
-        raise mc.ModbusError(message)
+        error = mc.ModbusError(message)
+        if getattr(last_error, "sent", True) is False:
+            error.sent = False
+        raise error from last_error
 
     # ------------------------------------------------------------------
     # Traffic log
@@ -699,17 +712,32 @@ class ModbusMaster:
     # A write is sent exactly once.  If the reply is lost the slave may still
     # have acted on it; re-sending behind the operator's back would repeat a
     # command on live plant.  The error is reported and the operator decides.
+    #
+    # Every failure carries ``sent`` (False only when nothing reached the
+    # wire: no connection, no port, a broadcast refused) and
+    # ``may_have_applied``, so the caller can tell the operator whether to
+    # read the value back before writing again.
     def _write(self, pdu: bytes, unit):
-        response = self._exchange_pdu(pdu, unit, retries=0)
-        mc.parse_response(response)
-        # MB-AP 6.5/6.6 echo the whole request; 6.11/6.12 echo address and  [clause not verified]
-        # quantity.  Anything else means the slave did not do what we asked.
-        expect = pdu if pdu[0] in (mc.FC_WRITE_SINGLE_COIL,
-                                   mc.FC_WRITE_SINGLE_REGISTER) else pdu[:5]
-        if response[:len(expect)] != expect:
-            raise mc.ModbusError(
-                f"write echo mismatch: sent {expect.hex(' ')}, got {response.hex(' ')}")
-        return mc.parse_response(response)
+        try:
+            response = self._exchange_pdu(pdu, unit, retries=0)
+            mc.parse_response(response)
+            # MB-AP 6.5/6.6 echo the whole request; 6.11/6.12 echo address and  [clause not verified]
+            # quantity.  Anything else means the slave did not do what we asked.
+            expect = pdu if pdu[0] in (mc.FC_WRITE_SINGLE_COIL,
+                                       mc.FC_WRITE_SINGLE_REGISTER) else pdu[:5]
+            if response[:len(expect)] != expect:
+                raise mc.ModbusError(
+                    f"write echo mismatch: sent {expect.hex(' ')}, got {response.hex(' ')}")
+            return mc.parse_response(response)
+        except mc.ModbusException as exc:
+            exc.sent = True
+            exc.may_have_applied = exc.code not in mc.NOT_ACTED_CODES
+            raise
+        except Exception as exc:
+            sent = getattr(exc, "sent", True) is not False
+            exc.sent = sent
+            exc.may_have_applied = sent
+            raise
 
     def write_coil(self, address: int, value: bool, unit: int | None = None):
         return self._write(mc.build_write_single_coil(address, value), unit)

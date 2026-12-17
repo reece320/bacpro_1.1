@@ -1369,6 +1369,20 @@ send, the server refuses the write and nothing is sent. A write is sent once and
 slave's echo is checked against the request. Replies are matched to requests by MBAP
 transaction id, and a dropped TCP connection is reopened on the next request.
 
+**When a write fails (1.10)** the message says whether the device may have acted on it:
+
+* *Nothing was written*: the write never reached the wire (no connection, the converter
+  is missing), or the device refused it (illegal function, address or value, busy, or a
+  gateway with no path to the unit).
+* *The device may have applied it. Read the value back before writing again*: the write
+  was sent and no confirming reply came back (timeout, dropped link, an echo that does not
+  match), or the device answered with an exception that can follow an action (device
+  failure, acknowledge, gateway target did not answer). Do not simply write again: read
+  the register first.
+
+Every failed write is in the **Command** log with that outcome, as a failed BACnet write
+is; before 1.10 only successful Modbus writes were logged.
+
 ### Traffic — the raw frames
 
 Radzio-style wire inspection: the **Traffic** card lists every transaction this master
