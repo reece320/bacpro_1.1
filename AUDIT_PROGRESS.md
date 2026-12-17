@@ -326,7 +326,7 @@ floor); counted against Phase 4.
   Chrome was found because Windows re-sets ProgramFiles for each 64-bit
   process; guarded_run.py now points the browser search at an empty folder
   in-process, and any app window started is closed.
-* **Accuracy defect, fix in the next commit:** a poll in which one RPM
+* `d5e3b45` **accuracy defect**: a poll in which one RPM
   batch is lost while the others are answered left that batch's rows
   showing the previous poll's values as live (device not flagged, rows not
   marked).  Found by Windows CI at 5e4094c (test_slow_controller: 48 of
@@ -334,6 +334,26 @@ floor); counted against Phase 4.
   shows the last value in italics with a "last" tag and a title, the
   drawer says so, the status bar counts "N points not read", and trend
   history skips such rows.
+
+### Phase 2: conformance evidence (17 Dec 2026)
+
+* `c1122e6` MS/TP timing measured on the paced trunk at all six bauds:
+  turnaround >= 40 bit times, every write one frame, Tusage_delay.
+* `2fb9542` Modbus framing (split and merged TCP segments, t1.5/t3.5 on the
+  RTU slave) and data types / CRC against pymodbus.
+* `f029128` tshark on bacpro's BVLC foreign-device frames and on routed
+  NPDUs (DNET/DADR/hop count, SNET on the answers).
+* `2cb52b6` bacnet-stack bacserv MS/TP interop in the suite at every baud
+  (Linux CI builds bacserv from a pinned commit; not collected on Windows).
+* `1685a4f` comment fix: Tusage_timeout is capped at 35 ms, not 100 ms.
+* `31e950d` **MS/TP conformance defect**: an unanswered request was given
+  up after 301-304 ms on the wire (Treply_timeout must not exceed 300 ms).
+  Timer now 270 ms + adapter latency, at most 290 ms: 271-274 ms measured.
+* `5712ced` the Modbus pcap tests read an FC 6 value from either
+  Wireshark's 4.2 or 4.6 field (CI moved to tshark 4.6.4).
+* `ee4a252` CONFORMANCE.md (80 rows: 48 Pass, 17 Not tested, 8 Not
+  supported, 4 Deviation, 3 Needs hardware, no Fail) with a draft PICS;
+  tests/test_conformance_doc.py checks the table.
 
 ### 3c decisions
 
@@ -408,6 +428,9 @@ timing item. Collisions in the plain runs were between bacnet-stack nodes.
 | Windows 49925020369 | 15a39bf | pytest 689/2: launcher idle and heartbeat tests found the runner's Chrome (fixed 5e4094c); every legacy script passed, test_browser 47/0 |
 | Linux 49928824080 | 5e4094c | pytest 714/0; test_browser stopped: a point row clicked before it was drawn (fixed 8d944e0) |
 | Windows 49928819645 | 5e4094c | launcher tests pass; test_slow_controller found the partial-poll accuracy defect (48 of 300 rows old, not marked) |
+| Linux 49961571460, Windows 49961568859 | 8e30ef9 | cancelled by later dispatches |
+| Linux 49963372828 | f029128 | every legacy script passed (test_discovery 180); pytest 815/3: the three Modbus pcap tests, tshark 4.6.4 shows FC 6 values in another field (fixed 5712ced) |
+| Windows 49963370251 | f029128 | the same two Modbus pcap tests (RTU socket, TCP); 811 passed, 2 skipped; every legacy script passed |
 
 ## Findings not yet fixed
 
@@ -468,26 +491,32 @@ timing item. Collisions in the plain runs were between bacnet-stack nodes.
 
 ## In progress
 
-* Phase 1 closing: the partial-poll accuracy fix (tests/test_partial_sweep.py,
-  tests/test_stale_rows_ui.py) is waiting on a full run; then push and CI
-  on both workflows.  BRANCH_RECONCILIATION has one Pending item:
-  safety-review's Modbus sweep (done with the sweep rework, Phase 4).
+* Phase 2 closing: CI at 5712ced/ee4a252 on both workflows. Then Phase 3.
 
 ## Next
 
-* Phase 2: CONFORMANCE.md (BACnet 135-2024 including changes since 2020,
-  MS/TP timing at every baud, draft PICS, Modbus FCs, t1.5/t3.5, CRC,
-  parity, MBAP, split/merged frames, unit ID through gateways).  Record
-  there that bacpro's client decoder accepts an RP-ACK value without its
-  [3] wrapper (lenient, found with 82abab7).
+* Phase 2 follow-ups (raise "Not tested" rows to independent evidence where
+  it is cheap): BVLC Forwarded-NPDU and foreign-device renewal against a
+  bacpypes3 BBMD; Tframe_abort and the 501-octet limit with frames built by
+  the test; Modbus gateway exceptions 10/11 against pymodbus.
 * Phase 3: accuracy for every point type; CSV must match the screen (the
-  new "last" marker is not in the CSV/JSON export yet).
+  "last" marker is not in the CSV/JSON export yet).
+* tests that use `pytest.importorskip` for bacpypes3/pymodbus skip instead
+  of failing under BACPRO_REQUIRE_ORACLES; route them through
+  testenv.pytest_skip (Phase 6).
+* Windows CI shows "2 skipped" in pytest and test_rs485_pty "0 passed"
+  (pty-only legacy script); test_adapters 81 vs 85 on Linux. Name each skip
+  and decide (Phase 6).
 * test_discovery reports 177 checks in the local namespace and on some
   Windows runs, 180 on Linux CI: the three adapter-switch checks run only
   when the client opened a per-adapter sender (`if pinned:`), and the
   receive-buffer check prints a bare SKIP when the OS caps SO_RCVBUF.
   Make both explicit (a reported skip with a reason) so check_release can
   count them (Phase 7).
+* README claims "encoding follows clause 20", "Annex G", "clause 9": mark
+  or remove unverified clause numbers (Phase 7 README rewrite).
+* Modbus RTU allows 7 data bits, which cannot carry RTU frames (the CRC
+  rejects the result); consider refusing it (Phase 6).
 
 ## Decisions
 
