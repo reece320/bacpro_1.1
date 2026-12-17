@@ -15,6 +15,16 @@ available, clause not verified):
 * Tusage_delay: "The maximum time a node may wait after reception of the
   token or a Poll For Master frame before sending the first octet of a
   frame: 15 milliseconds."
+* Tusage_timeout: "The minimum time without a DataAvailable or ReceiveError
+  event that a node must wait for a remote node to begin using a token or
+  replying to a Poll For Master frame: 20 milliseconds. (Implementations
+  may use larger values for this timeout, not to exceed 35 milliseconds.)"
+  (src/bacnet/datalink/mstp.h)
+* Treply_timeout: "The minimum time without a DataAvailable or ReceiveError
+  event that a node must wait for a station to begin replying to a
+  confirmed request: 255 milliseconds. (Implementations may use larger
+  values for this timeout, not to exceed 300 milliseconds.)"
+  (src/bacnet/datalink/mstp.h)
 * Tframe_gap: "The maximum idle time a sending node may allow to elapse
   between octets of a frame the node is transmitting: 20 bit times."
   bacpro writes each frame in a single write() call, so the UART sends its
@@ -33,8 +43,10 @@ import pytest
 import pcaprec
 
 BAUDS = [9600, 19200, 38400, 57600, 76800, 115200]
-TOKEN, POLL_FOR_MASTER = 0, 1
+TOKEN, POLL_FOR_MASTER, DATA_EXPECTING_REPLY = 0, 1, 5
 T_USAGE_DELAY = 0.015
+T_USAGE_TIMEOUT = (0.020, 0.035)
+T_REPLY_TIMEOUT = (0.255, 0.300)
 OURS = 1
 
 
@@ -71,6 +83,53 @@ def trunk_run(request):
         entries.append({"start": start, "end": start + len(data) * octet, "who": who,
                         "data": data, "frames": pcaprec.mstp_frames(data)})
     return {"baud": baud, "entries": entries, "collisions": bus.collisions}
+
+
+@pytest.fixture(scope="module", params=BAUDS, ids=lambda b: f"{b} baud")
+def silent_run(request):
+    """bacpro on a ring whose station 3 goes quiet: its token, polls and a
+    confirmed request to 3 then go unanswered, and the bus shows how long
+    bacpro waits before it gives up on each."""
+    from bacnet.mstp import MstpClient, MstpTransport
+    from bacnet.mstp_sim import build_trunk
+
+    baud = request.param
+    bus, devices = build_trunk(macs=(3, 5), baud=baud)
+    port = bus.port(name="bacpro")
+    port.baudrate = baud
+    transport = MstpTransport(port, mac=OURS, baud=baud)
+    transport.start()
+    try:
+        assert transport.wait_for_ring(15.0), transport.status()["join_hint"]
+        client = MstpClient(transport)
+        assert client.read_property(3, 8, 1001, 77) == "AHU-1"
+        devices[0].stop()
+        time.sleep(1.0)
+        with pytest.raises(Exception):
+            client.read_property(3, 8, 1001, 77)
+        time.sleep(0.5)
+    finally:
+        log = list(bus.log)
+        transport.stop()
+        devices[1].stop()
+    octet = 10.0 / baud
+    entries = [{"start": start, "end": start + len(data) * octet, "who": who,
+                "frames": pcaprec.mstp_frames(data)} for start, who, data in log]
+    return {"baud": baud, "entries": entries, "collisions": bus.collisions}
+
+
+def _given_up(run, kinds, dest=None):
+    """Silence after each of our frames of *kinds* that nobody answered: the
+    next thing on the bus is bacpro again."""
+    gaps = []
+    entries = run["entries"]
+    for cur, nxt in zip(entries, entries[1:]):
+        if cur["who"] != "bacpro" or nxt["who"] != "bacpro" or not cur["frames"]:
+            continue
+        kind, to, _src, _length = _header(cur["frames"][-1])
+        if kind in kinds and (dest is None or to == dest):
+            gaps.append(nxt["start"] - cur["end"])
+    return gaps
 
 
 def _ours_after_another(run):
@@ -120,3 +179,24 @@ def test_token_and_poll_for_master_are_used_within_tusage_delay(trunk_run):
           f"{statistics.median(delays) * 1000:.2f} ms, p95 {p95 * 1000:.2f} ms, "
           f"max {delays[-1] * 1000:.2f} ms over {len(delays)}")
     assert p95 <= T_USAGE_DELAY, f"p95 {p95 * 1000:.1f} ms"
+
+
+def test_a_token_or_poll_nobody_uses_is_given_up_within_tusage_timeout(silent_run):
+    gaps = _given_up(silent_run, (TOKEN, POLL_FOR_MASTER))
+    assert len(gaps) >= 3, gaps
+    low, high = T_USAGE_TIMEOUT
+    print(f"{silent_run['baud']} baud: unanswered token/poll given up after "
+          f"{min(gaps) * 1000:.1f}-{max(gaps) * 1000:.1f} ms over {len(gaps)}")
+    outside = [round(g * 1000, 1) for g in gaps if not low <= g <= high]
+    assert not outside, f"Tusage_timeout is 20-35 ms on the wire; bacpro waited {outside} ms"
+    assert silent_run["collisions"] == 0
+
+
+def test_a_request_nobody_answers_is_given_up_within_treply_timeout(silent_run):
+    gaps = _given_up(silent_run, (DATA_EXPECTING_REPLY,), dest=3)
+    assert gaps, "no unanswered request to MAC 3 on the bus"
+    low, high = T_REPLY_TIMEOUT
+    print(f"{silent_run['baud']} baud: unanswered request given up after "
+          f"{min(gaps) * 1000:.1f}-{max(gaps) * 1000:.1f} ms over {len(gaps)}")
+    outside = [round(g * 1000, 1) for g in gaps if not low <= g <= high]
+    assert not outside, f"Treply_timeout is 255-300 ms on the wire; bacpro waited {outside} ms"

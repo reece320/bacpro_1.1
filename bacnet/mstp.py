@@ -77,7 +77,14 @@ T_USAGE_DELAY = 0.015
 T_USAGE_TIMEOUT = 0.020         # standard minimum; implementations "not to exceed 35 ms"
 T_USAGE_TIMEOUT_MAX = 0.095
 T_REPLY_DELAY = 0.250
-T_REPLY_TIMEOUT = 0.300         # 255 ms minimum, 300 ms maximum
+# Treply_timeout is 255 ms minimum, "not to exceed 300 milliseconds" (the
+# standard's text as bacnet-stack src/bacnet/datalink/mstp.h quotes it;
+# clause not verified).  Our timer fires up to one receive poll (READ_TIMEOUT)
+# late, so it is set below 300 ms: 270 ms plus the adapter's receive latency
+# (the reply's first octet reaches us that much later), at most 290 ms.  On
+# the wire that is 270-275 ms (tests/test_mstp_timing.py measures it).
+T_REPLY_TIMEOUT = 0.270
+T_REPLY_TIMEOUT_MAX = 0.290
 T_FRAME_ABORT = 0.100           # 60 bit times minimum, 100 ms maximum
 T_TURNAROUND_BITS = 40
 N_POLL = 50
@@ -688,7 +695,7 @@ class MstpTransport:
         # rs485.latency_advice already tells the operator to lower.
         self.t_usage_timeout = min(T_USAGE_TIMEOUT_MAX,
                                    max(0.025, T_USAGE_TIMEOUT + 2 * self.latency + 0.005))
-        self.t_reply_timeout = T_REPLY_TIMEOUT
+        self.t_reply_timeout = min(T_REPLY_TIMEOUT_MAX, T_REPLY_TIMEOUT + self.latency)
         self.t_frame_abort = T_FRAME_ABORT
 
     def set_baud(self, baud: int):

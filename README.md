@@ -468,8 +468,8 @@ is in [DEFECTS.md](DEFECTS.md) and [TEST_REPORT.md](TEST_REPORT.md).
   unspecified dates are correct. Large object lists and wide reads arrive segmented instead
   of aborting. An Error reply ends the request.
 * **MS/TP works with standard devices.** The frame format matches Annex G, and the master
-  follows the clause 9 state machine: it never creates a second token, it hands the token
-  on after 300 ms, and it handles Reply Postponed. Reads, RPMs and writes from the console
+  follows the clause 9 state machine: it never creates a second token, it gives up on a missing reply
+  after about 270 ms (the limit is 255–300 ms) and passes the token on, and it handles Reply Postponed. Reads, RPMs and writes from the console
   work over MS/TP.
 * **Modbus:**
   * RTU connect and Read Device Identification work.
