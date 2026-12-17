@@ -156,6 +156,37 @@ def refuse_forged_requests():
     return None
 
 
+@app.before_request
+def refuse_json_that_is_not_an_object():
+    """Every /api/ body is a JSON object of named fields, or nothing.
+
+    Handlers read ``request.get_json(silent=True) or {}`` and then
+    ``body.get(...)``: a list, string or number used to crash them (500),
+    and a handler that never reads its body went ahead and acted.
+
+    The raw body is read with caching (so the handler can still read it) and
+    parsed here with json, not get_json, so a handler that wants a JSON
+    content type still gets ``None`` for any other.  Form bodies are left to
+    form parsing, which needs the stream unread.
+    """
+    if (request.method not in ("POST", "PUT", "PATCH", "DELETE")
+            or not request.path.startswith("/api/")
+            or request.mimetype in ("multipart/form-data",
+                                    "application/x-www-form-urlencoded")):
+        return None
+    raw = request.get_data(cache=True)
+    if not raw:
+        return None
+    try:
+        payload = json.loads(raw)
+    except ValueError:
+        return None                 # not JSON at all: the handler decides
+    if not isinstance(payload, dict):
+        return jsonify({"error": "The request body must be a JSON object of named "
+                                 "fields. Nothing was done."}), 400
+    return None
+
+
 # The second line against script injection (vigilant 1.8.8): the page may run
 # only bacpro's own script files, so markup a device slips into a property
 # cannot execute even if a renderer forgets to escape it (N4).  The UI sets
