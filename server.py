@@ -3956,13 +3956,15 @@ def binary_texts(address, obj_type, instance, device, timeout) -> dict:
     return dict(BINARY_TEXT[key])
 
 
-# Priority_Array is optional on Analog, Binary and Multi-state Value objects
+# Priority_Array is optional on Analog, Binary and Multi-state Value objects,
+# and on Integer, Large Analog and Positive Integer Value objects (45, 46, 48),
 # and always there on the Output objects (clause not verified; bacpypes3's
-# value objects have none).  Without one a write ignores the priority and
+# value objects have none, and its object definitions list priorityArray as
+# optional on 45, 46 and 48).  Without one a write ignores the priority and
 # replaces the value for good, and a NULL "relinquish" is refused, so the
 # console must not call such a point commandable.  Learnt once per point,
 # from /api/priority or a read before the first write.
-OPTIONAL_COMMANDABLE = (2, 5, 19)
+OPTIONAL_COMMANDABLE = (2, 5, 19, 45, 46, 48)
 PRIORITY_ARRAY_PRESENT: dict = {}     # (dev key, type, instance) -> bool
 UNKNOWN_PROPERTY = 32                 # BACnetErrorCode unknown-property
 
