@@ -17,6 +17,11 @@ D.  bacpro's Modbus TCP master -> a pymodbus server: FC 1-6, 15, 16, 43 and
     an exception response.
 E.  bacpro's Modbus RTU master -> a pymodbus RTU server on a virtual serial
     line (pty on POSIX, socket:// everywhere): frames and CRCs.
+F.  bacpro's BVLC requests to a scripted BBMD (Register-Foreign-Device,
+    Read-BDT, Read-FDT, Delete-FDT-Entry, Distribute-Broadcast-To-Network),
+    and bacpro's reading of the BBMD's replies against tshark's.
+G.  Requests to a controller behind a router (the simulator's network 100):
+    DNET, DADR and hop count on the way out, SNET on the way back.
 
 tshark is a required tool: without it these tests fail under
 BACPRO_REQUIRE_ORACLES=1 (CI installs it on Linux and Windows).
@@ -24,6 +29,7 @@ BACPRO_REQUIRE_ORACLES=1 (CI installs it on Linux and Windows).
 from __future__ import annotations
 
 import os
+import struct
 import sys
 import tempfile
 import time
@@ -351,6 +357,126 @@ def test_modbus_rtu_exchange_dissects_cleanly(kind, tmpdir_path):
     assert _f(requests[3], "modbus.regval_uint16") == ["11", "12", "13"]
     replies = [r for r in rows if _f(r, "udp.srcport") == ["40002"]]
     assert [_f(r, "modbus.exception_code") for r in replies][-1] == ["2"]
+
+
+# ===================================================================== F
+def test_bvlc_foreign_device_frames_dissect_cleanly(tmpdir_path):
+    import socket
+    import threading
+    from bacnet.client import BacnetClient
+
+    bbmd = socket.socket(socket.AF_INET, socket.SOCK_DGRAM)
+    bbmd.bind(("127.0.0.1", 0))
+    bbmd.settimeout(0.1)
+    port = bbmd.getsockname()[1]
+    bdt_ack = bytes.fromhex("8103000e") + socket.inet_aton("127.0.0.1") + struct.pack(">H", 47808) \
+        + bytes.fromhex("ffffffff")
+    fdt_ack = bytes.fromhex("8107000e") + socket.inet_aton("127.0.0.1") \
+        + struct.pack(">HHH", 47809, 300, 290)
+    result_ok = bytes.fromhex("810000060000")
+    replies = {0x05: result_ok, 0x02: bdt_ack, 0x06: fdt_ack, 0x08: result_ok}
+    log = []
+    stop = threading.Event()
+
+    def serve():
+        while not stop.is_set():
+            try:
+                data, addr = bbmd.recvfrom(2048)
+            except socket.timeout:
+                continue
+            except OSError:
+                return
+            log.append((time.time(), addr, ("127.0.0.1", port), data))
+            reply = replies.get(data[1]) if len(data) > 1 else None
+            if reply:
+                bbmd.sendto(reply, addr)
+                log.append((time.time(), ("127.0.0.1", port), addr, reply))
+
+    thread = threading.Thread(target=serve, daemon=True)
+    thread.start()
+    client = BacnetClient(port=0, timeout=1.0, demo_target=False)
+    target = ("127.0.0.1", port)
+    try:
+        assert client.register_foreign_device(target, ttl=300)["ok"]
+        bdt = client.read_bdt(target)
+        fdt = client.read_fdt(target)
+        assert client.delete_fdt_entry(target, "127.0.0.1", 47809)["ok"]
+        client.distribute_broadcast(target, b"\x01\x20\xff\xff\x00\xff\x10\x08")
+        time.sleep(0.2)
+    finally:
+        client.close()
+        stop.set()
+        thread.join(timeout=2)
+        bbmd.close()
+    cap = pcaprec.Pcap(pcaprec.LINKTYPE_RAW)
+    for n, (at, src, dst, data) in enumerate(log):
+        cap.add(pcaprec.udp_packet(src, dst, data, n), at)
+    rows = pcaprec.dissect(cap, [f"udp.port=={port},bvlc"], tmpdir_path)
+    assert pcaprec.problems(rows) == []
+    functions = [_f(r, "bvlc.function")[0] for r in rows]
+    # 0x05 register, 0x00 result, 0x02 read BDT, 0x03 ack, 0x06 read FDT,
+    # 0x07 ack, 0x08 delete, 0x00 result, 0x09 distribute broadcast
+    assert functions == ["0x05", "0x00", "0x02", "0x03", "0x06", "0x07", "0x08", "0x00", "0x09"], \
+        functions
+    assert _f(rows[0], "bvlc.reg_ttl") == ["300"]
+    assert _f(rows[6], "bvlc.fdt_ip") == ["127.0.0.1"] and _f(rows[6], "bvlc.fdt_port") == ["47809"]
+    assert "bacnet" in rows[8]["protocols"], rows[8]["protocols"]
+    # bacpro read the tables as tshark reads the same octets.
+    assert _f(rows[3], "bvlc.bdt_ip") == ["127.0.0.1"] and _f(rows[3], "bvlc.bdt_port") == ["47808"]
+    assert bdt == [{"address": "127.0.0.1", "port": 47808}], bdt
+    assert _f(rows[5], "bvlc.fdt_ttl") == ["300"] and _f(rows[5], "bvlc.fdt_timeout") == ["290"]
+    assert _f(rows[5], "bvlc.fdt_ip") == ["127.0.0.1"] and _f(rows[5], "bvlc.fdt_port") == ["47809"]
+    assert fdt == [{"address": "127.0.0.1", "port": 47809, "ttl": 300, "remaining": 290}], fdt
+
+
+# ===================================================================== G
+def test_routed_requests_carry_dnet_and_dadr(tmpdir_path):
+    from bacnet.client import BacnetClient
+    from bacnet.simulator import BacnetSimulator
+    from conftest import free_port
+
+    routed = 7001                     # behind the simulator's router, network 100
+    sim = BacnetSimulator(port=free_port(), router_net=100)
+    sim.start()
+    tap = pcaprec.UdpTap(("127.0.0.1", sim.port))
+    client = BacnetClient(port=0, timeout=1.0, demo_target=False)
+    addr = ("127.0.0.1", tap.port)
+    try:
+        time.sleep(0.15)
+        client.read_property(addr, 1, 1, 85, device=routed)
+        client.write_property(addr, 1, 1, 85, 33.5, priority=8, device=routed)
+        client.write_property(addr, 1, 1, 85, None, priority=8, device=routed)
+        time.sleep(0.2)
+    finally:
+        client.close()
+        cap = tap.pcap()
+        tap.stop()
+        sim.stop()
+    rows = pcaprec.dissect(cap, [f"udp.port=={tap.port},bvlc"], tmpdir_path)
+    assert pcaprec.problems(rows) == []
+    # Before it knows the route bacpro only reads: it asks the router's own
+    # address for device 7001, then sends a Who-Is limited to 7001 to every
+    # network (DNET 65535). Nothing is written until the I-Am names the route.
+    reads, writes = _requests(rows, 12), _requests(rows, 15)
+    first_write = rows.index(writes[0])
+    whois = [r for r in rows[:first_write] if _f(r, "bacapp.unconfirmed_service") == ["8"]]
+    assert any(_f(r, "bacnet.dnet") == ["65535"] and _f(r, "bacnet.hopc") == ["255"] for r in whois)
+    i_am = [r for r in rows[:first_write] if _f(r, "bacapp.unconfirmed_service") == ["0"]]
+    assert i_am and all(_f(r, "bacnet.snet") == ["100"] and _f(r, "bacnet.sadr_mstp") == ["5"]
+                        for r in i_am)
+    routed_reads = [r for r in reads if _f(r, "bacnet.dnet")]
+    assert routed_reads, "the read of AO 1 never went to network 100"
+    assert len(writes) == 2
+    for r in routed_reads + writes:
+        assert _f(r, "bacnet.dnet") == ["100"], r["fields"].get("bacnet.dnet")
+        assert _f(r, "bacnet.dlen") == ["1"] and _f(r, "bacnet.dadr_mstp") == ["5"]
+        assert _f(r, "bacnet.hopc") == ["255"]
+        answers = _answered(rows, r)
+        assert len(answers) == 1, "one answer per request"
+        assert _f(answers[0], "bacnet.snet") == ["100"] and _f(answers[0], "bacnet.sadr_mstp") == ["5"]
+    assert all(PRIORITY_8 in w["texts"] for w in writes)
+    assert _f(writes[0], "bacapp.present_value.real") == ["33.5"]
+    assert _f(writes[1], "bacapp.present_value.null")
 
 
 def test_the_mstp_splitter_uses_the_length_field():
