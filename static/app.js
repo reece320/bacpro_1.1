@@ -151,6 +151,8 @@
     priorityError: "",
     prioritySeq: 0,          // the latest priority-array request; older answers are dropped
     settingsError: "",       // why the last settings fetch failed ("" once it worked)
+    auditError: "",          // why the last command log fetch failed ("" once it worked)
+    auditRead: false,        // the command log has been fetched at least once
     live: true,
     loading: false,
     loadError: null,         // message shown when a device could not be read
@@ -3504,9 +3506,14 @@ async function loadDevice(refresh) {
       state.audit = data.entries || [];
       state.auditUnsaved = Number(data.unsaved) || 0;
       state.auditDiskError = data.disk_error || "";
+      state.auditError = "";
+      state.auditRead = true;
       if (state.view === "commissioning") renderAuditView();
     } catch (err) {
-      /* ignore */
+      // Not "No commands issued yet": that is a claim about the plant, and
+      // without the log nobody knows.
+      state.auditError = (err && err.message) || String(err);
+      if (state.view === "commissioning") renderAuditView();
     }
   }
 
@@ -3584,14 +3591,32 @@ async function loadDevice(refresh) {
     const failed = state.audit.filter((e) => auditOutcome(e) === "failed").length;
     head.innerHTML =
       '<div class="device-title"><h1>Command log</h1>' +
-      `<div class="chips"><span class="chip">${plural(state.audit.length, "operation")}</span>` +
-      `<span class="chip ok">${ok} ok</span>` +
-      `<span class="chip red">${failed} failed</span></div></div>` +
+      (state.auditRead
+        ? `<div class="chips"><span class="chip">${plural(state.audit.length, "operation")}</span>` +
+          `<span class="chip ok">${ok} ok</span>` +
+          `<span class="chip red">${failed} failed</span></div>`
+        : "") +
+      "</div>" +
       '<div class="header-actions">' +
       `<a class="btn" id="auditExport" href="/api/audit/export" download>${icon("download")} Export CSV</a>` +
       `<button class="btn" id="auditRefresh">${icon("refresh")} Refresh</button></div>`;
     main.appendChild(head);
     head.querySelector("#auditRefresh").addEventListener("click", loadAudit);
+    if (state.auditError) {
+      const warn = el("div", "warn-note audit-unread");
+      warn.setAttribute("role", "status");
+      warn.appendChild(document.createTextNode(
+        `The command log could not be read from bacpro (${state.auditError}). ` +
+        (state.auditRead ? "What is listed here may be out of date. "
+                         : "Nothing is listed until it can be read. ")));
+      const retry = el("button", "btn tiny");
+      retry.type = "button";
+      retry.id = "auditRetry";
+      retry.textContent = "Retry";
+      retry.addEventListener("click", loadAudit);
+      warn.appendChild(retry);
+      main.appendChild(warn);
+    }
     if (state.auditUnsaved > 0) {
       // The disk refused these entries: they are not on record yet.
       const n = state.auditUnsaved;
@@ -3605,6 +3630,8 @@ async function loadDevice(refresh) {
     }
 
     if (!state.audit.length) {
+      // "No commands issued yet" only from a log that was just read.
+      if (!state.auditRead || state.auditError) return;
       main.appendChild(
         el("div", "note", "No commands issued yet. Writes and relinquishes appear here with time, point, value, priority and outcome.")
       );
