@@ -144,6 +144,11 @@
     typeFilter: "",          // exact object type filter from the points bar
     point: null,             // selected object
     priority: null,          // 16-slot array
+    // Whether the open drawer's priority array has been read: "reading",
+    // "read" or "failed" (priorityError says why).  Until it is read the
+    // slots are unknown, never NULL: NULL means nothing commands the slot.
+    priorityRead: "reading",
+    priorityError: "",
     live: true,
     loading: false,
     loadError: null,         // message shown when a device could not be read
@@ -2446,6 +2451,8 @@ async function loadDevice(refresh) {
     settleConfirm("cmd", false);
     state.point = o;
     state.priority = null;
+    state.priorityRead = "reading";
+    state.priorityError = "";
     state.cmdDirty = false;
     $(".shell").classList.add("drawer-open");
     $("#drawer").hidden = false;
@@ -2602,6 +2609,8 @@ async function loadDevice(refresh) {
       if (o.type === 3) loadBinaryTexts(o);
       return;
     }
+    state.priorityRead = "reading";
+    state.priorityError = "";
     try {
       const params = new URLSearchParams({
         address: state.selected.address,
@@ -2612,6 +2621,7 @@ async function loadDevice(refresh) {
       });
       const data = await api("/api/priority?" + params.toString());
       state.priority = data.priority_array || null;
+      state.priorityRead = "read";
       if (data.commandable === true && (o.commandable === false ||
                                         state.noPriorityArray[pointKey(o)])) {
         // The device has a priority array: whatever the list said before,
@@ -2647,9 +2657,43 @@ async function loadDevice(refresh) {
       }
     } catch (err) {
       state.priority = null;
+      state.priorityRead = "failed";
+      state.priorityError = (err && err.message) || String(err);
+      if (state.point && state.point.type === o.type && state.point.instance === o.instance) {
+        syncDrawer();
+      }
       // A binary value without a priority array still has its texts.
       if (o.type === 4 || o.type === 5) loadBinaryTexts(o);
     }
+  }
+
+  // One priority slot as the drawer shows it.  An array that has not been
+  // read is unknown, not NULL.
+  function prioSlotText(v, o) {
+    if (state.priorityRead === "reading") return "\u2026";
+    if (state.priorityRead !== "read") return "?";
+    return formatPriorityValue(v, o);
+  }
+
+  function prioUnreadText() {
+    if (state.priorityRead === "reading") return "Reading the priority array\u2026";
+    if (state.priorityRead !== "read") {
+      return `The priority array could not be read (${state.priorityError || "no answer"}). ` +
+        "The slots are not known: a higher priority may be holding this point.";
+    }
+    return "";
+  }
+
+  function syncPrioUnread() {
+    const box = $("#prioUnread");
+    if (!box) return;
+    const text = prioUnreadText();
+    box.hidden = !text;
+    box.className = state.priorityRead === "failed" ? "warn-note prio-unread" : "muted prio-unread";
+    const msg = box.querySelector(".prio-unread-text");
+    if (msg) msg.textContent = text;
+    const retry = box.querySelector("#prioRetry");
+    if (retry) retry.hidden = state.priorityRead !== "failed";
   }
 
   // The controller's own words for a binary point (Proven/No Flow), for an
@@ -2764,14 +2808,27 @@ async function loadDevice(refresh) {
           // Highlight the slot, not the row: with two columns a row holds two
           // independent priorities, and shading both would imply they share a
           // value.
-          val.classList.add(active ? "active" : "prio-null");
-          val.textContent = formatPriorityValue(v, o);
+          const known = state.priorityRead === "read";
+          val.classList.add(!known ? "prio-unknown" : active ? "active" : "prio-null");
+          val.textContent = prioSlotText(v, o);
           tr.appendChild(num);
           tr.appendChild(val);
         });
         table.appendChild(tr);
       }
       prio.appendChild(table);
+      const unread = el("div", "muted prio-unread");
+      unread.id = "prioUnread";
+      unread.setAttribute("role", "status");
+      unread.innerHTML = '<span class="prio-unread-text"></span> ' +
+        '<button type="button" class="btn tiny" id="prioRetry" hidden>Retry</button>';
+      unread.querySelector("#prioRetry").addEventListener("click", () => {
+        state.priorityRead = "reading";
+        state.priorityError = "";
+        syncDrawer();
+        loadPriority(o);
+      });
+      prio.appendChild(unread);
       if (activeSlot >= 0) {
         const note = el("div", "muted");
         note.id = "prioNote";
@@ -2791,6 +2848,7 @@ async function loadDevice(refresh) {
     }
 
     drawer.appendChild(body);
+    syncPrioUnread();
 
     if (keep) {
       const valueInput = $("#cmdValue");
@@ -2827,11 +2885,14 @@ async function loadDevice(refresh) {
           const active = v !== null && v !== undefined;
           const cell = cells[column * 2 + 1];
           if (!cell) return;
-          cell.textContent = formatPriorityValue(v, o);
-          cell.classList.toggle("active", active);
-          cell.classList.toggle("prio-null", !active);
+          const known = state.priorityRead === "read";
+          cell.textContent = prioSlotText(v, o);
+          cell.classList.toggle("active", known && active);
+          cell.classList.toggle("prio-null", known && !active);
+          cell.classList.toggle("prio-unknown", !known);
         });
       }
+      syncPrioUnread();
       const note = $("#prioNote");
       if (note) {
         const slot = values.findIndex((v) => v !== null && v !== undefined);
@@ -3207,8 +3268,10 @@ async function loadDevice(refresh) {
       confirmed = await askConfirm("cmd", {
         title: "Confirm relinquish",
         rows: rows.concat([["Release", `${slotText} (write NULL)`, "strong"]].concat(
-          others.length ? [["Left in place", others.map((p) => "P" + p).join(", ") +
-                            " (not written by bacpro)"]] : [])),
+          state.priorityRead !== "read"
+            ? [["Other slots", "Not known: the priority array was not read"]]
+            : others.length ? [["Left in place", others.map((p) => "P" + p).join(", ") +
+                                " (not written by bacpro)"]] : [])),
         note: "The point returns to the next active priority or its relinquish default.",
         confirmLabel: "Relinquish",
         lock,
@@ -3226,7 +3289,9 @@ async function loadDevice(refresh) {
         rows: rows.concat([["Value", valueText, "strong"],
                            direct
                              ? ["Priority", "None — no priority array (direct write)", "strong"]
-                             : ["Priority", `${priority}${priority === 8 ? " — operator" : ""}`, "strong"]]),
+                             : ["Priority", `${priority}${priority === 8 ? " — operator" : ""}`, "strong"]]
+          .concat(!direct && state.priorityRead !== "read"
+            ? [["Priority array", "Not read: a higher priority may be holding this point"]] : [])),
         note: direct
           ? "This writes to the live device. The point has no priority array: the value " +
             "replaces the current one and stays until someone writes another. It cannot " +
