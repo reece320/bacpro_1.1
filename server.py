@@ -4783,7 +4783,8 @@ try:
     from modbus.api import register as register_modbus_api
     register_modbus_api(app, audit)
 except Exception as exc:  # noqa: BLE001
-    print(f"[bacpro] Modbus section unavailable: {exc}")
+    # The exe has no console, so a print here was lost: log it instead.
+    log.warning("Modbus section unavailable: %s", exc, exc_info=True)
 
 
 if __name__ == "__main__":
