@@ -513,15 +513,29 @@ both ends.
 ### What is online
 
 **Unit scan** walks a range of unit IDs (1–247). Each unit gets one pipelined burst on a
-single TCP connection — Read Device Identification (FC 43/14), holding registers, input
-registers and coils — with the replies matched back by MBAP transaction id. A unit
-therefore costs one round trip rather than four, and a unit that is not there costs one
-timeout rather than four. Results show the unit ID, its vendor, product code and revision
+single TCP connection — the probe register (holding register 0 unless you set another),
+Read Device Identification (FC 43/14), input registers and coils — with the replies
+matched back by MBAP transaction id. A unit therefore costs one round trip rather than
+four, and a unit that is not there costs one timeout rather than four. Results show the unit ID, its vendor, product code and revision
 where the slave supports FC 43/14, the round-trip time, and its status. Exception codes are
 read as meaning, not as failure: `0x0B` *gateway target failed to respond* means the unit
 is absent, `0x0A` *gateway path unavailable* is a gateway fault, and `0x06` *slave busy*
-means the unit exists and should be retried later. All 247 IDs sweep in about two seconds
-at 32-way concurrency. RTU sweeps are sequential, because the bus is. A silent unit is
+means the unit exists and should be retried later.
+
+A TCP sweep holds as many connections as **Settings → Network load** allows: 1 at Gentle
+(the connection bacpro already has, so no other is opened), 4 at Balanced and 8 at Fast.
+Each connection asks one unit at a time. A range that is mostly silent therefore takes
+about the probe timeout per unit, divided by the connections: with the console's 0.3 s,
+all 247 IDs take about 74 s at Gentle, 18 s at Balanced and 9 s at Fast (measured on
+loopback with three units present). A gateway that answers "absent" itself (`0x0B`) is
+much quicker. Many gateways accept only a few connections, and a site BMS may hold one of
+them. A connection the device refuses stops, and its unit is asked on the others. After a
+silent unit a connection is dropped and opened again, so that the next unit does not wait
+behind the silent one's requests; if the device refuses the new one because it has not
+freed the old one yet, the unit is asked again a quarter of a second later. Any unit still
+refused is asked once more at the end on bacpro's own connection, rather than written off
+at the first refusal. (v1.9 opened a new connection for every unit, 32 at once.) RTU
+sweeps are sequential, because the bus is. A silent unit is
 asked once (a second try would double a 247-unit sweep), so a unit that misses its one
 reply on a noisy line is counted as silent: scan again, or read the unit directly, before
 you decide it is not there. A unit whose reply comes back garbled (bad CRC, cut short, or
@@ -911,7 +925,7 @@ unaffected; a web page open in the same browser cannot drive a scan or a write.
 | GET | `/api/modbus/ports` | Enumerate serial ports |
 | POST | `/api/modbus/connect` \| `/disconnect` | Open / close a Modbus link |
 | GET | `/api/modbus/status` | Connection + simulator state |
-| POST | `/api/modbus/scan` | Scan a range of unit IDs |
+| POST | `/api/modbus/scan` | Scan a range of unit IDs (TCP: 1, 4 or 8 connections by Network load; the answer says how many) |
 | POST | `/api/modbus/detect` | Find an RTU line's baud rate, parity and stop bits (`serial_port`); listens first and transmits only on a silent line |
 | POST | `/api/modbus/read` | Read registers or coils. Optional `format`, `scale`, `offset` (adds `scaled`) and `bit` 0–15 for 16-bit formats (adds `bits`) |
 | POST | `/api/modbus/write` | Write registers or coils. Optional `scale`/`offset` (value in engineering units, exact inverse or 400); `dry_run: true` returns the function code and registers without sending; `expect` (the registers from the dry run) makes the server refuse with 409 if what it would send differs |

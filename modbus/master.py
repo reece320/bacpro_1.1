@@ -10,7 +10,6 @@ import struct
 import threading
 import time
 from collections import deque
-from concurrent.futures import ThreadPoolExecutor, as_completed
 
 from . import codec as mc
 
@@ -42,6 +41,10 @@ class TcpTransport(ModbusTransport):
         # Set when the slave refused, reset or closed the connection (rather
         # than simply not answering in time): a scan re-asks those units.
         self.peer_closed = False
+        # When this side last dropped the connection because a request went
+        # unanswered (exchange_many).  A refusal soon after most likely means
+        # the device has not freed the old connection yet.
+        self.dropped_at: float | None = None
 
     def _connect(self):
         if self._sock is not None:
@@ -119,6 +122,13 @@ class TcpTransport(ModbusTransport):
         Every reply that arrives before the deadline is collected.  (This used
         to give up at the first 250 ms without a byte, whatever timeout was
         asked for, so a gateway answering in 300 ms read as absent.)
+
+        If a request is still unanswered at the deadline the connection is
+        dropped, as :meth:`exchange` does on a timeout.  A unit sweep keeps
+        its connections from unit to unit, and a gateway that works through
+        each connection's requests in order would otherwise make the next
+        unit's requests wait behind the silent unit's: a unit that is there
+        would read as absent.
         """
         if not adus:
             return []
@@ -134,6 +144,8 @@ class TcpTransport(ModbusTransport):
                 while len(results) < len(wanted):
                     frame = self._read_frame(deadline)
                     if frame is None:
+                        self.dropped_at = time.monotonic()
+                        self.close()
                         break
                     if frame[0] in wanted:
                         results[frame[0]] = frame[1]
@@ -143,6 +155,21 @@ class TcpTransport(ModbusTransport):
                 self.close()
         return [results.get(struct.unpack(">H", a[:2])[0]) if len(a) >= 2 else None
                 for a in adus]
+
+    def dropped_recently(self, within: float = 2.0) -> bool:
+        """True if this side dropped the connection after a silence less
+        than *within* seconds ago."""
+        return self.dropped_at is not None and time.monotonic() - self.dropped_at < within
+
+    def open(self) -> bool:
+        """Connect now, if not connected already.  False if the slave
+        refused: the caller's next request reports that properly."""
+        with self._lock:
+            try:
+                self._connect()
+            except OSError:
+                return False
+            return True
 
     def _recv_until(self, count: int, deadline: float) -> bytes:
         """Up to *count* octets, stopping at *deadline* or end of stream."""
@@ -1011,35 +1038,119 @@ class ModbusMaster:
         finally:
             self.timeout = old_timeout
 
+    # Connections a unit sweep holds open at once, by the "Network load"
+    # setting (the owner's decision B, PHASE5_PROPOSAL.md item B).  The first
+    # is the master's own, so Gentle opens no other connection.  v1.9 opened
+    # a new connection for every unit, 32 at once: many gateways accept only
+    # a few, and some site BMSs hold one of them.
+    SWEEP_CONNECTIONS = {"gentle": 1, "balanced": 4, "fast": 8}
+
+    @classmethod
+    def sweep_connections(cls, pace) -> int:
+        """The sweep's width for a "Network load" setting; Balanced's for a
+        setting that is missing or not one of the three."""
+        return cls.SWEEP_CONNECTIONS.get(pace, cls.SWEEP_CONNECTIONS["balanced"])
+
     def _spawn(self):
-        """A throwaway master on its own TCP connection, for parallel scans."""
+        """Another master on a connection of its own, for one lane of a sweep."""
         info = self.transport.describe()
         if info.get("kind") != "tcp":
             return None
         transport = TcpTransport(info["host"], info["port"], timeout=self.timeout)
         return ModbusMaster(transport, unit=self.unit, timeout=self.timeout, retries=0)
 
-    def _probe_isolated(self, unit, timeout, identify, probe=None):
-        master = self._spawn()
-        if master is None:
-            return self.probe_unit(unit, timeout, probe)
+    # A device frees a connection a moment after it is closed.  A sweep drops
+    # its connection after a silent unit (exchange_many) and opens a new one
+    # for the next unit at once, so a device that takes one or two
+    # connections can refuse the new one only because the old one is not
+    # freed yet.  Then the unit is asked again after this wait.  (The wait is
+    # a judgement, not a figure from the Modbus documents.)
+    RECONNECT_WAIT = 0.25
+
+    def _probe_guarded(self, master, unit, timeout, probe) -> dict:
         try:
-            return master.probe_unit(unit, timeout, probe)
-        finally:
-            # Carry the probe's frames back to the master the panel is bound
-            # to; the throwaway connection is about to be closed and its log
-            # would go with it.
-            self._merge_traffic(master.recent_traffic(self.TRAFFIC_MAX))
-            master.close()
+            result = master.probe_unit(unit, timeout, probe)
+        except Exception as exc:  # noqa: BLE001 (re-asked on the master's own connection)
+            return {"unit": unit, "online": False, "response": "error", "status": "error",
+                    "error": str(exc), "connection_failed": True}
+        dropped = getattr(master.transport, "dropped_recently", None)
+        if result.get("connection_failed") and dropped is not None and dropped():
+            time.sleep(self.RECONNECT_WAIT)
+            try:
+                result = master.probe_unit(unit, timeout, probe)
+            except Exception as exc:  # noqa: BLE001 (as above)
+                return {"unit": unit, "online": False, "response": "error",
+                        "status": "error", "error": str(exc), "connection_failed": True}
+        return result
+
+    def _sweep_tcp(self, units: list, timeout: float, probe, width: int) -> list[dict]:
+        """Probe *units* on *width* connections at once, one unit at a time on
+        each.  The master's own connection is the first lane; the others are
+        opened for the sweep and closed after it.
+
+        A lane whose connection the device refuses (it takes only a few)
+        stops, and gives its unit back for the other lanes to ask: a refused
+        connection says nothing about the unit.
+        """
+        pending = deque(units)
+        done: dict[int, dict] = {}
+        lock = threading.Lock()
+
+        def take():
+            with lock:
+                return pending.popleft() if pending else None
+
+        def own_lane():
+            while (unit := take()) is not None:
+                result = self._probe_guarded(self, unit, timeout, probe)
+                with lock:
+                    done[unit] = result
+
+        def extra_lane():
+            master = self._spawn()
+            if master is None:
+                return
+            try:
+                while (unit := take()) is not None:
+                    result = self._probe_guarded(master, unit, timeout, probe)
+                    # The lane's frames belong in the panel, as they happen.
+                    self._merge_traffic(master.recent_traffic(self.TRAFFIC_MAX))
+                    master.clear_traffic()
+                    with lock:
+                        if result.get("connection_failed"):
+                            pending.appendleft(unit)
+                            return
+                        done[unit] = result
+            finally:
+                master.close()
+
+        # The master's own connection first, so a device that takes one
+        # connection gives it to this one rather than to a lane.
+        opener = getattr(self.transport, "open", None)
+        if opener is not None:
+            opener()
+        lanes = [threading.Thread(target=extra_lane, daemon=True,
+                                  name=f"modbus-sweep-{n}")
+                 for n in range(1, max(1, min(width, len(units))))]
+        for lane in lanes:
+            lane.start()
+        own_lane()
+        for lane in lanes:
+            lane.join()
+        # A unit given back after the master's own lane had finished.
+        own_lane()
+        return [done[unit] for unit in units]
 
     def scan(self, units=None, function: int = mc.FC_READ_HOLDING_REGISTERS,
              address: int = 0, count: int = 1, timeout: float = 0.4,
-             workers: int = 32, identify: bool = True) -> list[dict]:
+             workers: int = 4, identify: bool = True) -> list[dict]:
         """Sweep a range of unit ids.
 
-        On TCP the sweep runs 32 units wide and each unit costs one pipelined
-        round trip, so all 247 ids finish in a couple of seconds on a healthy
-        gateway.  On a serial bus the sweep is sequential by physics.
+        On TCP the sweep runs on *workers* connections at once (the API takes
+        1, 4 or 8 from the "Network load" setting), the first of them the
+        master's own.  Each connection asks one unit at a time with a single
+        pipelined burst, so a unit costs one round trip and an absent unit the
+        probe's timeout.  On a serial bus the sweep is sequential by physics.
         """
         units = list(range(1, 248)) if units is None else list(units)
         probe = (function, address, count)
@@ -1053,27 +1164,17 @@ class ModbusMaster:
                                            or "The RS-485 converter stopped responding.")
             return results
 
-        with ThreadPoolExecutor(max_workers=max(1, min(workers, len(units) or 1))) as pool:
-            futures = {
-                pool.submit(self._probe_isolated, unit, timeout, identify, probe): unit
-                for unit in units
-            }
-            for future in as_completed(futures):
-                try:
-                    results.append(future.result())
-                except Exception as exc:  # noqa: BLE001
-                    results.append({"unit": futures[future], "online": False,
-                                    "response": "error", "status": "error",
-                                    "error": str(exc), "connection_failed": True})
+        results = self._sweep_tcp(units, timeout, probe, max(1, int(workers)))
         # Many PLCs and gateways accept only a handful of TCP connections at
         # once and refuse or reset the rest.  A refused probe says nothing
         # about the unit, so ask those again one at a time on the master's own
-        # connection instead of reporting them absent.
+        # connection (the sweep's other connections are closed by now)
+        # instead of reporting them absent.
         retry = [r["unit"] for r in results if r.get("connection_failed")]
         if retry:
             by_unit = {r["unit"]: r for r in results}
             for unit in retry:
-                again = self.probe_unit(unit, timeout, probe)
+                again = self._probe_guarded(self, unit, timeout, probe)
                 again["retried"] = True
                 by_unit[unit] = again
             results = list(by_unit.values())

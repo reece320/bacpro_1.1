@@ -153,13 +153,17 @@ def test_scan_retries_units_whose_connection_was_refused():
 
 
 def test_simulator_takes_a_burst_of_connections():
-    """listen(8) dropped SYNs during a 32-wide scan: live units read absent."""
+    """listen(8) dropped SYNs during a 32-wide scan: live units read absent.
+
+    The burst is asked for: the sweep's own width now comes from "Network
+    load" (1, 4 or 8 connections), and this test is about the simulator
+    taking 32 connections at once, which another master may still open."""
     sim = _tcp_slave(units=list(range(1, 248, 10)))
     master = ModbusMaster(TcpTransport("127.0.0.1", sim.port, timeout=0.4), unit=1,
                           retries=0)
     try:
         started = time.monotonic()
-        results = master.scan(timeout=0.4)
+        results = master.scan(timeout=0.4, workers=32)
         assert sorted(r["unit"] for r in results if r["online"]) == sorted(sim.units)
         assert time.monotonic() - started < 5
     finally:

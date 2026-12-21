@@ -74,7 +74,7 @@ labels, and without them the drawer says Active and Inactive.
 
 ## Current handlers
 
-Handlers found: 140.
+Handlers found: 141.
 
 | Kind | Count | Why it is safe |
 |---|---:|---|
@@ -110,6 +110,7 @@ Handlers found: 140.
 | `modbus/master.py` `probe_unit` | `except Exception: continue` | Device identification (FC43/14) is optional; the unit's online status comes from the read before it. |
 | `modbus/master.py` `probe_unit` | `except Exception: pass` | Device identification (FC43/14) is optional; the unit's online status comes from the read before it. |
 | `modbus/master.py` `_rest_of_identity` | `except Exception: pass` | The objects after More Follows (FC43/14) are optional: the unit is already online and keeps the objects its first reply named. |
+| `modbus/master.py` `open` | `except OSError: return False` | Connecting the master's own connection ahead of a unit sweep, so a device that takes one connection gives it to the master and not to another lane. If the device refuses, the sweep's first request on that connection reports the refusal and the unit is asked again. |
 | `server.py` `_after_silent_rpm` | `except BacnetTimeout: pass` | Deliberate: a timeout here is the answer (offline, or RPM dropped). See the docstring. |
 | `server.py` `_after_silent_rpm` | `except BacnetTimeout: return 'silent'` | Deliberate: a timeout here is the answer (offline, or RPM dropped). See the docstring. |
 | `server.py` `_apdu_batch_size` | `except Exception: pass` | Falls back to the default batch size. |

@@ -3,7 +3,8 @@
 * 250 controllers that answer 50 ms after the Who-Is: all 250 found, three
   scans out of three, through the server's scan job (phase 1 and phase 2).
 * 50 back-to-back scans leave no threads or sockets behind.
-* A Modbus TCP sweep of all 247 unit ids takes about 2 s.
+* A Modbus TCP sweep of all 247 unit ids, three of them present, takes
+  about 16 s on the default (Balanced) 4 connections with a 0.25 s timeout.
 
 Everything runs on loopback (simulators on 127.0.0.1); testenv's network
 guard drops anything else.
@@ -18,6 +19,7 @@ one repeat is expected, and a run found 249 of 250.
 Run:  PYTHONPATH=. python3 test_scale.py
 """
 import testenv  # noqa: F401  (first: a private data folder, loopback-only network)
+import math
 import os
 import socket
 import threading
@@ -158,7 +160,13 @@ def test_modbus_full_sweep():
         check("units 1-3 identified by FC 43/14",
               all(r["identification"] for r in results if r["online"]),
               [r["identification"] for r in results if r["online"]])
-        check("the sweep takes about 2 s (under 4 s)", took < 4.0, round(took, 2))
+        # The owner's decision B (PHASE5_PROPOSAL.md item B): the sweep holds
+        # 4 connections at Balanced, the default, where v1.9 opened 32 at once.
+        # An absent unit costs the probe's timeout, so 247 ids take about 62
+        # rounds of 0.25 s.  The mark allows a quarter more, and a second.
+        mark = math.ceil(247 / 4) * 0.25 * 1.25 + 1.0
+        check(f"the sweep takes about 16 s on 4 connections (under {mark:.0f} s)",
+              took < mark, round(took, 2))
         print(f"        247 ids in {took:.2f} s")
         traffic = master.recent_traffic(500)
         check("the traffic log keeps the newest 200 entries", len(traffic) <= 200, len(traffic))

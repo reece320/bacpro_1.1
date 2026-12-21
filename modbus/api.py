@@ -34,6 +34,9 @@ MAX_SCAN_UNITS = 247
 
 
 _AUDIT_FN = None
+# Returns the "Network load" setting (gentle, balanced or fast); server.py
+# passes it in.  The unit sweep's width follows it.
+_PACE_FN = None
 
 
 def _audit(entry: dict):
@@ -316,10 +319,25 @@ def _plan_write(kind, fmt, body, address):
     return kind, values
 
 
-def register(app, audit=None):
-    global _AUDIT_FN
+def _sweep_width() -> int:
+    """Connections a unit sweep may hold, from the "Network load" setting.
+    A setting that cannot be read means Balanced, never unlimited (the rule
+    the BACnet client follows)."""
+    pace = "balanced"
+    if _PACE_FN is not None:
+        try:
+            pace = _PACE_FN() or pace
+        except Exception:  # noqa: BLE001 - a broken setting never widens the sweep
+            pace = "balanced"
+    return ModbusMaster.sweep_connections(pace)
+
+
+def register(app, audit=None, pace=None):
+    global _AUDIT_FN, _PACE_FN
     if audit is not None:
         _AUDIT_FN = audit
+    if pace is not None:
+        _PACE_FN = pace
     # ------------------------------------------------------------------
     # Connection
     # ------------------------------------------------------------------
@@ -488,10 +506,11 @@ def register(app, audit=None):
             return jsonify({"error": "range too large"}), 400
 
         started = time.time()
+        width = _sweep_width()
         try:
             results = master.scan(units=range(start, end + 1), function=function,
                                   address=address, count=count, timeout=timeout,
-                                  workers=32)
+                                  workers=width)
         except mc.LinkLostError as exc:
             return jsonify({"error": str(exc)}), 502
         online = [r for r in results if r.get("online")]
@@ -508,6 +527,9 @@ def register(app, audit=None):
             "garbled": garbled,
             "offline_count": len(results) - len(online) - len(garbled),
             "elapsed": round(time.time() - started, 2),
+            # TCP connections the sweep held at once ("Network load").  A
+            # serial sweep asks one unit at a time on the one port.
+            "connections": width if master.transport.kind == "tcp" else 1,
         })
 
     # ------------------------------------------------------------------

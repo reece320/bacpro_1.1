@@ -4838,7 +4838,7 @@ def api_mstp_status():
 # ---------------------------------------------------------------------------
 try:
     from modbus.api import register as register_modbus_api
-    register_modbus_api(app, audit)
+    register_modbus_api(app, audit, pace=lambda: settings.get("net_pace", "balanced"))
 except Exception as exc:  # noqa: BLE001
     # The exe has no console, so a print here was lost: log it instead.
     log.warning("Modbus section unavailable: %s", exc, exc_info=True)
