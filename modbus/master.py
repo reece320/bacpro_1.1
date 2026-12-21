@@ -867,6 +867,11 @@ class ModbusMaster:
             if not any(raws) and getattr(self.transport, "peer_closed", False):
                 result["connection_failed"] = True
             first_error = None
+            identity = None
+            # 0x0B: a gateway saying the target did not answer.  The unit
+            # itself spoke only if a read came back with data or with an
+            # exception of its own.
+            gateway_says_absent = unit_spoke = False
             for index, ((name, pdu), raw) in enumerate(zip(pdus, raws)):
                 # Log the probe like any other transaction, so a sweep shows up
                 # in the Traffic panel instead of the panel looking dead.
@@ -883,23 +888,23 @@ class ModbusMaster:
                     # An exception reply to FC 43 is not presence: many
                     # gateways answer it themselves, for every unit id,
                     # instead of forwarding it.  The parser refuses an
-                    # exception PDU, so only a real identification counts.
+                    # exception PDU, so only a real identification counts,
+                    # and only once the reads have been looked at (below).
                     try:
-                        ident = mc.parse_device_id_response(response)
+                        identity = mc.parse_device_id_response(response)
                     except Exception:  # noqa: BLE001
                         continue
                     result["answered"].append(name)
-                    result["online"] = True
-                    result["identification"] = ident["named"]
-                    if result["status"] == "absent":
-                        result["status"] = "online"
-                        result["response"] = "data"
                     continue
                 try:
                     mc.parse_response(response)
                 except mc.ModbusException as exc:
                     online, status = self._exception_status(exc.code)
                     result["answered"].append(name)
+                    if exc.code == 0x0B:
+                        gateway_says_absent = True
+                    else:
+                        unit_spoke = True
                     if online:
                         result["online"] = True
                         result["response"] = "exception"
@@ -914,6 +919,17 @@ class ModbusMaster:
                     continue
                 result["answered"].append(name)
                 result["online"] = True
+                unit_spoke = True
+                if result["status"] == "absent":
+                    result["status"] = "online"
+                    result["response"] = "data"
+            # An identification counts as presence unless the gateway said
+            # 0x0B to the reads and the unit never spoke: then the gateway
+            # answered FC 43 itself (pymodbus' server does, with no objects;
+            # some gateways name themselves), and the unit is not there.
+            if identity is not None and (unit_spoke or not gateway_says_absent):
+                result["online"] = True
+                result["identification"] = identity["named"]
                 if result["status"] == "absent":
                     result["status"] = "online"
                     result["response"] = "data"

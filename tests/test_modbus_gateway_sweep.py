@@ -5,6 +5,8 @@
 * 0x0A "gateway path unavailable": a gateway fault worth showing, not a unit;
 * 0x06 "slave device busy": present, not written off;
 * a unit id nobody answers for stays silent and reads as absent;
+* a gateway that answers Read Device Identification itself does not make a
+  unit it reports 0x0B for look present;
 * a read through a faulted gateway raises, naming the exception.
 
 main had the classification (ModbusMaster._exception_status, test_inventory)
@@ -26,11 +28,27 @@ from modbus.master import ModbusMaster, TcpTransport
 
 EXCEPTIONS = {10: 0x0B, 11: 0x0A, 12: 0x06}
 ANSWERS = {1}
+# A gateway that answers Read Device Identification itself, for a unit id it
+# reports 0x0B for on every read: pymodbus' server does this (an empty list
+# of objects), and so does a gateway that names itself.
+SELF_IDENTIFIED = {13: [], 14: [(0, b"GW Vendor"), (1, b"GW-1"), (2, b"1.0")]}
+
+
+def _identification(objects) -> bytes:
+    """FC 43 / MEI 14 reply: read code 1, conformity 0x81, no more objects."""
+    body = bytes([0x2B, 0x0E, 0x01, 0x81, 0x00, 0x00, len(objects)])
+    for obj_id, text in objects:
+        body += bytes([obj_id, len(text)]) + text
+    return body
 
 
 def _reply(unit: int, pdu: bytes):
     """The gateway's answer PDU, or None for silence."""
     fc = pdu[0]
+    if unit in SELF_IDENTIFIED:
+        if fc == 0x2B:
+            return _identification(SELF_IDENTIFIED[unit])
+        return bytes([fc | 0x80, 0x0B])
     if unit in EXCEPTIONS:
         return bytes([fc | 0x80, EXCEPTIONS[unit]])
     if unit not in ANSWERS:
@@ -145,3 +163,19 @@ def test_a_read_through_a_faulted_gateway_names_the_exception(swept):
     with pytest.raises(mc.ModbusException) as caught:
         master.read(mc.FC_READ_HOLDING_REGISTERS, 0, 1, unit=11)
     assert caught.value.code == 0x0A and "gateway path unavailable" in str(caught.value)
+
+
+@pytest.mark.parametrize("unit", sorted(SELF_IDENTIFIED))
+def test_the_gateways_own_identification_does_not_bring_an_absent_unit_online(unit):
+    """Every read for the unit came back 0x0B: the gateway says the target did
+    not answer.  An FC 43 reply the gateway made itself is not the unit."""
+    gateway = RawGateway()
+    master = ModbusMaster(TcpTransport("127.0.0.1", gateway.port, timeout=1.0))
+    try:
+        row = master.scan(units=[unit], timeout=0.3)[0]
+    finally:
+        master.close()
+        gateway.stop()
+    assert any(fc == 0x2B for u, fc in gateway.seen if u == unit), gateway.seen
+    assert not row["online"] and row["status"] == "absent", row
+    assert not row["identification"], row
