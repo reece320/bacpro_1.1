@@ -69,6 +69,14 @@ detail and lists what is still open.
 - A controller that slows down is read again, not shown as not answering for
   ever (e6a5682). One that stops answering RPM still shows live values
   (3bb90ae).
+- Modbus: a sweep through a gateway no longer lists a unit as online because
+  the gateway answered Read Device Identification itself while it answered
+  every read for that unit with exception 0x0B (target failed to respond).
+  pymodbus' server does this; so does a gateway that names itself (557cac5).
+- Dates and times are shown as dates and times, in bacpypes3's notation
+  ("2024-5-21 tue", "*-5-* *" with the unspecified parts as "*",
+  "12:*:*.*"). A Date Value point read "None:None" whatever its date
+  (66c470a).
 
 ### New
 
@@ -109,6 +117,10 @@ detail and lists what is still open.
 - A terminate request shuts bacpro down cleanly (ecab65d). Changing the
   network adapter moves a BBMD registration and stops the old reader threads
   (b6ae903, 03c58ca).
+- A lost datagram no longer raises a controller's timeout. The adaptive
+  timeout learns the time from sending a request to its answer, not the wait
+  for an in-flight slot or for a reply that was lost. Opening 3,000 points at
+  40 ms with 2 % loss took 5.6 s; it takes 2.4 s (8d0b51b).
 
 ### Security
 
@@ -149,7 +161,11 @@ detail and lists what is still open.
 
 See "Findings not yet fixed" in AUDIT_PROGRESS.md. In short: the Modbus RTU
 sweep asks a silent unit once, so a unit that misses its one reply on a
-noisy line is counted silent; the
-MS/TP interop test at 9600 baud has failed twice under load; the "other"
-object badge is below WCAG AA contrast; the 4-hour stability run has not
-finished yet.
+noisy line is counted silent; the "other" object badge is below WCAG AA
+contrast; the 4-hour stability run was stopped at the owner's request
+after 10 minutes. Opening a large controller over a slow link is about
+twice as slow as v1.9 (four requests in flight per controller against
+eight), and the 247-unit Modbus TCP sweep takes about 3.3 s against a 3 s
+target; both wait on the owner's decisions (docs/audit/BENCH.md). The
+MS/TP interop failures at 9600 baud came from the test rig, not bacpro,
+and are fixed (61ce6fc).

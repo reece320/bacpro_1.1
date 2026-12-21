@@ -705,6 +705,52 @@ skipped.
   installer built and smoke-tested. Full run here on d283925: one
   failure, the 9600 interop test above, before 61ce6fc.
 
+### Phase 2 follow-up, Phase 4 bench and CI (21 Dec 2026, later)
+
+* `bbd9461` Seven CONFORMANCE rows raised from Not tested to Pass with
+  independent tests: ENC-6 and ENC-7 (bacpypes3's encoder and decoder),
+  APDU-2 and APDU-7 (bacpypes3's APDU decoder; 400 reads against a
+  bacpypes3 device with three slow reads in flight), MB-8 and MB-17 (a
+  pymodbus server: its own 0x0B, its ExceptionResponse 0x0A, its count
+  of writes received). OBJ-4 already had bacpypes3 evidence in
+  tests/test_interop_bacnet.py; the row now names it. Each new test was
+  also run with the behaviour it covers broken (nine changes, one at a
+  time, bytecode caching off): every one failed. 11 rows are still Not
+  tested.
+* `557cac5` Accuracy, found by the MB-8 test: a unit a gateway reported
+  as 0x0B on every read was listed online with data when the gateway
+  answered Read Device Identification itself (pymodbus does, with no
+  objects; a gateway that names itself would have put its own name on
+  the unit). Failing tests first, on the raw gateway.
+* `54db1bc` tests/test_mstp_conformance.py's header test checked nothing:
+  its stand-in transport had no route_for, every call failed before
+  sending, and the loop over the sent APDUs was empty. It now uses a real
+  transport and fails when the MS/TP rewrite advertises 1476 octets. A
+  first check of it was misread: an edit of the same size, undone in the
+  same second, left a stale .pyc in place; the mutation checks since run
+  with bytecode caching off.
+* `66c470a` Accuracy, found by ENC-7: every date read "None:None"
+  (format_value took any dict for an object identifier). Date Value can
+  be switched on in Settings. Dates and times now read as bacpypes3
+  prints them; the test compares with bacpypes3's text (all eight value
+  checks failed before).
+* `8d0b51b` Speed: the adaptive timeout learned bacpro's own waits (an
+  in-flight slot, a lost reply) as the device's round trip, so each lost
+  datagram raised it. load_3000 at 40 ms with 2 % loss: 5.6 s, now 2.4 s
+  (v1.9 1.5 s). Found by the head bench, reproduced on a quiet machine,
+  traced by logging every request of one load. Failing test first
+  (tests/test_rtt_learning.py).
+* `7c544d7` The Windows CI run on 7e97544 (50829053395) stopped at
+  collection: tests/test_uart_drain_shim.py imported pty, which needs
+  termios. The module now imports no POSIX module at the top and is
+  skipped off Linux by name.
+* Bench on the quiet machine: base (c0991fa) 604 s, head (bbd9461) 839 s.
+  Head meets every target the base meets except load_3000 at 40 ms and
+  above (in-flight limit, decision A). sweep_247 misses 3 s on both
+  (3.25-3.63 s; decision B). The head bench is to be run again on the
+  final code; bench_base.json / bench_head.json in docs/audit/ are
+  replaced then.
+
 ## Findings not yet fixed
 
 * Every attempt of a read walks the source ladder: one datagram per source
