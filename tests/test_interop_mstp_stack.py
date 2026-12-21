@@ -48,9 +48,13 @@ def test_bacpro_on_a_trunk_with_bacnet_stack_controllers(bacserv, baud, server):
                      bacpro_mac="auto", workdir=workdir)
         logs = {}
         if result["errors"]:
+            # Only the log files: bacserv leaves a "files" folder here, and
+            # opening it raised IsADirectoryError, which hid the real error.
             for name in sorted(os.listdir(workdir)):
-                with open(os.path.join(workdir, name), errors="replace") as fh:
-                    logs[name] = fh.read()[-2000:]
+                path = os.path.join(workdir, name)
+                if os.path.isfile(path):
+                    with open(path, errors="replace") as fh:
+                        logs[name] = fh.read()[-2000:]
     detail = {k: v for k, v in result.items() if k not in ("errors",)}
     assert result["errors"] == [], f"{result['errors']}\n{detail}\n{logs}"
     assert result["detected_baud"] == baud
