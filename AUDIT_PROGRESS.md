@@ -744,12 +744,35 @@ skipped.
   collection: tests/test_uart_drain_shim.py imported pty, which needs
   termios. The module now imports no POSIX module at the top and is
   skipped off Linux by name.
+* `0cb225c` BIP-5 and BIP-6 raised to Pass against bacpypes3's own BBMD
+  and a bacpypes3 foreign device (tests/test_conformance_independent_bbmd.py).
+  bacpypes3's BBMD keeps an entry for TTL + 5 s, so the renewal test is
+  stricter than the 30 s grace the row quotes. BIP-6's wording ("replies go
+  back through the BBMD") described the route before D-20; it now says what
+  bacpro does. Three deliberate breaks (late renewal, origin dropped, relayed
+  device addressed at the BBMD) each fail a test. 9 rows are still Not
+  tested.
+* `06a7ec7` Accuracy, found while writing BIP-6: a failed read on a
+  BBMD-relayed device said "Replies must go back through the BBMD", but
+  since D-20 requests go to the device's own address. The message now names
+  that address and what to check. Failing test first.
 * Bench on the quiet machine: base (c0991fa) 604 s, head (bbd9461) 839 s.
   Head meets every target the base meets except load_3000 at 40 ms and
   above (in-flight limit, decision A). sweep_247 misses 3 s on both
-  (3.25-3.63 s; decision B). The head bench is to be run again on the
-  final code; bench_base.json / bench_head.json in docs/audit/ are
-  replaced then.
+  (3.25-3.63 s; decision B).
+* `bb695fb` Speed: start was 0.239 s against v1.9's 0.161 s. The MS/TP
+  module built a 256 x 256 header CRC table at import (31 ms); it now
+  builds 256 entries, checked against the step for all 65,536 pairs.
+  Start 0.158 s (7 runs). Over 15 starts the medians are 0.191 s (head)
+  and 0.169 s (v1.9); head has a longer tail, so a 3-run median can read
+  0.24 s.
+* Bench rerun on bb695fb (docs/audit/bench_head.json; bench_base.json is
+  v1.9 measured the same day with the same bench.py). Every cell slower
+  than v1.9 is a load at the in-flight limit, apart from start's noise.
+  An experiment with Balanced at 8 in flight (bench_balanced8.json)
+  matches v1.9 in every load_200 and load_3000 cell and meets the
+  3,000-point target at 40 ms: decision A is the whole remaining gap.
+  BENCH.md rewritten with these figures.
 
 ## Findings not yet fixed
 
@@ -778,6 +801,10 @@ skipped.
   for all of it (Phase 4 baseline).
 * Tests that call /api/status on Windows add a real firewall rule for the
   test machine's python.exe.
+* POST /api/bbmd/register accepts a TTL from 1 s; the console and Settings
+  start at 30 s. Renewals are at least 10 s apart, so a TTL under 10 s can
+  lapse on a BBMD with a short grace (bacpypes3 gives 5 s). Only an API
+  caller can set one; noted, not changed.
 * A context-tagged primitive inside a constructed value comes back as raw
   octets (its type is not known without the property's definition).
 * BacnetClient(port=0) records port 0 for its receiver in `socks` and
@@ -849,6 +876,8 @@ skipped.
   (docs/audit/soak_head.json when it ends). One spot run after the fix:
   load_3000 at 40 ms and 2 % loss took 5.64 s, against a 2 s target that
   BENCH.md did not measure at that condition; part of the matrix rerun.
+  Cause found and fixed in 8d0b51b (2.4 s now; see the later 21 Dec
+  entry).
 * 21 Dec 10:50 UTC: the 4-hour soak was stopped at the owner's request
   ("Skip the soak"), 16 minutes in. It has no 4-hour result. The last
   interim result (10 minutes, docs/audit/soak_interim_10min.json) passed:
@@ -877,14 +906,16 @@ skipped.
 * Phase 2 follow-ups (raise "Not tested" rows to independent evidence where
   it is cheap): BVLC Forwarded-NPDU and foreign-device renewal against a
   bacpypes3 BBMD; Tframe_abort and the 501-octet limit with frames built by
-  the test; Modbus gateway exceptions 10/11 against pymodbus.
-* Phase 4: rerun the full matrix on base and head with the updated
-  bench.py (quiet machine) and refresh BENCH.md.
+  the test. (Modbus gateway exceptions 10/11 against pymodbus: done,
+  bbd9461.)
+* Phase 4: base and head rerun on 21 Dec (BENCH.md). Run head again
+  after decisions A and B, if either changes code.
 * The Windows CI skips are all named now (run 50783515375): two
   launcher tests whose stand-in browser is a POSIX shell script, the
   Linux sysfs adapter check (needs symlinks), and test_rs485_pty
   (pseudo-terminals). All four are platform skips; on Linux nothing is
-  skipped. Whether the launcher tests can get a Windows stand-in is open
+  skipped. Since 7c544d7 test_uart_drain_shim's four tests are a fifth
+  platform skip (an LD_PRELOAD library for bacnet-stack's Linux port). Whether the launcher tests can get a Windows stand-in is open
   (Phase 6).
 
 ## Decisions

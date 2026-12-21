@@ -77,7 +77,7 @@ detail and lists what is still open.
   replies must go back through the BBMD. It names the device's own
   address, where bacpro sends its requests, and says what to check (NAT,
   a VPN, a firewall). A device behind a router there is still addressed
-  through the BBMD, and its message says so (COMMIT).
+  through the BBMD, and its message says so (06a7ec7).
 - Dates and times are shown as dates and times, in bacpypes3's notation
   ("2024-5-21 tue", "*-5-* *" with the unspecified parts as "*",
   "12:*:*.*"). A Date Value point read "None:None" whatever its date
