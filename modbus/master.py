@@ -80,7 +80,7 @@ class TcpTransport(ModbusTransport):
     def exchange(self, adu: bytes, timeout: float | None = None) -> bytes:
         """Send one ADU and return the reply carrying the same transaction id.
 
-        Modbus Messaging on TCP/IP 3.1.3: the transaction identifier pairs a
+        Modbus Messaging on TCP/IP 3.1.3 (clause not verified): the transaction identifier pairs a
         response with its request.  A reply that arrives after its request
         timed out would otherwise be read as the answer to the *next* request
         -- a value from the wrong register shown as current.  Frames with a

@@ -3920,7 +3920,8 @@ def _device_arg(raw):
         value = int(raw)
     except (TypeError, ValueError):
         return None
-    # 4194303 is the wildcard instance (135 12.11.1 / 15.5.1.1.1), not a
+    # 4194303 is the wildcard instance (135 12.11.1 / 15.5.1.1.1, clauses
+    # not verified), not a
     # device: it must never select the controller a write goes to.
     return value if 0 <= value <= MAX_DEVICE_INSTANCE else None
 

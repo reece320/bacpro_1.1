@@ -637,7 +637,7 @@ class BacnetSimulator:
     def _handle_who_is(self, apdu: bytes, addr, route=None):
         # Optional device-instance-range: [0] low limit, [1] high limit, both
         # context-tagged UNSIGNED with the minimum number of octets (clause
-        # 16.10.1). Absent parameters mean "every device".
+        # 16.10.1, not verified). Absent parameters mean "every device".
         low = high = None
         offset = 2
         try:
@@ -827,7 +827,7 @@ class BacnetSimulator:
         return self._find_point(candidates, obj_type, obj_instance)[0] is not None
 
     def _missing(self, obj_type: int, obj_instance: int, device=None) -> tuple:
-        """(error-class, error-code) for a failed lookup, per 135 15.5.1.3.1:
+        """(error-class, error-code) for a failed lookup, per 135 15.5.1.3.1 (clause not verified):
         object/unknown-object when the object is absent, else
         property/unknown-property."""
         if self._object_exists(obj_type, obj_instance, device):
@@ -1130,7 +1130,7 @@ class BacnetSimulator:
     def _send_error(self, invoke: int, obj_type: int, obj_instance: int,
                     prop: int, addr, error_class: int = 2, code: int = 32,
                     service: int = 0x0C):
-        # 135 20.1.7 / 21: an Error-PDU for ReadProperty or WriteProperty
+        # 135 20.1.7 / 21 (clauses not verified): an Error-PDU for ReadProperty or WriteProperty
         # carries just BACnet-Error -- error-class and error-code, both
         # application-tagged ENUMERATED.
         apdu = (
@@ -1201,7 +1201,8 @@ class BacnetSimulator:
 
         if (value is not None and obj_type in (13, 14, 19) and point.get("states")
                 and not 1 <= int(value) <= len(point["states"])):
-            # Multi-state values are 1..Number_Of_States (135 12.18-12.20).
+            # Multi-state values are 1..Number_Of_States (135 12.18-12.20, clauses not
+            # verified).
             self._send_error(invoke, obj_type, obj_instance, prop_id, addr,
                              error_class=2, code=37, service=0x0F)
             self._log_write(device, point, value, priority, "denied")

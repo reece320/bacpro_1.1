@@ -1083,7 +1083,7 @@ class BacnetClient:
         """Is this APDU the answer to the request held in *slot*?
 
         A transaction is identified by the peer *and* the invoke ID (ASHRAE
-        135 5.4), not by the invoke ID alone.  Invoke IDs wrap every 255
+        135 5.4, clause not verified), not by the invoke ID alone.  Invoke IDs wrap every 255
         requests, and a parallel point load wraps them in seconds, so a late
         reply from device A for an ID that has since been reused for device B
         was accepted as B's value.  The reply must come from the address the
@@ -1116,7 +1116,8 @@ class BacnetClient:
         return True
 
     def _handle_segment(self, apdu: bytes, addr, info=None):
-        """Receive one segment of a segmented ComplexACK (ASHRAE 135 5.4.4).
+        """Receive one segment of a segmented ComplexACK (ASHRAE 135 5.4.4,
+        clause not verified).
 
         Header (clause 20.1.5): type|SEG|MOR, invoke ID, sequence number,  [clause not verified]
         proposed window size, service-ACK choice -- the service choice is
@@ -1460,7 +1461,7 @@ class BacnetClient:
           device is reached at its own B/IP address.
         * Behind a router the IP is the *router's*.  A request without
           DNET/DADR is answered by the router as itself, so a routed device is
-          only ever addressed with its DNET/DADR (ASHRAE 135 6.2.2).  Network
+          only ever addressed with its DNET/DADR (ASHRAE 135 6.2.2, clause not verified).  Network
           numbers are unique in the internetwork, so a routed request may go
           through the BBMD as well as the router: either way it lands on the
           one device that DNET/DADR names.
@@ -1869,7 +1870,7 @@ class BacnetClient:
         ComplexACK, or ``{"rpm": [...]}`` for ReadPropertyMultiple.  Raises the
         device's Error/Reject/Abort, or a timeout once every rung is spent.
 
-        Any answer from the device ends the transaction (ASHRAE 135 5.4: one
+        Any answer from the device ends the transaction (ASHRAE 135 5.4, clause not verified: one
         request, one transaction).  Every rung reaches the same device (see
         ``_send_plan``), so an Error-PDU on one rung is the device's verdict on
         all of them; walking on re-sent a refused write once per rung and made
