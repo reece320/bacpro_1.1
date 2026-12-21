@@ -1,4 +1,8 @@
-"""BACnet audit tests (ANSI/ASHRAE 135-2020, Annex J).  Loopback only."""
+"""BACnet audit tests (ANSI/ASHRAE 135-2020, Annex J).  Loopback only.
+
+Clause numbers cited in this file have not been checked against the
+standard: clause not verified.
+"""
 import os
 import re
 import threading

@@ -6,6 +6,9 @@ implement it) raised NameError instead of the BacnetError the server uses to
 fall back to ReadProperty.  The device here is main's MS/TP slave simulator on
 a virtual RS-485 line; the reject frame is the one 135 clause 20.1.6 defines
 (PDU type 6, invoke ID, reason 9 unrecognized-service).
+
+Clause numbers cited in this file have not been checked against the
+standard: clause not verified.
 """
 import pytest
 

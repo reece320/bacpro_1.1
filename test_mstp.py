@@ -16,6 +16,9 @@
   auto-detection, discover, load points, write, disconnect.
 
 Run:  PYTHONPATH=. python3 test_mstp.py
+
+Clause numbers cited in this file have not been checked against the
+standard: clause not verified.
 """
 import testenv  # noqa: F401  (first: a private data folder for this run)
 import time

@@ -6,6 +6,9 @@ interop cases run against bacpypes3, an independent BACnet stack, because the
 earlier suite only ever spoke to bacpro's own simulator -- and where both
 sides shared a mistake (application-tagged BOOLEAN, the segmented-ACK header)
 the suite agreed with itself.
+
+Clause numbers cited in this file have not been checked against the
+standard: clause not verified.
 """
 import asyncio
 import socket

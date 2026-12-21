@@ -6,6 +6,9 @@ defaults put a writable Modbus device on whatever network the laptop was
 plugged into -- on site, the BMS LAN.  The console always passed
 127.0.0.1; the library default now matches.  The BACnet simulator already
 defaults to loopback.
+
+Clause numbers cited in this file have not been checked against the
+standard: clause not verified.
 """
 import inspect
 

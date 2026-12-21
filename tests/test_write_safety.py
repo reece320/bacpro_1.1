@@ -7,6 +7,9 @@ front end and the controller's own program (often P16).  bacpro must only
 ever release what it put there itself, and must never send a value a
 controller could act on in a way nobody intended (NaN, infinity, state 0, a
 typo read as Inactive).
+
+Clause numbers cited in this file have not been checked against the
+standard: clause not verified.
 """
 import pytest
 

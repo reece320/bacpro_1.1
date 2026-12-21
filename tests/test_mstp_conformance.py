@@ -9,6 +9,9 @@ The data link under test is the one adopted from friendly-bohr (a receive
 state machine fed octet chunks, ``FrameReceiver``).  The tests written for the
 old tuple decoder were rewritten to assert the same behaviour through the new
 receiver: see the commit that adopted the stack.
+
+Clause numbers cited in this file have not been checked against the
+standard: clause not verified.
 """
 import queue
 import threading

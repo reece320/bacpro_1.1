@@ -10,6 +10,9 @@ be overwritten by an address-only entry.
 Device 0 is a valid instance (0..4194302; only 4194303 is the wildcard).
 The I-Ams here are built by hand from the frame layout and fed through the
 client's own receive path; nothing is sent.
+
+Clause numbers cited in this file have not been checked against the
+standard: clause not verified.
 """
 import struct
 

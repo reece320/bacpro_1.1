@@ -1,4 +1,8 @@
-"""Server/API checks added in the second audit pass."""
+"""Server/API checks added in the second audit pass.
+
+Clause numbers cited in this file have not been checked against the
+standard: clause not verified.
+"""
 import time
 
 
