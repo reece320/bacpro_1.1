@@ -59,7 +59,7 @@ of the repository, so the push is about 1.5 MB.
 
 ## Step 2 — Check the workflow is there
 
-In your repository, click the **Actions** tab. You should see **Build bacpro for Windows**
+In your repository, click the **Actions** tab. You should see **Windows - test, build and smoke test**
 in the left-hand list.
 
 If the tab is empty or says workflows are disabled:
@@ -74,7 +74,7 @@ If the tab is empty or says workflows are disabled:
 
 ## Step 3 — Run the build
 
-1. **Actions** tab → **Build bacpro for Windows** in the left list.
+1. **Actions** tab → **Windows - test, build and smoke test** in the left list.
 2. On the right, click **Run workflow** → leave the branch as `main` → **Run workflow**.
 3. Refresh the page after a few seconds. A run appears with a yellow dot; click it to watch.
 4. The run goes through these steps, and each one is a checkpoint:
@@ -82,14 +82,18 @@ If the tab is empty or says workflows are disabled:
 | Step | What it proves | Typical time |
 |---|---|---|
 | Check out source | The repo is complete | 5 s |
-| Set up Python 3.11 | Runner is ready | 15 s |
-| Install dependencies | flask, pyserial, pyinstaller, pillow resolve | 30 s |
-| Run protocol tests | All 135 checks pass (BACnet/IP, MS/TP, BBMD, Modbus, Modbus API) | 40 s |
-| Generate icon | `assets/icon.ico` builds from code | 5 s |
-| Build executable | PyInstaller produces `dist\bacpro.exe` | 90 s |
-| Smoke test the executable | The exe actually starts and serves `/api/status` | 20 s |
-| Build installer (optional) | Inno Setup produces `bacpro-setup.exe` | 40 s |
-| Upload artifacts | Files are attached to the run | 10 s |
+| Set up Python 3.11 | Runner is ready | 5 s |
+| Install dependencies | Everything in `requirements.txt` resolves, including PyInstaller and the test references pymodbus and bacpypes3 | 20 s |
+| Install test-only Node tools | Playwright with Chromium, and ESLint, for the browser tests | 40 s |
+| Install tshark | The reference decoder the capture tests compare against | 30 s |
+| Run every test | `python run_tests.py` passes: the protocol scripts and the pytest suite, with the reference stacks and the browser tests required | about 20 min |
+| Generate icon | `assets/icon.ico` builds from code | 1 s |
+| Build executable | PyInstaller produces `dist\bacpro.exe` | 15 s |
+| Smoke test the executable | The exe actually starts and serves `/api/status` | 5 s |
+| Functional smoke test of the executable | The exe runs a demo scan, load, write and relinquish | 5 s |
+| Build installer | Inno Setup produces `bacpro-setup.exe` | 5 s |
+| Smoke test the installer | It installs, starts and uninstalls | 10 s |
+| Upload artifacts | Files are attached to the run | 5 s |
 
 The **Smoke test** step is the important one: it launches the freshly built `.exe`, waits
 for it to answer on a local port, and fails the build if it does not. A green run means you
@@ -118,12 +122,15 @@ Artifacts expire after 90 days by default. For a permanent download link, do Ste
 Tagging a commit makes GitHub attach the `.exe` to a Release, which gives you a stable URL
 you can bookmark or send to a colleague.
 
+Use the version from the `VERSION` file at the project root (the one place the version
+is set; the app, its API and the installer all read it):
+
 ```bash
-git tag v1.0.0
+git tag v1.9.0
 git push --tags
 ```
 
-The workflow runs again and, at the end, publishes a Release named `v1.0.0` with both
+The workflow runs again and, at the end, publishes a Release named `v1.9.0` with both
 `bacpro.exe` and `bacpro-setup.exe` attached. Find it under the **Releases** section of
 your repo's front page.
 

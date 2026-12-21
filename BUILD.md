@@ -19,16 +19,19 @@ GitHub's free Windows runners build the `.exe` for you. Your laptop never sees P
    git push -u origin main
    ```
 
-2. On GitHub, open the **Actions** tab → **Build bacpro for Windows** → **Run workflow**.
+2. On GitHub, open the **Actions** tab → **Windows - test, build and smoke test** → **Run workflow**.
 
-3. Wait about three minutes. Download the **bacpro-windows** artifact, unzip it, and you
-   have `bacpro.exe`. Copy it anywhere and double-click.
+3. Wait about 25 minutes (most of it is the test suite). Download the **bacpro-windows**
+   artifact, unzip it, and you have `bacpro.exe`. Copy it anywhere and double-click.
 
-The workflow (`.github/workflows/build-windows.yml`) runs all five test suites (135
-checks: BACnet/IP, MS/TP, BBMD, Modbus, Modbus API) and a smoke test of the built `.exe`
-before uploading, so a broken build never reaches you. If you tag a commit
-(`git tag v1.0.0 && git push --tags`) the `.exe` is attached to a GitHub Release instead,
-which gives you a permanent download link.
+The workflow (`.github/workflows/build-windows.yml`) runs every test (`python
+run_tests.py`: the protocol scripts and the pytest suite, with the reference stacks
+pymodbus, bacpypes3 and tshark and the browser tests required), then builds the `.exe`
+and the installer and smoke-tests both (the exe serves `/api/status` and does a demo scan,
+load, write and relinquish; the installer installs, starts and uninstalls) before
+uploading, so a broken build never reaches you. If you tag a commit with the version from
+the `VERSION` file (for example `git tag v1.9.0 && git push --tags`) the `.exe` is attached
+to a GitHub Release instead, which gives you a permanent download link.
 
 **Caveats:** GitHub Actions is free for public repos; private repos get 2,000 free
 Windows minutes per month, which is roughly 600 builds. Some corporate networks block
