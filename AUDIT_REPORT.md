@@ -152,16 +152,16 @@ broken version failed its test.
 
 Measured on 21 Dec 2026 on a quiet machine, in the isolated namespace,
 with the same tools/bench.py on both sides. Base is v1.9 (c0991fa) and
-head is bb695fb. Each figure is the median of 3 runs. docs/audit/BENCH.md
+head is 2cb6aef (after decision B). Each figure is the median of 3 runs. docs/audit/BENCH.md
 has every cell.
 
 | Target | Result |
 |---|---|
 | First scan rows < 1.5 s (1, 50 and 250 controllers) | Met under every condition (0.53–0.81 s), the same as v1.9 |
-| 3,000 points < 2 s | Met at 0 ms (0.30 s) and at 0 ms with 2 % loss (0.57 s). **Missed** at 40 ms (2.12 s; v1.9 1.20 s) and at 200 ms (9.86 s; v1.9 5.36 s, which also misses) |
+| 3,000 points < 2 s | Met at 0 ms (0.27 s) and at 0 ms with 2 % loss (0.50 s). **Missed** at 40 ms (2.14 s; v1.9 1.20 s) and at 200 ms (9.84 s; v1.9 5.36 s, which also misses) |
 | Write + read-back < 1 s | Met under every condition |
-| 247-unit Modbus sweep < 3 s | **Missed** by v1.9 and bb695fb alike (3.24–3.63 s on 32 connections). Since 8fc55c4 (decision B), measured through the API with the console's 0.3 s timeout: 73.6 s at Gentle, 18.4 s at Balanced, 9.4 s at Fast |
-| Start < 3 s | Met (0.16–0.24 s) |
+| 247-unit Modbus sweep < 3 s | **Missed** by v1.9 (3.25–3.63 s on 32 connections) and by head by design (24.5–24.7 s on 4 connections at Balanced with the API's 0.4 s; decision B). Through the API with the console's 0.3 s: 73.6 s at Gentle, 18.4 s at Balanced, 9.4 s at Fast |
+| Start < 3 s | Met (0.16–0.24 s; 0.22 s in this matrix) |
 | Smooth scrolling at 10,000 rows | Met: 95th-percentile frame 17 ms, no long tasks |
 
 Fixed on the way:
@@ -254,21 +254,20 @@ load_3000 cell (docs/audit/bench_balanced8.json).
 ## 5. Release gate
 
 check_release.py has not been run in full: its suite and browser gates
-need Phase 5. The static gates, run on f2fa682 on 21 Dec 2026:
+need Phase 5. The static gates, run on 21 Dec 2026 after the head bench
+on 2cb6aef:
 
 ```
 PASS  conformance
 PASS  lint
-FAIL  reconciliation   rows 65, 89, 94, 97, 112, 156 Deferred; row 150 Pending
-FAIL  bench            the decision-A cells, sweep_247 (all conditions),
-                       start (3-run noise)
+FAIL  reconciliation   rows 89, 94, 97, 112, 156 Deferred (all Phase 5)
+FAIL  bench            the decision-A cells (load_3000 at 40 and 200 ms,
+                       load_10000 and load_200 at 200 ms slower than v1.9)
+                       and sweep_247 in every condition (decision B)
 FAIL  suite, interop, browser sizes   not run (--static)
 ```
 
-Since then, rows 65 and 150 are settled by decision B; rows 89, 94, 97,
-112 and 156 wait on Phase 5.
-
-The last full suite run, on 08a44bd in the isolated namespace, passed
-every legacy script and 1,368 pytest tests with no skips. The tests added
+The last full suite run, on 2cb6aef in the isolated namespace, passed
+every legacy script and 1,384 pytest tests with no skips. The tests added
 since then pass when run alone. Linux and Windows CI results are in
 AUDIT_PROGRESS.md.

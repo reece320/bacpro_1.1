@@ -6,9 +6,12 @@ because this kernel has no netem. The docstring at the top of bench.py
 explains each scenario.
 
 * **base** is v1.9.0, main c0991fa (a `git archive` copy).
-* **head** is audit/v1.10 at bb695fb.
+* **head** is audit/v1.10 at 2cb6aef (after decision B, 8fc55c4). The
+  previous head run, at bb695fb, matched it in every cell but the sweep.
 * Both were measured on 21 Dec 2026 with the same bench.py, on a quiet
   machine, in the isolated network namespace.
+* Latency and loss are added to BACnet's UDP only. The Modbus TCP sweep
+  runs on plain loopback in every condition.
 * Each figure is the median of 3 runs.
 * A condition is written latency/loss: the added round trip in milliseconds,
   then the percentage of datagrams lost in each direction.
@@ -28,10 +31,10 @@ Raw results:
 | Target | Result |
 |---|---|
 | First scan row < 1.5 s (1, 50, 250 controllers) | **Met** under every condition: 0.53–0.81 s, the same as base |
-| 3,000 points < 2 s | **Met at 0 ms** (0.30 s) and at 0 ms with 2% loss (0.57 s). **Missed at 40 ms** (2.12 s, base 1.20 s), at 40 ms with 2% loss (2.44 s, base 1.60 s) and at 200 ms (9.86 s; base 5.36 s, which also misses). See "In-flight limit" |
+| 3,000 points < 2 s | **Met at 0 ms** (0.27 s) and at 0 ms with 2% loss (0.50 s). **Missed at 40 ms** (2.14 s, base 1.20 s), at 40 ms with 2% loss (2.42 s, base 1.60 s) and at 200 ms (9.84 s; base 5.36 s, which also misses). The owner kept the limit (decision A). See "In-flight limit" |
 | Write + read-back < 1 s | **Met** under every condition (0.003–0.41 s), the same as base |
-| 247-unit Modbus sweep < 3 s | **Missed by base and head** (3.24–3.63 s). See "Sweep" |
-| Start < 3 s | **Met**: 0.24 s in the matrix (base 0.18 s). Over 15 starts each the medians are 0.191 s and 0.169 s. See "Start" |
+| 247-unit Modbus sweep < 3 s | **Missed by base** (3.25–3.63 s on 32 connections) **and by head by design** (24.5–24.7 s on 4 connections at Balanced, the owner's decision B). See "Sweep" |
+| Start < 3 s | **Met**: 0.22 s in the matrix (base 0.18 s). Over 15 starts each the medians are 0.191 s and 0.169 s. See "Start" |
 | Smooth scrolling at 10,000 rows | **Met**: 95th-percentile frame 17 ms, no long tasks (base 17 ms) |
 
 ## Slower than base, and what was done
@@ -40,7 +43,8 @@ Raw results:
 
 | Scenario | Head vs base | Cause | Now |
 |---|---|---|---|
-| load_3000 and load_10000 at 40 and 200 ms, with and without loss; load_3000 at 0 ms; load_200 at 200 ms | 3,000 points at 40 ms: 2.12 s vs 1.20 s | The in-flight limit | Waits for your decision (A). With 8 in flight, head matches base in every one of these cells it was run on (below) |
+| load_3000 and load_10000 at 40 and 200 ms, with and without loss; load_10000 at 0 ms; load_200 at 200 ms | 3,000 points at 40 ms: 2.14 s vs 1.20 s | The in-flight limit | Kept by the owner (decision A). With 8 in flight, head matches base in every one of these cells it was run on (below) |
+| sweep_247, every condition | 24.5 s vs 3.3 s | 4 connections at Balanced, where v1.9 opened 32 | The owner's decision B (8fc55c4), for gateways that take only a few connections. See "Sweep" |
 | load_3000 at 40 ms with 2% loss, in the first head run (bbd9461) | 5.6 s vs 1.6 s | The adaptive timeout learned bacpro's own waits as the device's round trip | Fixed in 8d0b51b: 2.44 s. The rest is the in-flight limit. See "Loss" |
 | start, in the first head run (06a7ec7) | 0.239 s vs 0.161 s (5 runs each) | The MS/TP module built a 256 × 256 CRC table at import: 31 ms | Fixed in bb695fb: 0.158 s vs 0.161 s (7 runs). The matrix's 0.24 s is the noise of 3 samples. See "Start" |
 | write at 200 ms (earlier matrix) | 0.61 s vs 0.40 s | Head reads Priority_Array before a write, to find a value object that has none (the direct-write guard), one round trip more | In the console the point's drawer has already read the priority array before Write is pressed. bench.py times it that way: 0.405 s vs 0.403 s at 200 ms. The cold figure is kept as `write_cold_s` |
@@ -84,8 +88,8 @@ So the limit is the whole of the remaining gap in these cells, and with 8
 head meets the 3,000-point target at 40 ms. No limit meets it at 200 ms:
 190 RPMs, 8 at a time, at 0.2 s each is about 4.8 s.
 
-Raising Balanced would weaken a network-load guard, so it waits for your
-decision (PHASE5_PROPOSAL.md, item A).
+Raising Balanced would weaken a network-load guard, so it was put to the
+owner (PHASE5_PROPOSAL.md, item A), who kept 4 on 21 Dec 2026.
 
 ## Loss
 
@@ -122,20 +126,22 @@ the matrix's 0.241 s did. Both are well inside the 3 s target.
 
 ## Sweep
 
-The 247-unit Modbus TCP sweep takes 3.24–3.63 s on both head and base, with
-three units present and the rest silent. Both open a new TCP
-connection for each probe, 32 at a time, and wait 0.4 s for an absent unit:
-8 rounds of 0.4 s.
+Base opened a new TCP connection for every unit, 32 at a time, and took
+3.25–3.63 s for 247 ids with three present: 8 rounds of the 0.4 s an
+absent unit costs.
 
-Meeting 3 s would need either:
+Many gateways accept only a few connections, and a site BMS may hold one
+of them, so the owner chose pace-driven connections (decision B,
+8fc55c4): the sweep holds 1 connection at Gentle (bacpro's own), 4 at
+Balanced and 8 at Fast, and each asks one unit at a time. Head at
+Balanced takes 24.5–24.7 s in the bench (62 rounds of 0.4 s; bench.py
+sends the API's default timeout). Measured through the API with the
+console's 0.3 s timeout: 73.6 s at Gentle, 18.4 s at Balanced, 9.4 s at
+Fast. A gateway that answers "absent" itself (0x0B) is much quicker.
 
-* more than 34 connections at once, which is worse for gateways that accept
-  only a few connections (some site BMSs hold one); or
-* a shorter wait, which would report slow units absent.
-
-Accuracy and site safety outrank speed, so neither is done. The connection
-pattern itself is a site risk. A safer design is slower; the options are in
-PHASE5_PROPOSAL.md, item B.
+The 3 s target cannot be met this way without either more connections
+or a shorter wait that would report slow units absent, so it stays
+missed by the owner's choice.
 
 ## Soak
 

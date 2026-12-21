@@ -856,6 +856,13 @@ skipped.
   reasons in the commit. BRANCH_RECONCILIATION row 150 is Superseded and
   row 65 (vigilant: leave unanswered probes out of the Traffic panel)
   Rejected.
+* Full local run on 2cb6aef: every legacy script and 1,384 pytest tests
+  passed, no skips. Pushed 24d7024.
+* Head bench rerun on 2cb6aef (docs/audit/bench_head.json): sweep_247 is
+  24.5–24.7 s at Balanced with the API's 0.4 s, finding units 1-3 of 247
+  in every run; every other cell within noise of the bb695fb run. The
+  bench gate fails on the decision-A cells and sweep_247, both the
+  owner's choices.
 
 ## Findings not yet fixed
 
@@ -989,8 +996,8 @@ skipped.
 * AUDIT_REPORT.md is drafted, with decisions A and B recorded. It is
   brought up to date, with check_release.py's full output, once Phase 5 is
   settled.
-* Phase 4: run head's bench again for decision B (8fc55c4 changes the
-  sweep) and update bench_head.json and BENCH.md.
+* Phase 4: done but for the soak, which the owner stopped. Head's bench
+  was run again on 2cb6aef for decision B (BENCH.md).
 * The Windows CI skips are all named now (run 50783515375): two
   launcher tests whose stand-in browser is a POSIX shell script, the
   Linux sysfs adapter check (needs symlinks), and test_rs485_pty
