@@ -182,3 +182,22 @@ def test_a_device_bacpypes3_relays_is_written_at_its_own_address_not_the_bbmd(
     assert float(remote.attr("analog-value,1", "presentValue")) == 42.5
     assert float(bbmd.attr("analog-value,1", "presentValue")) == 10.0
 
+
+def test_the_explanation_for_a_relayed_device_says_where_requests_go(bbmd, remote, client):
+    """When a read fails, the console shows client.explain().  For a device
+    learned from a Forwarded-NPDU, requests go to the device's own address
+    (above), so the explanation must say that, not that they go back
+    through the BBMD."""
+    assert client.start_foreign_registration(bbmd.address, ttl=60)["ok"]
+
+    async def announce():
+        remote.app.i_am()
+    remote.call(announce)
+    for _ in range(40):
+        if any(r["device_instance"] == REMOTE_INST for r in client.iams()):
+            break
+        time.sleep(0.05)
+    text = client.explain(remote.address, REMOTE_INST)
+    assert f"127.0.0.1:{remote.port}" in text, text
+    assert f"127.0.0.1:{bbmd.port}" in text, text
+    assert "back through the BBMD" not in text, text

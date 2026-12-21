@@ -73,6 +73,11 @@ detail and lists what is still open.
   the gateway answered Read Device Identification itself while it answered
   every read for that unit with exception 0x0B (target failed to respond).
   pymodbus' server does this; so does a gateway that names itself (557cac5).
+- When a read fails on a device a BBMD relayed, the console no longer says
+  replies must go back through the BBMD. It names the device's own
+  address, where bacpro sends its requests, and says what to check (NAT,
+  a VPN, a firewall). A device behind a router there is still addressed
+  through the BBMD, and its message says so (COMMIT).
 - Dates and times are shown as dates and times, in bacpypes3's notation
   ("2024-5-21 tue", "*-5-* *" with the unspecified parts as "*",
   "12:*:*.*"). A Date Value point read "None:None" whatever its date

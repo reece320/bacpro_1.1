@@ -1005,9 +1005,12 @@ class BacnetClient:
                 return
             origin = (socket.inet_ntoa(payload[0:4]),
                       struct.unpack(">H", payload[4:6])[0])
-            # A BBMD relayed this from a device it can reach and we cannot.
-            # The origin is the device's real address, but the only way back
-            # is through the BBMD, so remember it as the route.
+            # A BBMD relayed this broadcast for a device on its network.  The
+            # origin is the device's own address and requests go there: a
+            # BBMD relays broadcasts, not unicasts, and a request sent to it
+            # reaches the BBMD's own device (DEFECTS.md D-20).  The BBMD is
+            # kept as ``via`` for a device behind a router, whose requests
+            # always carry DNET/DADR.
             self._process_npdu(payload[6:], origin, via=addr,
                                local_port=local_port)
             return
@@ -1257,9 +1260,10 @@ class BacnetClient:
             downstream network.  The IP we heard it from is the *router*.  A
             unicast reply must carry DNET/SADR or the router drops it.
         ``via``
-            A BBMD relayed the broadcast (BVLC-Forwarded-NPDU).  The device is
-            not on our subnet at all; every reply has to go back through the
-            BBMD, addressed to the device.
+            A BBMD relayed the broadcast (BVLC-Forwarded-NPDU).  Requests go
+            to the device's originating address, never to the BBMD, whose own
+            device would answer them (DEFECTS.md D-20).  For a device behind a
+            router the BBMD is tried too, always with DNET/DADR.
         ``local_port``
             Which of our sockets heard it.  A device that filters on the source
             address of the request only answers that socket.
@@ -2197,10 +2201,23 @@ class BacnetClient:
         """A one-line, human explanation of why a read failed."""
         route = self.route_for(address, device)
         attempts = self.attempts_for(address)
-        if route.get("via"):
+        via = route.get("via")
+        if via and route.get("snet") is not None:
+            # _send_plan's routed branch: the BBMD and the router's address,
+            # both with DNET/DADR.
+            return ("This device sits on BACnet network %s and was relayed by a "
+                    "BBMD at %s:%s, so it is not on this subnet. Requests went to "
+                    "the BBMD and to %s:%s, addressed to that network, and neither "
+                    "was answered." % (route["snet"], via[0], via[1],
+                                       address[0], address[1]))
+        if via:
+            # A BBMD relays broadcasts, not requests (DEFECTS.md D-20), so
+            # _send_plan sends straight to the device's own address.
             return ("This device was relayed by a BBMD at %s:%s, so it is not on "
-                    "this subnet. Replies must go back through the BBMD."
-                    % (route["via"][0], route["via"][1]))
+                    "this subnet. Requests go straight to the device at %s:%s, "
+                    "not through the BBMD. No answer means that address cannot "
+                    "be reached from this PC: check for NAT, a VPN or a firewall "
+                    "between them." % (via[0], via[1], address[0], address[1]))
         if route.get("snet") is not None:
             return ("This device sits on BACnet network %s behind a router at "
                     "%s:%s. It answered Who-Is, but the router is not "
