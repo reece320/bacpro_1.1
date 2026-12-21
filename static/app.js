@@ -186,7 +186,7 @@
     let body = null;
     try {
       body = await res.json();
-    } catch (err) {
+    } catch {
       body = null;
     }
     if (!res.ok) {
@@ -274,7 +274,7 @@
       if (current && ports.some((p) => p.device === current)) select.value = current;
       else select.value = ports[0].device;   // the server lists NOVUS / FTDI adapters first
       showPortHint();
-    } catch (err) {
+    } catch {
       select.innerHTML = '<option value="">Port scan failed</option>';
     }
   }
@@ -503,7 +503,7 @@
       renderMstpStatus(data);
       const health = mstpHealth(data.status);
       setConnPill(health.kind, health.kind === "ok" ? "MS/TP online" : "MS/TP: " + health.text);
-    } catch (err) {
+    } catch {
       /* the next status poll reports it */
     }
   }
@@ -536,7 +536,7 @@
       sel.value = state.adapters.some((a) => a.ip === current) ? current : "";
       state.iface = sel.value;
       syncIfaceNote();
-    } catch (err) {
+    } catch {
       /* an interface list is a nicety -- never block a scan on it */
     }
   }
@@ -1094,7 +1094,7 @@
     try {
       history.pushState({ bacpro: "device", inst: device.instance },
                         "", "#device-" + device.instance);
-    } catch (err) { /* ignore */ }
+    } catch { /* ignore */ }
     const savedSort = cfg("disp_sort");
     state.sort = savedSort && savedSort !== "inst"
       ? { key: savedSort === "type" ? "type" : savedSort, dir: 1 }
@@ -1573,7 +1573,7 @@ async function loadDevice(refresh) {
     if (push !== false) {
       try {
         history.pushState({ bacpro: "summary" }, "", location.pathname + location.search);
-      } catch (err) { /* file:// or blocked history */ }
+      } catch { /* file:// or blocked history */ }
     }
     state.selected = null;
     state.data = null;
@@ -1779,7 +1779,7 @@ async function loadDevice(refresh) {
       if (state.view === "devices" && !state.selected) renderMain();
       const crumb = document.querySelector(".breadcrumb b");
       if (crumb && state.selected && state.selected.device === dev) crumb.textContent = dev.name;
-    } catch (err) {
+    } catch {
       // The points are on screen already; the row keeps what the scan had.
     }
   }
@@ -2523,7 +2523,7 @@ async function loadDevice(refresh) {
     try {
       const v = parseInt(localStorage.getItem(DW_KEY) || "", 10);
       if (v > 0) return v;
-    } catch (err) { /* ignore */ }
+    } catch { /* ignore */ }
     return DW_DEFAULT;
   }
 
@@ -2541,7 +2541,7 @@ async function loadDevice(refresh) {
     const value = parseInt(shell.style.getPropertyValue("--dw"), 10);
     try {
       if (value > 0) localStorage.setItem(DW_KEY, String(value));
-    } catch (err) { /* ignore */ }
+    } catch { /* ignore */ }
   }
 
   function mountDrawerResize(drawer) {
@@ -2582,7 +2582,7 @@ async function loadDevice(refresh) {
     handle.addEventListener("dblclick", (event) => {
       event.preventDefault();
       applyDrawerWidth(DW_DEFAULT);
-      try { localStorage.removeItem(DW_KEY); } catch (err) { /* ignore */ }
+      try { localStorage.removeItem(DW_KEY); } catch { /* ignore */ }
     });
 
     // Keyboard: left/right nudge by 24 px, Home resets.
@@ -2599,7 +2599,7 @@ async function loadDevice(refresh) {
       } else if (event.key === "Home") {
         event.preventDefault();
         applyDrawerWidth(DW_DEFAULT);
-        try { localStorage.removeItem(DW_KEY); } catch (err) { /* ignore */ }
+        try { localStorage.removeItem(DW_KEY); } catch { /* ignore */ }
       }
     });
 
@@ -4317,7 +4317,7 @@ async function loadDevice(refresh) {
     traffic.querySelector("#modTrafficClear").addEventListener("click", async () => {
       try {
         await postJson("/api/modbus/traffic/clear", {});
-      } catch (err) {
+      } catch {
         /* nothing to clear */
       }
       refreshTraffic();
@@ -4361,7 +4361,7 @@ async function loadDevice(refresh) {
         '<table class="reg traffic"><thead><tr><th>Time</th><th>Unit</th><th>FC</th>' +
         "<th>Request</th><th>Response</th><th>ms</th></tr></thead>" +
         `<tbody>${rows}</tbody></table>`;
-    } catch (err) {
+    } catch {
       /* the panel simply stays as it was */
     }
   }
@@ -4491,7 +4491,7 @@ async function loadDevice(refresh) {
       if (data.connected && data.kind) m.mode = data.kind === "rtu" ? "rtu" : "tcp";
       m.sim = data.simulator || null;
       if (state.view === "modbus") renderModbusView();
-    } catch (err) {
+    } catch {
       /* service offline — leave the view as-is */
     }
   }
@@ -4833,7 +4833,7 @@ async function loadDevice(refresh) {
       m.ports = data.ports || [];
       if (!m.serial_port && m.ports.length) m.serial_port = m.ports[0].device;
       if (state.view === "modbus") renderModbusView();
-    } catch (err) {
+    } catch {
       /* ignore */
     }
   }
@@ -4844,7 +4844,7 @@ async function loadDevice(refresh) {
       const data = await api("/api/bbmd/status");
       state.bbmd = data;
       if (state.view === "network") renderNetworkView();
-    } catch (err) {
+    } catch {
       /* ignore */
     }
   }
@@ -5395,7 +5395,7 @@ async function loadDevice(refresh) {
     let saved = null;
     try {
       saved = JSON.parse(localStorage.getItem(SB_KEY) || "null");
-    } catch (err) {
+    } catch {
       saved = null;
     }
     const merged = {
@@ -5412,7 +5412,7 @@ async function loadDevice(refresh) {
   function saveUi() {
     try {
       localStorage.setItem(SB_KEY, JSON.stringify(uiState()));
-    } catch (err) {
+    } catch {
       /* private mode / quota -- layout just will not persist */
     }
   }
@@ -5524,9 +5524,9 @@ async function loadDevice(refresh) {
         const open = localStorage.getItem("bacpro.sbadv.v1");
         if (open === "1") adv.open = true;
         if (open === null && String(cfg("disc_networks") || "").trim()) adv.open = true;
-      } catch (err) { /* ignore */ }
+      } catch { /* ignore */ }
       adv.addEventListener("toggle", () => {
-        try { localStorage.setItem("bacpro.sbadv.v1", adv.open ? "1" : "0"); } catch (err) { /* ignore */ }
+        try { localStorage.setItem("bacpro.sbadv.v1", adv.open ? "1" : "0"); } catch { /* ignore */ }
       });
     }
 
@@ -5626,7 +5626,7 @@ async function loadDevice(refresh) {
     if (reset) {
       reset.addEventListener("click", () => {
         state.ui = null;
-        try { localStorage.removeItem(SB_KEY); } catch (err) { /* ignore */ }
+        try { localStorage.removeItem(SB_KEY); } catch { /* ignore */ }
         applySidebar();
         pop.hidden = true;
       });
@@ -5803,7 +5803,7 @@ async function loadDevice(refresh) {
       // port, and on a BMS host it is the normal state of affairs.
       renderPortBanner(data);
       if (state.view === "network") renderNetworkView();
-    } catch (err) {
+    } catch {
       setConnPill("bad", "Service offline");
     }
   }
@@ -5968,7 +5968,7 @@ async function loadDevice(refresh) {
             detail: "Restored from the device inventory",
           };
         }
-      } catch (err) { /* offline -- just show the empty state */ }
+      } catch { /* offline -- just show the empty state */ }
     }
     if (!device || !device.address) return false;
     if (!state.devices.some((d) => Number(d.instance) === instance)) state.devices.push(device);

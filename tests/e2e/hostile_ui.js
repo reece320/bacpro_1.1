@@ -29,7 +29,7 @@ const check = (id, ok, detail) =>
     } catch (err) {
       const toasts = await page.locator(".toast").allInnerTexts().catch(() => []);
       throw new Error(`Modbus connect did not complete in ${timeout} ms; app said: ` +
-        (toasts.join(" | ") || "nothing"));
+        (toasts.join(" | ") || "nothing") + ` (${err.message.split("\n")[0]})`);
     }
   }
 

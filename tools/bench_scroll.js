@@ -30,7 +30,7 @@ const [base, target, inst] = process.argv.slice(2);
       try {
         new PerformanceObserver((list) => { longTasks += list.getEntries().length; })
           .observe({ entryTypes: ["longtask"] });
-      } catch (e) { /* not supported */ }
+      } catch { /* not supported */ }
       const max = sc.scrollHeight - sc.clientHeight;
       let last = null;
       let y = 0;

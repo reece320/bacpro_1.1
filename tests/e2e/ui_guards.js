@@ -39,7 +39,7 @@ async function api(path, body) {
     } catch (err) {
       const toasts = await page.locator(".toast").allInnerTexts().catch(() => []);
       throw new Error(`Modbus connect did not complete in ${timeout} ms; app said: ` +
-        (toasts.join(" | ") || "nothing"));
+        (toasts.join(" | ") || "nothing") + ` (${err.message.split("\n")[0]})`);
     }
   }
 
@@ -79,7 +79,7 @@ async function api(path, body) {
     await page.fill("#cmdValue", "3.3");
     await page.click("#cmdWrite");
     let msg = "";
-    try { msg = await cardText("cmd"); } catch (e) { msg = ""; }
+    try { msg = await cardText("cmd"); } catch { msg = ""; }
     check("UI-01 confirm shown with write_confirm=false", msg.length > 0, msg || "no card");
     for (const [what, re] of [["device name", /AHU-1/], ["device instance", /1001/],
       ["address", /127\.0\.0\.1/], ["object", /AV\s*101|Analog Value 101/],
