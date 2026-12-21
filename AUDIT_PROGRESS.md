@@ -557,6 +557,102 @@ timing item. Collisions in the plain runs were between bacnet-stack nodes.
   binds the wildcard; Windows allows that more specific bind, so the test
   said "nothing holds the port" on Windows CI (run 50012799885).
 
+### Phase 7: swallowed errors, lint, docs, and fixes found on the way (18-21 Dec 2026)
+
+Every handler in the product code that drops an exception (Python) and
+every catch that never uses its error (JavaScript) was read; the list and
+the reason for each is docs/audit/EXCEPTS.md, kept honest by
+tests/test_excepts_documented.py. The ones that hid a failure:
+
+* `20ff736` a command log entry the disk refused (full disk, read-only
+  folder) was dropped from the file and the CSV with no word. It is kept,
+  exported, and the Command log says how many could not be saved.
+* `383bb16` settings the disk refused were reported as saved; now "applied
+  for this session only".
+* `a2d39e2` an unreadable settings.json was overwritten by the next save; it
+  is kept as settings.json.unreadable and bacpro says it is on the defaults.
+* `39458d3` an unreadable inventory.json was overwritten by an empty list;
+  it is kept as inventory.json.unreadable and logged.
+* `8fd8bb3` a Modbus entry the command log could not take is logged with
+  its full text.
+* `d22e280` **accuracy**: a priority array bacpro had not read (still
+  reading, or no answer) was drawn as 16 NULL slots, so a point another
+  system holds looked free, and the relinquish and write confirmations
+  said nothing. The slots now show as unknown, with the reason and a Retry,
+  and both confirmations say the array was not read.
+* `a2798a8` **accuracy**: a priority array that arrived after the operator
+  had opened another point was drawn on that point (its relinquish listed
+  the first point's P8 as "left in place"). Only the latest answer for the
+  point on screen is drawn.
+* `7eb8bde` the Settings view asked for the settings in a tight loop
+  (2156 requests in 3 s) while bacpro was not answering; it now says the
+  settings could not be read, with a Retry.
+* `6046d0c` the Command log said "No commands issued yet" when it could not
+  read the log; it now says the log could not be read.
+* `b4ad634` **accuracy**: an RTU sweep counted a unit that answered with a
+  garbled frame (bad CRC, cut short, another unit's frame) as silent, and
+  with nothing else heard the list said "nothing answered". Such a unit is
+  asked once more; a good second reply lists it (marked retried), a second
+  garbled reply lists it as garbled with a hint to check baud, parity and
+  wiring. A silent unit is still asked once, so a quiet line's sweep takes
+  no longer (the test checks that).
+* `5fb1281` **conformance**: Modbus RTU accepted 7 data bits (transport and
+  connect API), which drop the top bit of every byte of a frame. Only 8 is
+  accepted now, refused before the port opens. The UI never offered 7.
+
+Also:
+
+* `eaf6fa9` every Command log entry says what was done (settings, cache
+  clear, BBMD, MS/TP and Modbus connects, not only writes), with the
+  outcome the CSV gives it.
+* `5a3477e` a settings reset was logged twice (as "settings" and
+  "settings-reset").
+* `91bfc00` README: every API route documented, checked against the app's
+  routes by tests/test_api_reference.py.
+* `a81eb71` docs/audit/LICENSES.md: the repo has no LICENSE (not chosen for
+  you), and what the Windows build bundles, with each licence.
+* `fcea14c` test fix: the MS/TP interop test crashed on a folder while
+  collecting the logs of a failure (Linux CI run 50051559605), hiding the
+  real error.
+* `213fbf1`, `13d191d` lint: `flake8 --select F` (the pyflakes checks,
+  honouring the existing noqa marks) and ESLint are both clean. The ESLint
+  config is now in the repo (eslint.config.mjs) and lists the globals each
+  part may use.
+
+* `3364d89` EXCEPTS.md: the front end's catch blocks (the four fixed
+  above, and why the other 23 are safe).
+* `25c69b1` test fix: the 16 `pytest.importorskip` calls skipped instead of
+  failing under BACPRO_REQUIRE_ORACLES; they go through
+  testenv.pytest_importorskip, which fails when the run says the tool is
+  required (tests/test_testenv_importorskip.py).
+* `c2f3f42`, `d0588ce` clause citations: ten in product code and the
+  carried-in ones in twelve test files are marked "clause not verified"
+  (none was checked; the standards are not available here). Check names
+  are unchanged because CONFORMANCE.md and TEST_REPORT.md use them.
+  `4b4266f` corrects CONFORMANCE MB-15 for the data bits fix.
+* `9b69b27` dead code: the FC 43 exception branch in the Modbus TCP probe
+  could not run (the parser refuses an exception PDU first). Removed; a
+  socket-stub test pins the behaviour it did not change (an FC 43
+  exception alone is not presence, because gateways answer it for every
+  unit id).
+* `94b09c1` README is a user guide (1739 to 1015 lines); the notes for
+  1.2.3 to 1.9.0 move word for word to docs/HISTORY.md. Adds the Command
+  log section, the enforced safety rules with the exact relinquish rule,
+  the unread priority array, the UDP port setting, the RTU sweep, the
+  current MS/TP settings, troubleshooting, and the missing LICENSE.
+* `e58c349` SITE_TEST.md: read-only steps first (15), then writes only to
+  a spare point the user names in writing before the visit.
+* `f58e679`, `42e7583` CHANGELOG.md for 1.10.
+
+CI on 7b7d47d: Windows passed; Linux had 1 failure of 1157, the MS/TP
+interop test at 9600 baud, whose real error was hidden by the test bug
+fixed in fcea14c.
+
+Full run on f58e679 (21 Dec, isolated, oracles and e2e required, nothing
+else running): EXIT 0. All 16 legacy scripts passed (test_rs485_pty
+64/64, test_discovery 177, test_browser 48) and pytest 1235 passed, none
+skipped.
+
 ## Findings not yet fixed
 
 * Every attempt of a read walks the source ladder: one datagram per source
@@ -573,8 +669,6 @@ timing item. Collisions in the plain runs were between bacnet-stack nodes.
 * test_adapters prints a bare SKIP on Windows (platform), not through
   testenv.skip(required=False).
 * resetSettings uses a native window.confirm (Phase 5).
-* Clause citations in code to verify or mark: "135 12.11.1 / 15.5.1.1.1",
-  "J.5.2.1".
 
 * Modbus TCP scan keeps only the first FC43 chunk when the slave sets More
   Follows (read_device_identification itself follows it). Accuracy gap, not
@@ -582,30 +676,21 @@ timing item. Collisions in the plain runs were between bacnet-stack nodes.
 * Modbus sweep: main opens 20 connections and sends 72 requests where
   safety-review expects 2 and 18. Redesign planned (few persistent lanes,
   pace-driven width, pipelined burst only for native TCP).
-* Pre-existing lint (Phase 7): client.py unused `os`, errors re-exports,
-  server.py unused `started`, test_points lines 10/499, test_robustness
-  unused `struct`, constants.py re-exports; 24 ESLint unused-var warnings.
 * test_points takes 24.9 s, was 15.4 s: check that the new tests account
   for all of it (Phase 4 baseline).
 * Tests that call /api/status on Windows add a real firewall rule for the
   test machine's python.exe.
 * A context-tagged primitive inside a constructed value comes back as raw
   octets (its type is not known without the property's definition).
-* An exception reply to FC 43 is never taken as presence (the identity
-  branch's ModbusException handler is dead code); keep the behaviour,
-  remove the dead branch in Phase 7.
 * BacnetClient(port=0) records port 0 for its receiver in `socks` and
   `local_ports` (the bound port is right); only tests use port 0.
 * bacpypes3 on Windows uses the Proactor loop (WSASendTo), which the socket
   guard cannot see. Its sockets are bound to loopback in the tests, so the
   risk is low; noted for SITE_TEST / CI.
 
-* Clause citations carried in from the branches are not verified: J.5.2.3,
-  20.1.2.x, 20.1.6 (test_mstp_rpm_reject, probably wrong), "Annex G" CRC
-  vectors (bacnet-stack test/bacnet/datalink/crc attributes them to
-  "Annex G 2.0"). Sweep in Phase 2; mark "clause not verified".
-* pyflakes: server.py unused `started`; the `serial` availability import;
-  simulator.py ANALOG_TYPES unused.
+* test_mstp_rpm_reject cites 135 clause 20.1.6 for the reject frame; that
+  number is probably wrong (marked "clause not verified" in d0588ce, like
+  every other citation that was not checked).
 * README "how a read finds its route" (the ladder) says "direct on 47808";
   with a port set in Settings that rung uses the set port. Phase 7 rewrite.
 * TEST_REPORT.md still records BN-07 as a fixed port: it is the v1.9
@@ -622,7 +707,24 @@ timing item. Collisions in the plain runs were between bacnet-stack nodes.
   "unconfirmed" outcome would be more exact (Phase 5 proposal).
 * tests/test_interop_mstp_stack.py at 9600 baud failed once while three
   heavy runs shared the machine (soak, a full suite, the MS/TP suites); it
-  passed 5 times alone. Watch for it; capture the detail if it recurs.
+  passed 5 times alone. It failed again on Linux CI (run 50051559605),
+  where a test bug hid the real error (fixed in fcea14c). Still open:
+  capture the detail when it recurs.
+* README links two images that are not on this branch:
+  docs/screenshot-summary.png (top of the README) and
+  docs/screenshot-obscure.png (1.7.1 notes, now docs/HISTORY.md). They are
+  on the friendly-bohr and vigilant branches (248c89b, 4d66549), whose
+  README text was ported in 3a, but they show those branches' interface,
+  so they were not copied. Take new ones with the Phase 5 screenshots.
+* The Modbus RTU sweep asks a silent unit once (a retry doubled a quiet
+  247-unit sweep). With the 0.2 s probe window test_rs485_pty uses, a busy
+  machine missed unit 1's reply once in a full run (21 Dec, while browser
+  tests ran alongside): the sweep reported it silent. It passed 3 of 3
+  alone. A garbled reply is now asked twice (b4ad634), but a reply that
+  never arrives still counts as silent after one ask. README and
+  SITE_TEST (A12) say to sweep twice before deciding a unit is not there.
+  A second pass over silent units would double a quiet sweep: left as is
+  unless you want it.
 
 ## In progress
 
@@ -637,7 +739,9 @@ timing item. Collisions in the plain runs were between bacnet-stack nodes.
 * Phase 4: the full matrix ran (docs/audit/BENCH.md). Fixed: the RPM probe
   reads the object count (bf55455); bench.py times load and write the way
   the console does them (2149768). The 4-hour soak (tools/soak.py) started
-  07:34 UTC; its verdict goes here when it ends.
+  17 Dec 07:34 UTC was killed when the cloud container was restarted, and
+  wrote no result. It has to run again, start to finish, while the
+  container stays up.
 * Section 5 Modbus types are done: BADC/DCBA, 64-bit types, scaling, bit
   extraction, and a write confirmation showing the registers
   (ad726ee..ae6f198).
@@ -646,6 +750,10 @@ timing item. Collisions in the plain runs were between bacnet-stack nodes.
 * Phase 6 is under way: the safety, security and robustness findings above
   are fixed (2ae7874..77247e6). Still open: the Windows firewall test rule,
   SO_EXCLUSIVEADDRUSE, named skips, exe and installer smoke test.
+* Phase 7 is nearly done: swallowed errors, lint, dead code, README as a
+  user guide, CHANGELOG, clause citations and SITE_TEST.md are done
+  (above). Still open: README screenshots (with Phase 5), then the release
+  gate (check_release.py, the reviewer, AUDIT_REPORT.md).
 
 ## Next
 
@@ -655,9 +763,6 @@ timing item. Collisions in the plain runs were between bacnet-stack nodes.
   the test; Modbus gateway exceptions 10/11 against pymodbus.
 * Phase 4 after the soak: rerun the full matrix on base and head with the
   updated bench.py (quiet machine) and refresh BENCH.md.
-* tests that use `pytest.importorskip` for bacpypes3/pymodbus skip instead
-  of failing under BACPRO_REQUIRE_ORACLES; route them through
-  testenv.pytest_skip (Phase 6).
 * Windows CI shows "2 skipped" in pytest and test_rs485_pty "0 passed"
   (pty-only legacy script); test_adapters 81 vs 85 and test_scale 19 vs 20 on Linux. Name each skip
   and decide (Phase 6).
@@ -667,16 +772,17 @@ timing item. Collisions in the plain runs were between bacnet-stack nodes.
   receive-buffer check prints a bare SKIP when the OS caps SO_RCVBUF.
   Make both explicit (a reported skip with a reason) so check_release can
   count them (Phase 7).
-* README claims "encoding follows clause 20", "Annex G", "clause 9": mark
-  or remove unverified clause numbers (Phase 7 README rewrite).
-* Modbus RTU allows 7 data bits, which cannot carry RTU frames (the CRC
-  rejects the result); consider refusing it (Phase 6).
 
 ## Decisions
 
 * Work happens in a network namespace; see top.
-* Relinquish: never release a slot bacpro did not write. This overrides
-  main's D-01 expectation (release every slot), because safety ranks first.
+* Relinquish releases the slot the operator chose and confirmed and, with
+  "relinquish all", only the lower slots bacpro itself wrote this session:
+  never another system's command at any other slot, never a higher slot,
+  never NULL to all 16. This overrides main's D-01 expectation (release
+  every slot), because safety ranks first. (Wording made exact on 21 Dec:
+  it used to read "never release a slot bacpro did not write", which the
+  chosen slot is not held to.)
 * Request limits live in the BACnet client (every caller passes through
   `_transact`), not in server.py as safety-review had them. Router limit is
   vigilant's 2 (an ALC router has two buffers), not safety-review's 4.
