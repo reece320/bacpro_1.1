@@ -59,8 +59,12 @@ class PymodbusServer:
     """A pymodbus Modbus/TCP server, or RTU server on *serial_port*."""
 
     def __init__(self, devices: dict, identity: dict | None = None,
-                 serial_port: str | None = None, baudrate: int = 19200):
+                 serial_port: str | None = None, baudrate: int = 19200,
+                 **server_options):
+        """*server_options* go to pymodbus' server as they are, such as its
+        ``trace_pdu`` and ``trace_packet`` hooks."""
         self.context = _context(devices)
+        self._options = server_options
         self.port = free_port(__import__("socket").SOCK_STREAM)
         self._identity = _identity(identity)
         self._serial_port = serial_port
@@ -77,10 +81,12 @@ class PymodbusServer:
         if self._serial_port:
             self.server = ModbusSerialServer(self.context, identity=self._identity,
                                              port=self._serial_port,
-                                             baudrate=self._baudrate, timeout=0.5)
+                                             baudrate=self._baudrate, timeout=0.5,
+                                             **self._options)
         else:
             self.server = ModbusTcpServer(self.context, identity=self._identity,
-                                          address=("127.0.0.1", self.port))
+                                          address=("127.0.0.1", self.port),
+                                          **self._options)
         await self.server.serve_forever(background=True)
         await asyncio.sleep(0.1)
 
