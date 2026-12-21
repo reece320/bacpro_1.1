@@ -1317,6 +1317,24 @@ def _dev_key(address, device=None) -> str:
         return base
 
 
+def _round_trip(kind: str, started: float) -> float:
+    """What the read that just ended took on the wire, for the adaptive timeout.
+
+    Over IP that is the client's send-to-reply time for the request that was
+    answered (BacnetClient.last_round_trip).  Timed around the call it also
+    held the wait for an in-flight slot and the wait for any lost datagram,
+    so each loss raised the timeout and the next loss cost more: a
+    3,000-point load at 40 ms with 2 % loss took 5.6 s, one lost reply
+    waiting 3.3 s (tests/test_rtt_learning.py).  Over MS/TP the call's own
+    time is kept, as before.
+    """
+    if kind == "ip":
+        measured = ip_client.last_round_trip()
+        if measured is not None:
+            return measured
+    return time.time() - started
+
+
 def link_rpm(address, specs, timeout=4.0, device=None):
     kind, addr = resolve_address(address)
     if kind == "mstp":
@@ -1431,7 +1449,7 @@ def read_many(address, specs, timeout=None, device=None,
                 # Batch reads are most of the traffic, so they are what the
                 # adaptive timeout has to learn from.  They used not to be
                 # recorded at all, which left every device on the 1.5 s default.
-                inv.record_rtt(key, time.time() - started)
+                inv.record_rtt(key, _round_trip(resolve_address(address)[0], started))
                 break
             except BacnetTimeout:
                 timed_out += 1
@@ -1562,7 +1580,7 @@ def _after_silent_rpm(address, specs, key, device, timeout, remaining):
             ip_client.read_property(addr, obj_type, obj_instance, pid,
                                     array_index=index, timeout=wait,
                                     retries=0, device=device)
-        inv.record_rtt(key, time.time() - started)
+        inv.record_rtt(key, _round_trip(kind, started))
     except BacnetTimeout:
         return "silent"
     except Exception as exc:  # noqa: BLE001 - an Error PDU still means "alive"
@@ -1778,7 +1796,7 @@ def safe_read(address, obj_type, instance, prop, index=None, timeout=None,
             value = ip_client.read_property(addr, obj_type, instance, prop,
                                             array_index=index, timeout=timeout,
                                             retries=retries, device=device)
-        inv.record_rtt(key, time.time() - started)
+        inv.record_rtt(key, _round_trip(kind, started))
         _heard(key)
         return value
     except BacnetTimeout:

@@ -517,6 +517,9 @@ class BacnetClient:
 
         self._pending: dict[int, dict] = {}
         self._pending_lock = threading.Lock()
+        # This thread's last answered request: send to reply, in seconds
+        # (last_round_trip).
+        self._round_trip = threading.local()
         self._iams: list[dict] = []
         self._iam_lock = threading.Lock()
         self._who_is_lock = threading.Lock()
@@ -1883,6 +1886,7 @@ class BacnetClient:
         segmented replies are reassembled by service choice.)
         """
         last_error: Optional[Exception] = None
+        self._round_trip.seconds = None
         plan, pinned = self._send_plan(address, device)
         if not plan:
             plan = [(self.sock, tuple(address), {})]
@@ -2015,8 +2019,9 @@ class BacnetClient:
                     winner = settled()       # landed while we were deciding
                 if winner is not None:
                     _invoke, slot, (sock, dest, kwargs), strategy, started = winner
-                    self._record_attempt(address, strategy, True,
-                                         (time.time() - started) * 1000)
+                    took = time.time() - started
+                    self._round_trip.seconds = took
+                    self._record_attempt(address, strategy, True, took * 1000)
                     # The device answered on this rung, so it is reachable
                     # this way whatever it said.
                     self._pin_route(address, sock, dest, kwargs, device,
@@ -2041,6 +2046,17 @@ class BacnetClient:
                     self._pending.pop(invoke, None)
 
         raise last_error or BacnetTimeout(f"{label} timed out")
+
+    def last_round_trip(self) -> Optional[float]:
+        """Send-to-reply time, in seconds, of the request this thread last had
+        answered (an Error-PDU is an answer).
+
+        It leaves out what came before that request went out: the wait for an
+        in-flight slot, and the wait for an earlier attempt whose datagram was
+        lost.  None until a request on this thread is answered, and again from
+        the start of each transaction until its answer.
+        """
+        return getattr(self._round_trip, "seconds", None)
 
     @staticmethod
     def _wait_reply(event: threading.Event, slots: list, wait: float,
