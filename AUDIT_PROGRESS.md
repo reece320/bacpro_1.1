@@ -752,6 +752,21 @@ skipped.
   bacpro does. Three deliberate breaks (late renewal, origin dropped, relayed
   device addressed at the BBMD) each fail a test. 9 rows are still Not
   tested.
+* `e5c9dbb` NPDU-5 raised to Pass through a real bacpypes3 router (IP
+  network 1 to virtual networks 100 and 200) with bacpypes3 devices behind
+  it. Two devices answer bacpro's invoke ID first (wrong MAC, wrong
+  network); bacpro waits for the one asked. Three deliberate breaks each
+  fail a test.
+* `14de508` APDU-4 raised to Pass: a relay swaps two segments of a
+  bacpypes3 device's segmented Object_List; bacpro's negative ACK names
+  the last segment in order and bacpypes3 resends; with a proposed window
+  of 4 bacpro ACKs at 0, 4 and the last. Found: after a reordered window
+  each later window draws a negative ACK and is sent twice, as bacpypes3's
+  own client also does; recorded, not changed. 7 rows are still Not
+  tested: BIP-7 (needs a broadcast domain), MSTP-8, MSTP-9 and MSTP-11
+  (bacnet-stack cannot be made to send those frames; CI's bacnet-stack
+  source could certify MSTP-8's CRCs, a small gain), MB-18 (no
+  independent party), R24-1 and R24-3 (the standard's text).
 * `06a7ec7` Accuracy, found while writing BIP-6: a failed read on a
   BBMD-relayed device said "Replies must go back through the BBMD", but
   since D-20 requests go to the device's own address. The message now names
