@@ -205,6 +205,20 @@ def rig_main(spec: dict) -> None:
     sys.path.insert(0, HERE)
     from bacnet.simulator import BacnetSimulator
 
+    class ImpairedSimulator(BacnetSimulator):
+        """Puts the socket behind its LossySock inside the simulator's own
+        thread, before the loop takes it.  Swapping ``sock`` after start()
+        ends the loop: it keeps its own socket and stops when ``sock`` is
+        replaced (7e5de89), so the rig measured a simulator that had stopped
+        reading (tests/test_bench_rig.py)."""
+
+        wrap = None
+
+        def _loop(self):
+            if self.wrap is not None:
+                self.sock = self.wrap(self.sock)
+            super()._loop()
+
     latency = spec.get("latency_ms", 0) / 1000.0
     loss = spec.get("loss_pct", 0) / 100.0
     kind = spec["kind"]
@@ -214,7 +228,14 @@ def rig_main(spec: dict) -> None:
         count = spec.get("count", 1)
         large = spec.get("large_points", 0)
         for i in range(count):
-            sim = BacnetSimulator(port=0, large_points=large, latency=latency)
+            sim = ImpairedSimulator(port=0, large_points=large, latency=latency)
+
+            def wrap(raw, i=i):
+                lossy = LossySock(raw, loss, seed=1000 + i, latency=latency)
+                socks.append(lossy)
+                return lossy
+
+            sim.wrap = wrap
             if spec.get("single"):
                 # One controller per simulator, its own instance (scan runs).
                 dev = dict(sim.devices[1001])
@@ -224,11 +245,7 @@ def rig_main(spec: dict) -> None:
             sim.start()
             sims.append(sim)
         time.sleep(0.3)
-        for i, sim in enumerate(sims):
-            lossy = LossySock(sim.sock, loss, seed=1000 + i, latency=latency)
-            sim.sock = lossy
-            socks.append(lossy)
-        out["ports"] = [sim.sock.getsockname()[1] for sim in sims]
+        out["ports"] = [sim.port for sim in sims]
     elif kind == "modbus":
         from modbus.slave import ModbusTcpSlave
         probe = socket.socket()
