@@ -173,7 +173,10 @@ def _crc_data_step(data: int, crc: int) -> int:
             ^ (low >> 4) ^ (low & 0x0F) ^ ((low & 0x0F) << 7)) & 0xFFFF
 
 
-_HEADER_TABLE = [[_crc_header_step(d, c) for d in range(256)] for c in range(256)]
+# A step depends only on (crc ^ data), so one entry per octet value is the
+# whole table.  (A 256 x 256 table took 65,536 steps, about 30 ms, at every
+# start; tests/test_mstp_crc_table.py checks every pair against the step.)
+_HEADER_TABLE = [_crc_header_step(i, 0) for i in range(256)]
 
 
 def crc_header(data: bytes) -> int:
@@ -181,7 +184,7 @@ def crc_header(data: bytes) -> int:
     crc = 0xFF
     table = _HEADER_TABLE
     for byte in data:
-        crc = table[crc][byte]
+        crc = table[crc ^ byte]
     return crc ^ 0xFF
 
 
