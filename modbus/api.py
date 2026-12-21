@@ -495,12 +495,18 @@ def register(app, audit=None):
         except mc.LinkLostError as exc:
             return jsonify({"error": str(exc)}), 502
         online = [r for r in results if r.get("online")]
+        # Answered, but with a frame that failed its check twice: there, yet
+        # not heard.  Counting these as silent told the technician nothing
+        # answered.
+        garbled = [r for r in results
+                   if not r.get("online") and r.get("status") == "garbled"]
         return jsonify({
             "start": start,
             "end": end,
             "scanned": len(results),
             "online": online,
-            "offline_count": len(results) - len(online),
+            "garbled": garbled,
+            "offline_count": len(results) - len(online) - len(garbled),
             "elapsed": round(time.time() - started, 2),
         })
 

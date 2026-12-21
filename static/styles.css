@@ -776,6 +776,7 @@ table.points tbody tr.vspacer td { padding: 0 !important; border: 0 !important; 
 }
 .mod-flag.busy { background: #fdf3e2; color: #8a5a12; }
 .mod-flag.gateway-fault { background: #f3e8fd; color: #6b2fa0; }
+.scan-item.garbled .dot { background: #c98a12; }
 .scan-chip.mute { background: #eef1f4; color: #6b7a88; }
 .scan-chip.mute b { color: #55636f; }
 

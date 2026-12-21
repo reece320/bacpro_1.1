@@ -4389,15 +4389,33 @@ async function loadDevice(refresh) {
       return;
     }
     const { online, offline_count, elapsed, scanned } = m.scan;
-    if (!online.length) {
+    // Units that answered with a frame that failed its check twice: there,
+    // but not heard.  They are not "silent" and not "nothing answered".
+    const garbled = Array.isArray(m.scan.garbled) ? m.scan.garbled : [];
+    if (!online.length && !garbled.length) {
       list.innerHTML =
         `<div class="mod-empty">Scanned ${esc(scanned)} unit IDs in ${esc(elapsed)} s — nothing answered.</div>`;
       return;
     }
     const identified = online.filter((i) => i.identification).length;
+    const garbledRows = garbled
+      .map((item) => {
+        const text =
+          `reply garbled twice (${item.error || "bad frame"}): ` +
+          "check the baud rate, parity and wiring";
+        return (
+          `<div class="scan-item garbled" title="${esc(text)}"><i class="dot"></i>` +
+          `<span class="unit">#${esc(item.unit)}</span>` +
+          `<span class="scan-name">${esc(text)}<span class="mod-flag garbled">garbled</span></span>` +
+          `<span class="meta">${esc(item.ms)} ms</span></div>`
+        );
+      })
+      .join("");
     list.innerHTML =
       `<div class="mod-note" style="margin:0 0 6px">${online.length} online \u00b7 ` +
-      `${identified} identified \u00b7 ${offline_count} silent \u00b7 ${esc(elapsed)} s</div>` +
+      `${identified} identified \u00b7 ` +
+      (garbled.length ? `${garbled.length} garbled \u00b7 ` : "") +
+      `${esc(offline_count)} silent \u00b7 ${esc(elapsed)} s</div>` +
       online
         .map((item) => {
           const id = item.identification || {};
@@ -4420,7 +4438,8 @@ async function loadDevice(refresh) {
             `<span class="meta">${esc(item.ms)} ms</span></div>`
           );
         })
-        .join("");
+        .join("") +
+      garbledRows;
   }
 
   function renderModRegisters() {
@@ -4773,7 +4792,13 @@ async function loadDevice(refresh) {
         timeout: 0.3,
       });
       m.scan = data;
-      toast(`${data.online.length} unit(s) online of ${data.scanned} probed`, "info");
+      const garbledCount = Array.isArray(data.garbled) ? data.garbled.length : 0;
+      toast(
+        `${data.online.length} unit(s) online` +
+          (garbledCount ? `, ${garbledCount} with garbled replies,` : "") +
+          ` of ${data.scanned} probed`,
+        garbledCount ? "warn" : "info",
+      );
     } catch (err) {
       toast(err.message, "error");
     } finally {

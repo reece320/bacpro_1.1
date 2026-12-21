@@ -417,7 +417,9 @@ class RtuTransport(ModbusTransport):
         # The read deadline below allows for the time on the wire instead.
         reply = self._receive(bytes(adu), timeout)
         if len(reply) < 3:
-            raise mc.ModbusError("timed out waiting for the slave")
+            error = mc.ModbusError("timed out waiting for the slave")
+            error.heard = len(reply)
+            raise error
         return reply
 
     def _silence_gap(self) -> float:
@@ -593,9 +595,13 @@ class ModbusMaster:
             adu = mc.build_rtu(unit, pdu)
 
         last_error: Exception | None = None
+        # Octets that came back but did not make a reply for this request: a
+        # garbled frame says something is there, silence says nothing is.
+        heard = 0
         attempts = (self.retries if retries is None else max(0, int(retries))) + 1
         for _attempt in range(attempts):
             started = time.perf_counter()
+            raw = b""
             try:
                 with self._exchange_lock:
                     if timeout is None:
@@ -623,10 +629,12 @@ class ModbusMaster:
                 raise
             except Exception as exc:  # noqa: BLE001
                 last_error = exc
+                heard = max(heard, len(raw) if raw else int(getattr(exc, "heard", 0) or 0))
                 time.sleep(0.05)
         message = str(last_error) if last_error else "no response"
         self._record(adu, b"", unit, pdu, started, message)
         error = mc.ModbusError(message)
+        error.heard = heard
         if getattr(last_error, "sent", True) is False:
             error.sent = False
         raise error from last_error
@@ -827,6 +835,10 @@ class ModbusMaster:
             return True, "busy"
         return True, "exception"
 
+    # Fewer octets than a unit id, a function code and one more byte can be
+    # the transceiver turning round on an unbiased line, not a reply.
+    GARBLED_MIN_OCTETS = 3
+
     def probe_unit(self, unit: int, timeout: float = 0.4, probe=None) -> dict:
         """Identify one unit id with a single round trip where possible."""
         started = time.perf_counter()
@@ -917,20 +929,31 @@ class ModbusMaster:
             return result
 
         # Serial: one request at a time, because the bus is shared.  The
-        # probe's own timeout applies and an absent unit is asked once: with
+        # probe's own timeout applies and a silent unit is asked once: with
         # the connection's 2 s timeout and a retry, a 247-unit sweep of a
-        # quiet line took 17 minutes.
+        # quiet line took 17 minutes.  A unit whose reply came back garbled
+        # (bad CRC, cut short, another unit's frame) is there but unheard:
+        # it is asked once more, and if it garbles again it is reported as
+        # garbled rather than counted silent.
         function, address, count = probe or self.DEFAULT_PROBE
-        try:
-            values = self.read(function, address, count, unit=unit,
-                               timeout=timeout, retries=0)
-            result.update(online=True, response="data", status="online", values=values)
-        except mc.ModbusException as exc:
-            online, status = self._exception_status(exc.code)
-            result.update(online=online, response="exception", status=status,
-                          code=exc.code, error=str(exc))
-        except Exception as exc:  # noqa: BLE001
-            result["error"] = str(exc)
+        for attempt in (1, 2):
+            try:
+                values = self.read(function, address, count, unit=unit,
+                                   timeout=timeout, retries=0)
+                result.update(online=True, response="data", status="online",
+                              values=values, error=None)
+            except mc.ModbusException as exc:
+                online, status = self._exception_status(exc.code)
+                result.update(online=online, response="exception", status=status,
+                              code=exc.code, error=str(exc))
+            except Exception as exc:  # noqa: BLE001
+                result["error"] = str(exc)
+                if int(getattr(exc, "heard", 0) or 0) >= self.GARBLED_MIN_OCTETS:
+                    if attempt == 1:
+                        result["retried"] = True
+                        continue
+                    result.update(response="garbled", status="garbled")
+            break
         if result["online"]:
             try:
                 ident = self.read_device_identification(unit, timeout=timeout)
