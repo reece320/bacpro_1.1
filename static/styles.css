@@ -6,7 +6,7 @@
   --navy-600: #1b3a55;
   --ink: #16212c;
   --ink-2: #425466;
-  --ink-3: #6b7d8f;
+  --ink-3: #5a6b7d;   /* 4.7:1 or better on every panel background (WCAG AA) */
   --line: #dbe3ea;
   --line-2: #eef2f6;
   --bg: #f2f5f8;
@@ -110,7 +110,7 @@ button { cursor: pointer; }
   font-size: 9px; border-radius: 999px; padding: 1px 5px; font-weight: 700;
 }
 .rail-spacer { flex: 1; }
-.rail-foot { text-align: center; color: #4d6b83; font-size: 9.5px; padding-bottom: 4px; }
+.rail-foot { text-align: center; color: #8aa4ba; font-size: 9.5px; padding-bottom: 4px; }
 
 /* --------------------------------------------------------------- sidebar */
 .sidebar {
@@ -243,7 +243,7 @@ button { cursor: pointer; }
 .online-dot { width: 6px; height: 6px; border-radius: 50%; background: var(--green); }
 .sidebar-foot {
   border-top: 1px solid var(--line); padding: 9px 14px; font-size: 9.5px;
-  color: #7b8d9d; line-height: 1.55; background: #f7f9fb;
+  color: var(--ink-3); line-height: 1.55; background: #f7f9fb;
 }
 
 /* ------------------------------------------------------------------ main */
@@ -265,8 +265,15 @@ button { cursor: pointer; }
 
 .breadcrumb { font-size: 11.5px; color: var(--ink-3); margin-bottom: 8px; display: flex; gap: 6px; align-items: center; }
 .breadcrumb b { color: var(--ink-2); font-weight: 600; }
-.device-header { display: flex; align-items: flex-start; gap: 12px; margin-bottom: 14px; }
-.device-title { display: flex; flex-direction: column; gap: 6px; min-width: 0; }
+.device-header { display: flex; align-items: center; gap: 12px; margin-bottom: 10px; }
+/* Title and its chips on one line; chips that do not fit are cut with an
+   ellipsis (each carries its full text as a tooltip) instead of wrapping. */
+.device-title { display: flex; flex-direction: row; align-items: center; gap: 10px; min-width: 0; flex: 1 1 auto; }
+.device-title h1 { white-space: nowrap; }
+.device-title .chips { flex-wrap: nowrap; overflow: hidden; min-width: 0; }
+.device-title .chip { white-space: nowrap; overflow: hidden; text-overflow: ellipsis; flex: 0 1 auto; min-width: 2.5em; }
+/* The device instance and its address are never cut: vendor, model and status give way. */
+.device-title .chip.mono { flex: 0 0 auto; }
 .device-title h1 { margin: 0; font-size: 22px; letter-spacing: -.2px; font-weight: 700; }
 .chips { display: flex; flex-wrap: wrap; gap: 6px; align-items: center; }
 .chip {
@@ -279,16 +286,21 @@ button { cursor: pointer; }
 .chip.mono { font-family: var(--mono); font-weight: 500; }
 .header-actions { margin-left: auto; display: flex; gap: 6px; }
 
-.stats { display: grid; grid-template-columns: repeat(4, 1fr); gap: 10px; margin-bottom: 16px; }
+/* One summary strip (the four counts) instead of four tall cards. */
+.stats {
+  display: flex; flex-wrap: wrap; margin-bottom: 10px; background: var(--card);
+  border: 1px solid var(--line); border-radius: var(--radius); box-shadow: var(--shadow);
+  overflow: hidden;
+}
 .stat {
-  background: var(--card); border: 1px solid var(--line); border-radius: var(--radius);
-  padding: 10px 12px 9px; border-left: 3px solid #b9c7d3; box-shadow: var(--shadow);
+  display: flex; align-items: baseline; gap: 8px; padding: 6px 16px 6px 12px;
+  border-left: 3px solid #b9c7d3; border-right: 1px solid var(--line);
 }
 .stat.alarm { border-left-color: var(--red); }
 .stat.fault { border-left-color: var(--amber); }
 .stat.override { border-left-color: var(--blue); }
 .stat .label { font-size: 9.5px; letter-spacing: 1.1px; text-transform: uppercase; color: var(--ink-3); font-weight: 700; }
-.stat .value { font-size: 26px; font-weight: 700; line-height: 1.15; margin-top: 2px; font-variant-numeric: tabular-nums; }
+.stat .value { font-size: 17px; font-weight: 700; line-height: 1.2; font-variant-numeric: tabular-nums; }
 .stat.alarm .value { color: var(--red); }
 .stat.fault .value { color: var(--amber); }
 
@@ -315,16 +327,16 @@ button { cursor: pointer; }
   font-family: var(--font); outline: none; max-width: 150px; cursor: pointer;
 }
 .bar-select:focus { border-color: var(--blue); }
-.search-box { position: relative; margin-left: auto; }
+.search-box { position: relative; margin-left: auto; flex: 1 1 130px; min-width: 130px; max-width: 240px; }
 .search-box .ico { position: absolute; left: 7px; top: 7px; color: var(--ink-3); width: 14px; height: 14px; }
 .search-box input {
   border: 1px solid var(--line); border-radius: 5px; padding: 6px 8px 6px 26px;
-  width: 210px; background: #fff; outline: none;
+  width: 100%; background: #fff; outline: none;
 }
 .search-box input:focus { border-color: var(--blue); }
 .live-pill {
   display: inline-flex; align-items: center; gap: 5px; font-size: 10px; font-weight: 700;
-  letter-spacing: .8px; color: var(--green); background: #e8f6ee; border-radius: 999px;
+  letter-spacing: .8px; color: #146c3c; background: #e8f6ee; border-radius: 999px;
   padding: 3px 8px; border: 1px solid #cbe9d8;
 }
 .live-pill i { width: 6px; height: 6px; border-radius: 50%; background: var(--green); animation: pulse 2s infinite; }
@@ -350,10 +362,10 @@ table.points tbody tr:last-child td { border-bottom: 0; }
   padding: 2px 6px; border-radius: 4px; color: #fff; min-width: 34px; text-align: center;
 }
 .obj-0 { background: #1a6fb5; } .obj-1 { background: #6b4fbb; } .obj-2 { background: #0f7f7a; }
-.obj-3 { background: #b07d00; } .obj-4 { background: #c25a12; } .obj-5 { background: #b0306f; }
+.obj-3 { background: #8f6600; } .obj-4 { background: #b04f10; } .obj-5 { background: #b0306f; }
 .obj-13 { background: #4a6572; } .obj-14 { background: #4a6572; } .obj-19 { background: #b0306f; }
 .obj-45 { background: #4b6b1d; } .obj-46 { background: #0b6a8a; } .obj-48 { background: #7a5a12; }
-.obj-other { background: #6b7d8f; }
+.obj-other { background: #5a6b7d; }   /* 5.5:1 with white text (was 4.2:1) */
 .inst { font-family: var(--mono); font-size: 11px; color: var(--ink-3); }
 .point-name { font-weight: 600; display: flex; align-items: center; gap: 6px; min-width: 0; }
 .point-name > span { overflow: hidden; text-overflow: ellipsis; white-space: nowrap; }
@@ -426,6 +438,7 @@ table.points thead th.sorted .sort-arrow { opacity: 1; }
   text-transform: uppercase; color: var(--ink-3); border-bottom: 1px solid var(--line-2);
   background: #fbfcfd; border-radius: var(--radius) var(--radius) 0 0;
 }
+.info-list { margin: 0; }
 .info-row { display: flex; justify-content: space-between; gap: 12px; padding: 7px 12px; border-bottom: 1px solid var(--line-2); font-size: 12px; }
 .info-row:last-child { border-bottom: 0; }
 .info-row dt { color: var(--ink-3); margin: 0; }
@@ -703,7 +716,7 @@ table.reg.traffic td.err { color: var(--red-dark); font-weight: 600; font-family
 .log-toggle {
   display: flex; align-items: center; gap: 6px; width: 100%;
   margin: 0; padding: 5px 8px; border: 0; border-radius: 6px;
-  background: transparent; color: #6b7c8c; font-size: 10.5px; cursor: pointer;
+  background: transparent; color: var(--ink-3); font-size: 10.5px; cursor: pointer;
   font-family: inherit; text-align: left;
 }
 .log-toggle:hover { background: #eef3f7; color: #2c3a47; }
@@ -749,7 +762,7 @@ table.reg.traffic td.err { color: var(--red-dark); font-weight: 600; font-family
   background: #fdecea; color: #a11a12; vertical-align: 1px;
 }
 .device-card .device-flag.probing { background: #fdf3e2; color: #8a5a12; }
-.device-card .device-flag.silent { background: #eef1f4; color: #6b7a88; }
+.device-card .device-flag.silent { background: #eef1f4; color: var(--ink-3); }
 
 /* Virtualised point table: the scroller owns the scrollbar, the footer stays
    pinned, and every row is exactly ROW_H tall so offsets are pure arithmetic. */
@@ -777,7 +790,7 @@ table.points tbody tr.vspacer td { padding: 0 !important; border: 0 !important; 
 .mod-flag.busy { background: #fdf3e2; color: #8a5a12; }
 .mod-flag.gateway-fault { background: #f3e8fd; color: #6b2fa0; }
 .scan-item.garbled .dot { background: #c98a12; }
-.scan-chip.mute { background: #eef1f4; color: #6b7a88; }
+.scan-chip.mute { background: #eef1f4; color: var(--ink-3); }
 .scan-chip.mute b { color: #55636f; }
 
 /* --- Diagnose a device that answers Who-Is but not ReadProperty ---------- */
@@ -813,7 +826,10 @@ table.points tbody tr.vspacer td { padding: 0 !important; border: 0 !important; 
 .settings-note { margin: 0 0 14px; font-size: 12px; line-height: 1.55; color: var(--muted); max-width: 720px; }
 .type-grid { display: grid; grid-template-columns: repeat(auto-fill, minmax(148px, 1fr)); gap: 2px 8px; }
 .type-row {
+  /* 24 screen pixels a row, at any display scale, so each checkbox has the
+     target spacing WCAG 2.5.8 asks for. */
   display: flex; align-items: center; gap: 6px; padding: 3px 7px; border-radius: 5px;
+  min-height: calc(24px / var(--ui-zoom, 1)); box-sizing: border-box;
   font-size: 11.5px; cursor: pointer; border: 1px solid transparent;
 }
 .type-row:hover { background: var(--hover, rgba(127,127,127,.09)); }
@@ -873,7 +889,7 @@ table.points tbody tr.vspacer td { padding: 0 !important; border: 0 !important; 
   user-select: none;
   white-space: nowrap;
 }
-.sb-adv > summary span { overflow: hidden; text-overflow: ellipsis; }
+.sb-adv > summary span { flex: 0 0 auto; }   /* the label stays whole; the hint shrinks */
 .sb-adv > summary::-webkit-details-marker { display: none; }
 .sb-adv > summary:hover { background: color-mix(in srgb, var(--blue) 8%, transparent); }
 .sb-adv > summary .ico { width: 13px; height: 13px; opacity: .6; flex: 0 0 auto; }
@@ -1143,7 +1159,7 @@ body.dense .table-wrap td { padding-top: 2px; padding-bottom: 2px; }
 .arch-state.ok { background: #e6f5ec; color: #1f7a44; }
 .arch-state.warn { background: #fdf3e2; color: #8a5a12; }
 .arch-state.bad { background: #fdecea; color: #a3352c; }
-.arch-state.mute { background: #eef2f6; color: #6d7f8d; }
+.arch-state.mute { background: #eef2f6; color: var(--ink-3); }
 .arch-open {
   font-size: 10.5px; font-weight: 700; color: var(--blue);
   opacity: 0; transition: opacity .12s ease; white-space: nowrap;
@@ -1245,6 +1261,9 @@ table.points tbody tr.vrow:focus-visible { outline: 2px solid var(--blue); outli
 }
 @media (prefers-reduced-motion: reduce) {
   .sidebar, .shell.sb-mobile-open .sidebar { transition: none; }
+  /* Toasts appear and go without sliding or fading (the fade-out is an
+     inline transition, hence !important). */
+  .toast { animation: none; transition: none !important; }
 }
 
 /* Shown while another program holds UDP 47808 (see /api/status). */

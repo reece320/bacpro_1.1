@@ -50,9 +50,9 @@ jobs:
         with:
           node-version: "20"
 
-      - name: Install test-only Node tools (Playwright + Chromium, ESLint)
+      - name: Install test-only Node tools (Playwright + Chromium, axe-core, ESLint)
         run: |
-          npm install --no-save playwright
+          npm install --no-save playwright axe-core@4.14.1
           npx playwright install --with-deps chromium
           npm install -g eslint@9 globals
 

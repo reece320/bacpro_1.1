@@ -111,6 +111,8 @@
     root.style.zoom = uiZoom === 1 ? "" : String(uiZoom);
     root.style.setProperty("--app-h", (window.innerHeight / uiZoom) + "px");
     root.style.setProperty("--app-w", (window.innerWidth / uiZoom) + "px");
+    // For sizes that must hold on screen whatever the zoom (WCAG target size).
+    root.style.setProperty("--ui-zoom", String(uiZoom));
     fitPointsTable();
   }
 
@@ -1390,7 +1392,9 @@ async function loadDevice(refresh) {
   }
 
   function deviceChips(device) {
-    return (
+    // Each chip carries its own text as a tooltip: the header cuts chips
+    // that do not fit on one line.
+    return chipTitles(
       `<span class="chip mono">Device ${esc(device.instance)}</span>` +
       (device.status && device.status !== "identified"
         ? `<span class="chip ${device.status === "probing" ? "" : "red"}">${esc(
@@ -1403,6 +1407,11 @@ async function loadDevice(refresh) {
       `<span class="chip ${device.system_status === "Operational" ? "ok" : ""}">${esc(device.system_status)}</span>` +
       `<span class="chip mono">${esc(device.transport === "mstp" ? "MS/TP " + device.mac : device.address + ":" + device.port)}</span>`
     );
+  }
+
+  function chipTitles(html) {
+    return html.replace(/<span class="chip([^"]*)">([^<]*)<\/span>/g,
+      (_m, cls, text) => `<span class="chip${cls}" title="${text}">${text}</span>`);
   }
 
   function statsTiles(stats) {
@@ -2395,6 +2404,11 @@ async function loadDevice(refresh) {
       .join("");
   }
 
+  // Term and value pairs belong in a <dl> (WCAG 1.3.1; axe "dlitem").
+  function infoList(rows) {
+    return `<dl class="info-list">${rows}</dl>`;
+  }
+
   function infoInventoryRows() {
     const counts = {};
     (state.data.objects || []).forEach((o) => {
@@ -2411,12 +2425,12 @@ async function loadDevice(refresh) {
     const grid = el("div", "info-grid");
     const card = el("div", "info-card");
     card.id = "infoIdentity";
-    card.innerHTML = "<h3>Device identity</h3>" + infoIdentityRows(device);
+    card.innerHTML = "<h3>Device identity</h3>" + infoList(infoIdentityRows(device));
     grid.appendChild(card);
 
     const card2 = el("div", "info-card");
     card2.id = "infoInventory";
-    card2.innerHTML = "<h3>Object inventory</h3>" + infoInventoryRows();
+    card2.innerHTML = "<h3>Object inventory</h3>" + infoList(infoInventoryRows());
     grid.appendChild(card2);
     panel.appendChild(grid);
 
@@ -2433,9 +2447,9 @@ async function loadDevice(refresh) {
    * the panel does not flash on every poll. */
   function syncInfo(panel, device) {
     const identity = $("#infoIdentity");
-    if (identity) identity.innerHTML = "<h3>Device identity</h3>" + infoIdentityRows(device);
+    if (identity) identity.innerHTML = "<h3>Device identity</h3>" + infoList(infoIdentityRows(device));
     const inventory = $("#infoInventory");
-    if (inventory) inventory.innerHTML = "<h3>Object inventory</h3>" + infoInventoryRows();
+    if (inventory) inventory.innerHTML = "<h3>Object inventory</h3>" + infoList(infoInventoryRows());
   }
 
   /* A BACnet REAL is a 32-bit float, so 61.97 arrives as 61.970001220703125.
@@ -2533,6 +2547,13 @@ async function loadDevice(refresh) {
     const max = Math.max(320, Math.round((window.innerWidth / uiZoom) * 0.72));
     const value = Math.round(Math.min(Math.max(width, 280), max));
     shell.style.setProperty("--dw", value + "px");
+    // A focusable separator states its position (WCAG 4.1.2).
+    const handle = document.querySelector(".drawer-resize");
+    if (handle) {
+      handle.setAttribute("aria-valuemin", "280");
+      handle.setAttribute("aria-valuemax", String(max));
+      handle.setAttribute("aria-valuenow", String(value));
+    }
     return value;
   }
 
@@ -2549,6 +2570,10 @@ async function loadDevice(refresh) {
     handle.title = "Drag to resize \u00b7 double-click to reset";
     handle.setAttribute("role", "separator");
     handle.setAttribute("aria-orientation", "vertical");
+    handle.setAttribute("aria-label", "Point panel width");
+    handle.setAttribute("aria-valuemin", "280");
+    handle.setAttribute("aria-valuemax", String(Math.max(320, Math.round((window.innerWidth / uiZoom) * 0.72))));
+    handle.setAttribute("aria-valuenow", String(Math.round(drawer.getBoundingClientRect().width / uiZoom) || DW_DEFAULT));
     handle.tabIndex = 0;
 
     let startX = 0;
@@ -3706,10 +3731,11 @@ async function loadDevice(refresh) {
             ["Simulator", st.simulator && st.simulator.running ? "Running" : "Stopped"],
             ["Demo devices", st.simulator && st.simulator.devices ? st.simulator.devices.length : 0],
           ];
+    const list1 = card1.appendChild(el("dl", "info-list"));
     transportRows.forEach(([k, v]) => {
       const row = el("div", "info-row");
       row.innerHTML = `<dt>${esc(k)}</dt><dd>${esc(v)}</dd>`;
-      card1.appendChild(row);
+      list1.appendChild(row);
     });
     grid.appendChild(card1);
 
@@ -3731,10 +3757,11 @@ async function loadDevice(refresh) {
       ["Adapter echo", mstpStatus.echo === true ? "Yes (filtered)" : mstpStatus.echo === false ? "No" : null],
       ["Token state", mstpStatus.sole_master ? "Sole master" : mstpStatus.state],
     ];
+    const list2 = card2.appendChild(el("dl", "info-list"));
     statRows.forEach(([k, v]) => {
       const row = el("div", "info-row");
       row.innerHTML = `<dt>${esc(k)}</dt><dd>${esc(v === undefined || v === null ? "—" : v)}</dd>`;
-      card2.appendChild(row);
+      list2.appendChild(row);
     });
     grid.appendChild(card2);
     main.appendChild(grid);
@@ -3826,12 +3853,13 @@ async function loadDevice(refresh) {
       const card3 = el("div", "info-card");
       card3.style.marginTop = "12px";
       card3.innerHTML = "<h3>Discovered stations</h3>";
+      const list3 = card3.appendChild(el("dl", "info-list"));
       state.devices.forEach((d) => {
         const row = el("div", "info-row");
         row.innerHTML =
           `<dt>${esc(d.name)}</dt><dd>#${esc(d.instance)} · ` +
           `${esc(d.transport === "mstp" ? "MAC " + d.mac : d.address + ":" + d.port)}</dd>`;
-        card3.appendChild(row);
+        list3.appendChild(row);
       });
       main.appendChild(card3);
     }
