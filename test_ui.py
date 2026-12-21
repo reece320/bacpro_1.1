@@ -7,9 +7,10 @@ server turns into a broadcast of the whole site.  This runs the browser
 function under Node and compares its verdict with the server's for the same
 input.
 
-Run:  PYTHONPATH=. python3 test_ui.py      (skipped when node is not installed)
+Run:  PYTHONPATH=. python3 test_ui.py      (needs node; without it the run is a
+      reported skip, or a failure under BACPRO_REQUIRE_ORACLES=1)
 """
-import testenv  # noqa: F401  (first: a private data folder for this run)
+import testenv  # first: a private data folder for this run
 import json
 import os
 import shutil
@@ -92,7 +93,7 @@ def test_parity():
 
 if __name__ == "__main__":
     if shutil.which("node") is None:
-        print("SKIP  node is not installed; the console validator was not checked")
+        testenv.skip("node is not installed; the console validator was not checked")
         raise SystemExit(0)
     test_parity()
     print(f"\n{PASS} passed, {FAIL} failed")
