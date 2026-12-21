@@ -149,6 +149,7 @@
     // slots are unknown, never NULL: NULL means nothing commands the slot.
     priorityRead: "reading",
     priorityError: "",
+    prioritySeq: 0,          // the latest priority-array request; older answers are dropped
     live: true,
     loading: false,
     loadError: null,         // message shown when a device could not be read
@@ -2609,8 +2610,17 @@ async function loadDevice(refresh) {
       if (o.type === 3) loadBinaryTexts(o);
       return;
     }
-    state.priorityRead = "reading";
-    state.priorityError = "";
+    // The answer belongs to the point it was asked for.  Taken now, not after
+    // the await: by then the operator may have opened another point, or
+    // another device whose point has the same type and instance.
+    const key = pointKey(o);
+    const seq = ++state.prioritySeq;
+    const onScreen = () => !!state.point && pointKey(state.point) === key;
+    const current = () => seq === state.prioritySeq && onScreen();
+    if (onScreen()) {
+      state.priorityRead = "reading";
+      state.priorityError = "";
+    }
     try {
       const params = new URLSearchParams({
         address: state.selected.address,
@@ -2620,46 +2630,44 @@ async function loadDevice(refresh) {
         device: state.selected.instance,
       });
       const data = await api("/api/priority?" + params.toString());
-      state.priority = data.priority_array || null;
-      state.priorityRead = "read";
+      // Only the latest answer for the point on screen is drawn.  An earlier
+      // one (the operator moved on, or asked again) would put another
+      // point's commands, or older ones, in this drawer.
+      const mine = current();
+      if (mine) {
+        state.priority = data.priority_array || null;
+        state.priorityRead = "read";
+      }
       if (data.commandable === true && (o.commandable === false ||
-                                        state.noPriorityArray[pointKey(o)])) {
+                                        state.noPriorityArray[key])) {
         // The device has a priority array: whatever the list said before,
         // this point takes priority writes and relinquish, never a direct
         // write at no priority.
-        delete state.noPriorityArray[pointKey(o)];
+        delete state.noPriorityArray[key];
         o.commandable = true;
-        if (state.point && state.point.type === o.type &&
-            state.point.instance === o.instance && $("#directNote")) {
-          renderDrawer();
-        }
+        if (mine && $("#directNote")) renderDrawer();
       }
       if (data.commandable === false) {
-        state.noPriorityArray[pointKey(o)] = true;
+        state.noPriorityArray[key] = true;
         o.commandable = false;
         // The drawer was built with a priority array and a Relinquish button:
         // rebuild it as a direct-write panel (typed values are kept).
-        if (state.point && state.point.type === o.type &&
-            state.point.instance === o.instance && $("#prioTable")) {
-          renderDrawer();
-        }
+        if (mine && $("#prioTable")) renderDrawer();
       }
       // The controller's own words for a binary point (Occupied/Unoccupied,
       // Open/Closed), when it defines them.  Kept by point, not on the row
       // object: the live poll replaces the rows every few seconds.
       if (data.active_text || data.inactive_text) {
-        state.binaryText[pointKey(o)] = {
+        state.binaryText[key] = {
           active: data.active_text || "", inactive: data.inactive_text || "" };
         refreshBinaryOptions(o);
       }
-      if (state.point && state.point.type === o.type && state.point.instance === o.instance) {
-        syncDrawer();
-      }
+      if (mine) syncDrawer();
     } catch (err) {
-      state.priority = null;
-      state.priorityRead = "failed";
-      state.priorityError = (err && err.message) || String(err);
-      if (state.point && state.point.type === o.type && state.point.instance === o.instance) {
+      if (current()) {
+        state.priority = null;
+        state.priorityRead = "failed";
+        state.priorityError = (err && err.message) || String(err);
         syncDrawer();
       }
       // A binary value without a priority array still has its texts.
