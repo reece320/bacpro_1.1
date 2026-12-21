@@ -1,10 +1,13 @@
 // The Command log when the disk refuses the log file, in Chromium: the view
 // says how many entries are in memory only and why, the entry itself is
 // marked, and the CSV export still carries it.
-// Usage: node command_log_disk.js <baseUrl>.  One JSON line per check.
+// Usage: node command_log_disk.js <baseUrl> <reason>, where <reason> is the
+// OS's own text for the refusal ("Is a directory" on Linux, "Permission
+// denied" on Windows).  One JSON line per check.
 const { chromium } = require("playwright");
 
-const [base] = process.argv.slice(2);
+const [base, reason] = process.argv.slice(2);
+const says = (text) => !!reason && String(text).includes(reason);
 const results = [];
 const check = (id, ok, detail) =>
   results.push({ id, ok: !!ok, detail: detail === undefined ? "" : String(detail).slice(0, 600) });
@@ -33,7 +36,7 @@ async function api(path, body) {
     await page.waitForSelector(".audit-row", { timeout: 10000 });
     const warn = await page.locator(".audit-unsaved").innerText().catch(() => "");
     check("the command log says an entry could not be saved, and why",
-          /^1 entry could not be saved to the log file/.test(warn) && /Is a directory/.test(warn),
+          /^1 entry could not be saved to the log file/.test(warn) && says(warn),
           warn);
     check("the command log says the entry is lost when bacpro stops",
           /lost when bacpro stops/.test(warn) && /Export the CSV now/.test(warn), warn);

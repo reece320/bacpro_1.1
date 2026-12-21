@@ -27,6 +27,19 @@ CHECKS = [
 ]
 
 
+def os_reason(path, mode):
+    """The reason this OS gives for refusing to open ``path`` (a folder).
+
+    Linux says "Is a directory" and Windows "Permission denied"; the check
+    is that the screen shows whatever reason the OS gave.
+    """
+    try:
+        open(path, mode).close()
+    except OSError as exc:
+        return exc.strerror
+    raise AssertionError(f"{path} opened; the test needs it refused")
+
+
 @pytest.fixture(scope="module")
 def results():
     from conftest import start_guarded_app, stop_guarded_app
@@ -34,10 +47,11 @@ def results():
         testenv.pytest_skip("node not installed")
     data = tempfile.mkdtemp(prefix="bacpro-settings-ui-")
     os.mkdir(os.path.join(data, "settings.json.tmp"))     # the file cannot be written
+    reason = os_reason(os.path.join(data, "settings.json.tmp"), "w")   # as settings.save opens it
     log = os.path.join(data, "guard.log")
     proc, base = start_guarded_app(data, log)
     try:
-        out = subprocess.run(["node", os.path.join(ROOT, "tests/e2e/settings_unsaved.js"), base],
+        out = subprocess.run(["node", os.path.join(ROOT, "tests/e2e/settings_unsaved.js"), base, reason],
                              capture_output=True, text=True, encoding="utf-8",
                              errors="replace", timeout=180, cwd=ROOT)
     finally:

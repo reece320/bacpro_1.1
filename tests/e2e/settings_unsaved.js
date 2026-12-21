@@ -1,9 +1,12 @@
 // Settings the disk will not take, in Chromium: the save applies, but the
 // toast and the Settings view say the values last only until bacpro stops.
-// Usage: node settings_unsaved.js <baseUrl>.  One JSON line per check.
+// Usage: node settings_unsaved.js <baseUrl> <reason>, where <reason> is the
+// OS's own text for the refusal ("Is a directory" on Linux, "Permission
+// denied" on Windows).  One JSON line per check.
 const { chromium } = require("playwright");
 
-const [base] = process.argv.slice(2);
+const [base, reason] = process.argv.slice(2);
+const says = (text) => !!reason && String(text).includes(reason);
 const results = [];
 const check = (id, ok, detail) =>
   results.push({ id, ok: !!ok, detail: detail === undefined ? "" : String(detail).slice(0, 600) });
@@ -28,7 +31,7 @@ const check = (id, ok, detail) =>
     const text = await toast.innerText();
     const cls = await toast.getAttribute("class");
     check("the toast does not say the settings were saved",
-          !/^Settings saved/.test(text) && /could not be saved/.test(text) && /Is a directory/.test(text)
+          !/^Settings saved/.test(text) && /could not be saved/.test(text) && says(text)
             && /\bwarn\b/.test(cls), `${text} [${cls}]`);
     await page.waitForSelector(".settings-unsaved", { timeout: 10000 }).catch(() => {});
     const note = await page.locator(".settings-unsaved").innerText().catch(() => "");
@@ -36,7 +39,7 @@ const check = (id, ok, detail) =>
           /could not be saved/.test(note) && /until bacpro stops/.test(note), note);
     const status = await (await fetch(base + "/api/settings")).json();
     check("the change still applies for this session",
-          status.poll_ms === (before === 5 ? 6000 : 5000) && /Is a directory/.test(status.save_error || ""),
+          status.poll_ms === (before === 5 ? 6000 : 5000) && says(status.save_error || ""),
           JSON.stringify({ poll_ms: status.poll_ms, save_error: status.save_error }));
     check("no page errors", errors.length === 0, errors.join(" | "));
   } catch (err) {
