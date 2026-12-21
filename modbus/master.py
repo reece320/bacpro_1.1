@@ -880,18 +880,12 @@ class ModbusMaster:
                     first_error = first_error or str(exc)
                     continue
                 if name == "identity":
+                    # An exception reply to FC 43 is not presence: many
+                    # gateways answer it themselves, for every unit id,
+                    # instead of forwarding it.  The parser refuses an
+                    # exception PDU, so only a real identification counts.
                     try:
                         ident = mc.parse_device_id_response(response)
-                    except mc.ModbusException as exc:
-                        online, status = self._exception_status(exc.code)
-                        result["answered"].append(name)
-                        if online:
-                            result["online"] = True
-                            result["response"] = "exception"
-                            result["status"] = status
-                            result["code"] = exc.code
-                            result["error"] = str(exc)
-                        continue
                     except Exception:  # noqa: BLE001
                         continue
                     result["answered"].append(name)
