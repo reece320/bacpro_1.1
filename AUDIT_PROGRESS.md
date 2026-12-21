@@ -407,7 +407,8 @@ Display decisions: the table follows the Decimal places setting (default
 1, as before for the value after a write); the server's
 present_value_display keeps two places for API users.  The binary table
 still shows On/Off rather than the device's active/inactive texts (the
-drawer shows the texts): proposed for the Phase 5 list, not changed.
+drawer shows the texts): proposed for the Phase 5 list. Built after the
+owner's approval in cd5c42f.
 
 ### 3c decisions
 
@@ -863,6 +864,13 @@ skipped.
   in every run; every other cell within noise of the bb695fb run. The
   bench gate fails on the decision-A cells and sweep_247, both the
   owner's choices.
+* **Phase 5 approved (21 Dec) and built.** test_ui_sizes failed 49 of 98
+  checks before (contrast, the resize handle, list markup, target size at
+  the console's zoom, a toast measured mid-fade); 98 pass after 8e89817.
+  Item 7 (cd5c42f): Active_Text/Inactive_Text in their own pass of the
+  walk, one request per batch of binary points, skipped without RPM; ten
+  server mutations caught. Item 8 (8f6558b): 5 of 8 checks failed on the
+  native dialog. All UI tests: 372 passed on 585a85b.
 
 ## Findings not yet fixed
 
@@ -879,7 +887,8 @@ skipped.
   SITE_TEST).
 * test_adapters prints a bare SKIP on Windows (platform), not through
   testenv.skip(required=False).
-* resetSettings uses a native window.confirm (Phase 5).
+* ~~resetSettings uses a native window.confirm (Phase 5).~~ Fixed in
+  8f6558b.
 
 * ~~Modbus TCP scan keeps only the first FC43 chunk when the slave sets More
   Follows.~~ Fixed in 17563b1.
@@ -909,9 +918,9 @@ skipped.
   with a port set in Settings that rung uses the set port. Phase 7 rewrite.
 * TEST_REPORT.md still records BN-07 as a fixed port: it is the v1.9
   baseline report and is left as it was.
-* The "other" object badge (#6b7d8f) is 4.24:1 against its white 10 px
-  text, under WCAG AA's 4.5:1 (Phase 5). The new IV/LAV/PIV badges are
-  6.1:1 or better.
+* ~~The "other" object badge (#6b7d8f) is 4.24:1 against its white 10 px
+  text, under WCAG AA's 4.5:1 (Phase 5).~~ Fixed in 8e89817 (#5a6b7d);
+  test_ui_sizes checks every badge colour.
 * Windows lets another program bind a specific address on the BACnet port
   while bacpro's receiver holds the wildcard (no SO_EXCLUSIVEADDRUSE), and
   take some unicast replies. Consider SO_EXCLUSIVEADDRUSE on Windows; it
@@ -928,7 +937,11 @@ skipped.
   docs/screenshot-obscure.png (1.7.1 notes, now docs/HISTORY.md). They are
   on the friendly-bohr and vigilant branches (248c89b, 4d66549), whose
   README text was ported in 3a, but they show those branches' interface,
-  so they were not copied. Take new ones with the Phase 5 screenshots.
+  so they were not copied. docs/screenshot-summary.png is now taken from
+  this branch with the other README shots (tools/screenshots.py).
+  docs/screenshot-obscure.png belongs to the 1.7.1 notes in
+  docs/HISTORY.md and stays missing: it would show an interface that no
+  longer exists.
 * The Modbus RTU sweep asks a silent unit once (a retry doubled a quiet
   247-unit sweep). With the 0.2 s probe window test_rs485_pty uses, a busy
   machine missed unit 1's reply once in a full run (21 Dec, while browser
@@ -941,12 +954,14 @@ skipped.
 
 ## In progress
 
-* **Waiting for approval (brief section 6): Phase 5.** The before and
-  proposed after of the points screen, with the change list, are in
-  docs/audit/PHASE5_PROPOSAL.md and docs/audit/phase5/. The proposed code
-  is on a local branch only (not pushed, not on audit/v1.10). No Phase 5
-  change is made until the answer comes. The two Phase 4 decisions in the
-  same document are made: A keep 4, B pace-driven connections (8fc55c4).
+* **Phase 5: approved by the owner on 21 Dec ("Approve Phase 5") and
+  built.** Items 1-6 and the WCAG fixes (8e89817), item 7, binary state
+  texts in the table and CSV (cd5c42f), item 8, Reset to defaults in the
+  inline card (8f6558b), the Discovery copy and unused CSS (585a85b), and
+  the screenshots (README and docs/audit/phase5/*_after_*, taken from the
+  built code by tools/screenshots.py). tests/test_ui_sizes.py (98 checks)
+  is the browser gate at every size. BRANCH_RECONCILIATION has no Deferred
+  row left.
 * Phase 4: the full matrix ran (docs/audit/BENCH.md). Fixed: the RPM probe
   reads the object count (bf55455); bench.py times load and write the way
   the console does them (2149768). The 4-hour soak (tools/soak.py) started
@@ -985,7 +1000,7 @@ skipped.
   Windows firewall test rule, SO_EXCLUSIVEADDRUSE, named skips.
 * Phase 7 is nearly done: swallowed errors, lint, dead code, README as a
   user guide, CHANGELOG, clause citations and SITE_TEST.md are done
-  (above). Still open: README screenshots (with Phase 5), then the release
+  (above). The README screenshots are retaken. Still open: the release
   gate (check_release.py, the reviewer, AUDIT_REPORT.md).
 
 ## Next
@@ -994,8 +1009,8 @@ skipped.
   MS/TP frame tests). The 4 rows still Not tested have no independent
   party here; CONFORMANCE.md gives each reason.
 * AUDIT_REPORT.md is drafted, with decisions A and B recorded. It is
-  brought up to date, with check_release.py's full output, once Phase 5 is
-  settled.
+  brought up to date, with check_release.py's full output, now that Phase 5
+  is built.
 * Phase 4: done but for the soak, which the owner stopped. Head's bench
   was run again on 2cb6aef for decision B (BENCH.md).
 * The Windows CI skips are all named now (run 50783515375): two

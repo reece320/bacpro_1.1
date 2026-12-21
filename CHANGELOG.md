@@ -40,6 +40,11 @@ detail and lists what is still open.
 
 ### What the console shows (accuracy)
 
+- A binary point names its state in the controller's words in the table
+  and in CSV and JSON exports ("On (Occupied)"), not only in the drawer.
+  The texts come in one extra request per batch of binary points when a
+  device is opened, and are skipped on a controller without
+  ReadPropertyMultiple (cd5c42f).
 - A value the last poll did not read is marked as a last value: on its row,
   in the drawer, in the status bar and in CSV and JSON exports (d5e3b45,
   6556c2c). Rows from a batch that was lost are marked unread, not left
@@ -86,6 +91,21 @@ detail and lists what is still open.
   ("2024-5-21 tue", "*-5-* *" with the unspecified parts as "*",
   "12:*:*.*"). A Date Value point read "None:None" whatever its date
   (66c470a).
+
+### Interface (Phase 5)
+
+- WCAG 2.2 AA at 1280×720, 1366×768, 1920×1080, 125 % and 150 %: text
+  contrast raised to 4.5:1 or better, including the "other" object badge;
+  the drawer's resize handle states its width; definition lists are
+  marked up as lists; target sizes hold at the console's own zoom
+  (8e89817). tests/test_ui_sizes.py checks every view with axe-core at
+  each size.
+- More of the point list at 1280×720: one summary strip instead of four
+  cards, one toolbar row, title and chips on one line (8e89817).
+- "Reset to defaults" asks in bacpro's inline confirmation card, which
+  says what is reset and what is kept, not in a browser dialog (8f6558b).
+- Clearer Discovery settings wording; unused CSS removed (585a85b).
+- README screenshots retaken from this version (tools/screenshots.py).
 
 ### New
 
@@ -176,8 +196,7 @@ detail and lists what is still open.
 
 See "Findings not yet fixed" in AUDIT_PROGRESS.md. In short: the Modbus RTU
 sweep asks a silent unit once, so a unit that misses its one reply on a
-noisy line is counted silent; the "other" object badge is below WCAG AA
-contrast; the 4-hour stability run was stopped at the owner's request
+noisy line is counted silent; the 4-hour stability run was stopped at the owner's request
 after 10 minutes. Opening a large controller over a slow link is about
 twice as slow as v1.9 (four requests in flight per controller against
 eight), and the 247-unit Modbus TCP sweep is several times slower (above).

@@ -94,7 +94,7 @@ answering RPM, test_points) was fixed in `3bb90ae`.
 | 4d66549 | Unused CSS, `.dirty` style | Ported | `.dirty` was already in main; the unused `.mod-bar`, `.poll-row` and `.type-id` rules removed in the Phase 5 settings-copy commit |
 | 4d66549 | requirements-dev.txt | Superseded | main's requirements.txt carries the test-only section |
 | 4d66549 | CHANGELOG.md, README, BUILD.md, GITHUB.md | Ported | CHANGELOG `f58e679`, `42e7583`; README `94b09c1` (version notes in docs/HISTORY.md); BUILD.md and GITHUB.md `93c4072` |
-| 4d66549 | Screenshots retaken | Deferred | Phase 5 (docs/audit/) |
+| 4d66549 | Screenshots retaken | Ported | taken again from this branch's interface by tools/screenshots.py: the README shots (summary, points, command, traffic) and docs/audit/phase5/*_after_* |
 | 4d66549 | .gitignore for .venv, build, dist, installer/Output | Ported | with this file's commit (also .pytest_cache) |
 | da67320 | DNS rebinding, cross-site requests | Already in main | `refuse_forged_requests`; tests/test_security.py ported |
 | da67320 | Typed device-summary fields | Ported | `584ea97` |

@@ -1,9 +1,9 @@
 # bacpro v1.10 audit report
 
-**Status: draft.** Phase 5 is waiting for the owner's approval. The owner
-has made decisions A and B (section 3). The full release gate has not been
-run (section 5). This report will be brought up to date when Phase 5 is
-settled; until then each figure says which commit it was measured on.
+**Status: draft.** The owner approved Phase 5 on 21 Dec 2026 and it is
+built. The owner has made decisions A and B (section 3). The full release
+gate has not been run yet (section 5); each figure says which commit it
+was measured on.
 
 Branch audit/v1.10, against main at c0991fa (v1.9.0). Nothing is merged,
 tagged or released. VERSION still reads 1.9.0.
@@ -125,6 +125,7 @@ bacpypes3, pymodbus, tshark, or a browser driven against them.
 | 66c470a | Every date read "None:None". Dates and times now read as bacpypes3 prints them. |
 | 06a7ec7 | A failed read on a device a BBMD relayed said "Replies must go back through the BBMD". Requests go to the device's own address, and the message now says so. |
 | cb4fc4c | A device opened while the scan was still reading it kept the name "Device-&lt;instance&gt;" in every write confirmation. |
+| cd5c42f | The table and the CSV showed a binary point as On/Off only; the controller's Active_Text and Inactive_Text were in the drawer alone. They now show as "On (Occupied)" (Phase 5 item 7, checked against a bacpypes3 device). |
 
 The simulator itself encoded four things wrongly, and bacpro's lenient
 decoder had hidden them (82abab7). The interop suite found them. Since
@@ -194,14 +195,6 @@ load_3000 cell (docs/audit/bench_balanced8.json).
 
 ## 4. Not done
 
-* **Phase 5 (interface):** waiting for approval. The before and after of
-  the points screen, with the change list, are in
-  docs/audit/PHASE5_PROPOSAL.md. No Phase 5 change is on audit/v1.10.
-  Until approval, these are not done either:
-  * the browser checks at every size (tests/test_ui_sizes.py);
-  * WCAG 2.2 AA (the "other" badge is 4.24:1);
-  * the screenshots;
-  * BRANCH_RECONCILIATION rows 89, 94, 97, 112 and 156.
 * **Speed targets missed by the owner's choice:** 3,000 points at 40 ms
   and 200 ms (decision A) and the 247-unit sweep (decision B). The bench
   gate in check_release.py fails on these cells; it has no waiver, and none

@@ -1,7 +1,11 @@
 # Phase 5: points screen, before and proposed after
 
-Nothing here is on audit/v1.10 yet. The proposed version is on a local
-branch and is waiting for approval (brief, section 6).
+Approved by the owner on 21 Dec 2026 ("Approve Phase 5") and built on
+audit/v1.10: items 1-6 and the WCAG fixes in 8e89817, item 7 in cd5c42f,
+item 8 in 8f6558b. The `*_after_*` screenshots are now of the built code
+(tools/screenshots.py); `survey_after.json` is the proposal's
+measurement, and tests/test_ui_sizes.py checks the built code at every
+size.
 
 ## How this was measured
 
@@ -86,7 +90,7 @@ Together, items 3–5 give the table about 110 pixels more at 1280×720:
 | Point list, drawer closed | 8 full rows | 10 full rows |
 | Point list, drawer open | 7 full rows | 9 full rows |
 
-### Proposed, not built yet (need your yes first)
+### Approved and built after the checkpoint
 
 7. **Binary points show the device's own state texts in the table and the
    CSV.**

@@ -803,6 +803,7 @@ static/
   app.js                Vanilla-JS front end (no framework)
 
 tools/make_icon.py      Generates assets/icon.png + icon.ico
+tools/screenshots.py    Retakes the README screenshots on loopback (run it with no route out)
 installer/bacpro.iss    Inno Setup script (optional Windows installer)
 test_protocol.py        31 assertions: IP discover/read/write/relinquish
 test_mstp.py            24 assertions: MS/TP frame codec + loopback discover/read/write
