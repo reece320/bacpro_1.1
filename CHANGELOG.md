@@ -61,6 +61,11 @@ detail and lists what is still open.
 - Modbus: a read in an unknown format is refused instead of shown as a 32-bit
   number (ad726ee). A float register holding NaN or infinity says so
   (ae6f198).
+- Modbus RTU: a unit whose reply comes back garbled during a sweep is asked
+  again and, if it garbles again, listed as garbled with a hint to check
+  baud rate, parity and wiring, instead of counted as silent (b4ad634).
+- Modbus RTU refuses 7 data bits, which drop the top bit of every byte of a
+  frame; RTU needs 8 (5fb1281).
 - A controller that slows down is read again, not shown as not answering for
   ever (e6a5682). One that stops answering RPM still shows live values
   (3bb90ae).
@@ -124,21 +129,27 @@ detail and lists what is still open.
 
 ### Documentation
 
-- README lists every API route with its method; a test keeps the list
-  complete (91bfc00).
+- README is a user guide; the notes for earlier versions are in
+  docs/HISTORY.md (94b09c1). It lists every API route with its method; a
+  test keeps the list complete (91bfc00).
+- SITE_TEST.md: the test on a real site, read-only steps first, and writes
+  only to a spare point you name before the visit (e58c349).
+- Clause numbers in the code and the tests that were not checked against
+  the standard are marked "clause not verified" (c2f3f42, d0588ce).
 - CONFORMANCE.md is a rule-by-rule record with its evidence, and has a draft
   PICS (ee4a252). Clause numbers that have not been checked against the
   standard are marked "clause not verified".
 - docs/audit/LICENSES.md: the repo has no LICENSE file (a licence has to be
   chosen by the owner), and it lists what the Windows build bundles
   (a81eb71).
-- docs/audit/EXCEPTS.md: every exception handler that drops an error, and why
-  (6add5de).
+- docs/audit/EXCEPTS.md: every exception handler that drops an error, and
+  every front-end catch that ignores one, and why (6add5de, 3364d89).
 
 ### Known issues
 
 See "Findings not yet fixed" in AUDIT_PROGRESS.md. In short: the Modbus RTU
-sweep asks each unit once, so a unit can be missed on a noisy line; the
+sweep asks a silent unit once, so a unit that misses its one reply on a
+noisy line is counted silent; the
 MS/TP interop test at 9600 baud has failed twice under load; the "other"
 object badge is below WCAG AA contrast; the 4-hour stability run has not
 finished yet.
