@@ -304,10 +304,21 @@ def load() -> None:
     try:
         with open(_STORE_PATH, "r", encoding="utf-8") as handle:
             payload = json.load(handle)
-    except Exception:  # noqa: BLE001 - a corrupt cache must never stop startup
-        return
-    devices = payload.get("devices") if isinstance(payload, dict) else None
-    if not isinstance(devices, list):
+        devices = payload.get("devices", []) if isinstance(payload, dict) else None
+        if not isinstance(devices, list):
+            raise ValueError("it is not an inventory (no list of devices)")
+    except Exception as exc:  # noqa: BLE001 - a corrupt cache must never stop startup
+        # Keep it aside: the next save would otherwise write over every
+        # device's learned addresses and routes without a trace.
+        kept = _STORE_PATH + ".unreadable"
+        try:
+            os.replace(_STORE_PATH, kept)
+            where = f"kept as {os.path.basename(kept)}"
+        except OSError as move_exc:
+            where = f"and could not be moved aside ({move_exc})"
+        logging.getLogger(__name__).warning(
+            "%s could not be read (%s); starting with no saved devices, %s",
+            _STORE_PATH, exc, where)
         return
     with _ID_GUARD:
         for record in devices:
