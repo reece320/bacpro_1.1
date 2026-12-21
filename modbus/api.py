@@ -7,6 +7,8 @@ from __future__ import annotations
 
 import importlib.util
 import ipaddress
+import json
+import logging
 import time
 
 from flask import jsonify, request
@@ -40,8 +42,9 @@ def _audit(entry: dict):
         return
     try:
         _AUDIT_FN(entry)
-    except Exception:  # noqa: BLE001
-        pass
+    except Exception:  # noqa: BLE001 - never block the write; never lose it silently
+        logging.getLogger(__name__).exception(
+            "the command log did not take this entry: %s", json.dumps(entry, default=str))
 
 
 def _loopback_host(raw) -> str:
