@@ -1844,6 +1844,41 @@ def status_from_flags(flags) -> Optional[str]:
     return "Normal"
 
 
+# BACnet Date and Time as bacpypes3 prints them (primitivedata.Date and
+# Time __str__): "*" for an unspecified (X'FF') octet, months 13 and 14 for
+# odd and even months, days 32, 33 and 34 for the last, odd and even days.
+# Clause numbers not verified.
+_MONTH_TEXT = {13: "odd", 14: "even"}
+_DAY_TEXT = {32: "last", 33: "odd", 34: "even"}
+_WEEKDAY_TEXT = {1: "mon", 2: "tue", 3: "wed", 4: "thu", 5: "fri", 6: "sat", 7: "sun"}
+_DATE_KEYS = frozenset(("year", "month", "day", "weekday"))
+_TIME_KEYS = frozenset(("hour", "minute", "second", "hundredths"))
+
+
+def _date_text(d: dict) -> str:
+    def part(v, names):
+        return "*" if v is None else names.get(v, str(v))
+    return (f"{part(d['year'], {})}-{part(d['month'], _MONTH_TEXT)}-"
+            f"{part(d['day'], _DAY_TEXT)} {part(d['weekday'], _WEEKDAY_TEXT)}")
+
+
+def _time_text(t: dict) -> str:
+    def part(v):
+        return "*" if v is None else f"{v:02d}"
+    return (f"{part(t['hour'])}:{part(t['minute'])}:{part(t['second'])}."
+            f"{part(t['hundredths'])}")
+
+
+def _dict_text(value: dict) -> str:
+    """A decoded Date, Time or object identifier.  Every dict used to be
+    printed as an object identifier, so a date read "None:None"."""
+    if _DATE_KEYS <= value.keys():
+        return _date_text(value)
+    if _TIME_KEYS <= value.keys():
+        return _time_text(value)
+    return f"{value.get('type')}:{value.get('instance')}"
+
+
 def format_value(value, obj_type: int, state_text=None):
     if value is None:
         return "\u2014"
@@ -1864,9 +1899,13 @@ def format_value(value, obj_type: int, state_text=None):
             return f"{value:.2g}"
         return f"{value:.2f}"
     if isinstance(value, list):
-        return ", ".join(str(item) for item in value)
+        if (len(value) == 2 and all(isinstance(item, dict) for item in value)
+                and _DATE_KEYS <= value[0].keys() and _TIME_KEYS <= value[1].keys()):
+            return f"{_date_text(value[0])} {_time_text(value[1])}"   # a DateTime
+        return ", ".join(_dict_text(item) if isinstance(item, dict) else str(item)
+                         for item in value)
     if isinstance(value, dict):
-        return f"{value.get('type')}:{value.get('instance')}"
+        return _dict_text(value)
     return str(value)
 
 
