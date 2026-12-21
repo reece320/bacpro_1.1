@@ -961,6 +961,17 @@ skipped.
   under 0.1 s) are load-sensitive in the same way. Not changed or skipped;
   rerun under load if it fails again.
 
+* tests/test_mstp_timing.py's Tusage_timeout check (every give-up of an
+  unanswered token or poll within 20-35 ms) failed once in the full run on
+  6389c7e: one of 7 give-ups at 76800 baud took 42.4 ms, the others
+  28.2 ms and up. Alone it passed 6 runs of 6 baud rates (36 of 36, every
+  give-up 26.1-30.2 ms). No MS/TP code changed since it last passed. The
+  check takes every gap, where the Tusage_delay check beside it takes the
+  p95 because a scheduler stall can delay one thread; it was not changed.
+  A real trunk is not put at risk by a late give-up of this size (other
+  masters wait Tno_token before claiming the token; clause not verified),
+  but it is outside the 20-35 ms the test asks for.
+
 ## In progress
 
 * **Phase 5: approved by the owner on 21 Dec ("Approve Phase 5") and
