@@ -5021,19 +5021,24 @@ async function loadDevice(refresh) {
     {
       id: "discovery",
       title: "Discovery",
-      note: "How bacpro looks for controllers. The global broadcast reaches "
-        + "segments behind a BACnet router.",
+      note: "How a scan looks for controllers. A scan sends Who-Is and reads "
+        + "each device's details; points are read when you open a device.",
       fields: [
-        { key: "disc_timeout", label: "Who-Is wait", type: "number",
+        { key: "disc_timeout", label: "Listen for replies", type: "number",
           min: 1, max: 30, step: 0.5, unit: "s",
-          hint: "3 s suits most sites." },
-        { key: "disc_global", label: "Global broadcast", type: "toggle",
-          hint: "Reaches routers downstream." },
+          hint: "3 s suits most sites. Raise it for large MS/TP trunks behind routers." },
+        { key: "disc_global", label: "Include devices behind routers", type: "toggle",
+          hint: "Adds a global broadcast, which reaches MS/TP and ARCNET networks. "
+            + "Off: the local subnet only." },
+        // Same name as the connection panel's field, which the help refers to.
         { key: "disc_networks", label: "Routed networks", type: "text",
-          placeholder: "100, 200", hint: "ARCNET / MS-TP numbers." },
-        { key: "disc_reverify", label: "Re-verify known devices", type: "toggle",
-          hint: "Re-read devices already known." },
-        { key: "disc_report_missing", label: "Report devices that stopped answering", type: "toggle" },
+          placeholder: "100, 200",
+          hint: "Network numbers to ask directly; only for routers that do not "
+            + "forward a global broadcast." },
+        { key: "disc_reverify", label: "Also ask known devices directly", type: "toggle",
+          hint: "Sends one Who-Is to each address already in the inventory. Finds "
+            + "devices whose broadcast reply was lost." },
+        { key: "disc_report_missing", label: "Flag known devices that did not answer", type: "toggle" },
       ],
     },
     {

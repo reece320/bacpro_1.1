@@ -86,12 +86,12 @@ answering RPM, test_points) was fixed in `3bb90ae`.
 | 66ae41c | L3 delete root build-windows.yml | Ported | `1d1291f` (it was a stale copy GitHub never runs) |
 | 66ae41c | L4 device instance 0 is a real device | Ported | `ee40793` (S2: an unnamed request at a router went to device 0) |
 | 66ae41c | L5 probe() applies its timeout | Already in main | test_modbus section 8 |
-| 66ae41c | L6 toast styles for "ok" and "warn" | Deferred | Phase 5 (approval checkpoint) |
+| 66ae41c | L6 toast styles for "ok" and "warn" | Ported | `42a4c45` added the amber `.toast.warn`; an "ok" toast keeps the base rule's green border, so it needs no rule of its own |
 | 66ae41c | L7 tests | Ported | recheck, explanation and probe-timeout tests are in the ported suites |
 | 4d66549 | server.py standalone binds 127.0.0.1 | Already in main | `app.run(host="127.0.0.1")` |
 | 4d66549 | paths.py, one VERSION | Ported | `92a9746` (keeps BACPRO_DATA_DIR, which vigilant dropped) |
 | 4d66549 | Unused imports, dead locals, logging | Ported | `213fbf1` (flake8 --select F clean). Server messages use logging; the last print, when the Modbus section cannot load at start-up, became a log warning in `789c5ba` (the windowed exe has no console, so the print was lost) |
-| 4d66549 | Unused CSS, `.dirty` style | Deferred | Phase 5 |
+| 4d66549 | Unused CSS, `.dirty` style | Ported | `.dirty` was already in main; the unused `.mod-bar`, `.poll-row` and `.type-id` rules removed in the Phase 5 settings-copy commit |
 | 4d66549 | requirements-dev.txt | Superseded | main's requirements.txt carries the test-only section |
 | 4d66549 | CHANGELOG.md, README, BUILD.md, GITHUB.md | Ported | CHANGELOG `f58e679`, `42e7583`; README `94b09c1` (version notes in docs/HISTORY.md); BUILD.md and GITHUB.md `93c4072` |
 | 4d66549 | Screenshots retaken | Deferred | Phase 5 (docs/audit/) |
@@ -109,7 +109,7 @@ answering RPM, test_points) was fixed in `3bb90ae`.
 | da67320 | Decoders raise only ValueError (fuzz) | Ported | `8ee4554` |
 | da67320 | portwatch.py extracted | Rejected | Structure only: moving the code changes no behaviour and adds review risk for no fix (the launcher's port handling is covered by vigilant's port tests, ported with adaptations as tests/test_launcher_port.py) |
 | da67320 | Optional code signing | Rejected | Signing needs the owner's certificate and a decision on where it is kept (repository secrets) and which timestamp server to trust; that is the owner's call, not an audit fix. Noted for the owner in AUDIT_REPORT.md |
-| da67320 | WCAG AA contrast, axe-core | Deferred | Phase 5 |
+| da67320 | WCAG AA contrast, axe-core | Ported | `8e89817`: tests/test_ui_sizes.py runs axe-core 4.14.1 (WCAG 2.2 AA rules) on every view at 1280x720, 1366x768, 1920x1080, 125 % and 150 % |
 | da67320 | README API table | Ported | `91bfc00` (every route, checked by tests/test_api_reference.py) |
 
 Vigilant checks rejected in the spec run (main's version kept):
@@ -153,7 +153,7 @@ Vigilant checks rejected in the spec run (main's version kept):
 | MS/TP: listen before joining, duplicate MAC, token rules, Reply-Postponed, one Poll-For-Master per pass, echo | Superseded | by friendly-bohr's stack (`f70dbb0`), which has each rule: main's tests/test_mstp_conformance.py (token never generated on a busy trunk, lost-token regeneration, reply-timeout release, Reply Postponed, echo) and friendly-bohr's test_mstp.py (MAC clash, listen before joining) pass on it; safety-review's far-successor and one-poll-per-pass checks ported as tests/test_mstp_far_successor.py and pass. safety-review's own frame codec was not taken: its length field counts the data CRC ("length = data + 2") and it sends a data CRC on a zero-length frame, so its Token from 5 to 0x10 is `55 FF 00 10 05 00 02 73 00 00` where bacnet-stack's unit test (test/bacnet/datalink/crc: header 00 10 05 00 00, CRC 0x8C) and main's test give `55 FF 00 10 05 00 00 8C` |
 | MS/TP Who-Is range encoding | Already in main / checked | `f70dbb0`: test_ranged_who_is_uses_unsigned_limits decodes the limits with bacpypes3 (1000-2000) |
 | Server MS/TP read/write device kwarg | Already in main | |
-| Settings copy | Deferred | Phase 5 |
+| Settings copy | Ported | Phase 5 settings-copy commit: the Discovery labels and hints. "Routed networks" keeps its name (the connection panel and the help use it). The branch's Polling note was already in; its Routing and Writes copy is not taken: the audit's wording is newer and exact (auto BBMD before each broadcast scan; relinquish releases only lower slots bacpro wrote) |
 
 ## claude/friendly-bohr-lfjsoj (12 commits)
 
