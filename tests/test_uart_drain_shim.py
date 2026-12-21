@@ -16,7 +16,6 @@ the octets written to each terminal would have left the wire at
 BACNET_MSTP_BAUD, and makes the drain wait for it.
 """
 import os
-import pty
 import subprocess
 import sys
 
@@ -41,12 +40,16 @@ else:
 print(f"{time.perf_counter() - started:.4f}")
 """
 
-pytestmark = pytest.mark.skipif(not hasattr(os, "openpty"),
-                                reason="platform: pseudo-terminals need Linux or macOS")
+# termios and pty are POSIX modules, imported only by the child above: at the
+# top of this file they stopped the Windows suite at collection.  The shim is
+# an LD_PRELOAD library for bacnet-stack's Linux port, so it is Linux only.
+pytestmark = pytest.mark.skipif(not sys.platform.startswith("linux"),
+                                reason="platform: the UART shim is an LD_PRELOAD "
+                                       "library for bacnet-stack's Linux port")
 
 
 def _drain_time(how, preload):
-    master, slave = pty.openpty()
+    master, slave = os.openpty()
     try:
         env = dict(os.environ, BACNET_MSTP_BAUD="9600")
         if preload:
