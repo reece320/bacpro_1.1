@@ -812,6 +812,23 @@ skipped.
   passed each time. Left out on Windows, like the bacserv interop test.
   4 rows are still Not tested: BIP-7, MB-18, R24-1 and R24-3.
 
+* `17563b1` Accuracy: a Modbus TCP sweep named a unit from its first Read
+  Device Identification reply only. A pymodbus server whose basic objects
+  need two replies (More Follows) was listed with VendorName and without
+  ProductCode or MajorMinorRevision. The probe now reads the rest. Failing
+  test first, against pymodbus; MB-3's pymodbus evidence had never made
+  pymodbus split a reply, and now does.
+* Linux CI on ece31d9 (50854329110) failed: test_priority_switch_ui, 4
+  checks from one script, 1,316 other tests passed. It is the second CI
+  failure of this test, and never on Windows or here. The diagnostic from
+  d283925 shows the drawer stayed on AV 101 for 8 s after a click on Spare
+  AV 3. Reading app.js finds no path that puts AV 101 back once AV 103 is
+  open, so the click seems never to have reached the row handler. Not
+  reproduced in 6 runs with four busy loops, nor 4 with the browser
+  throttled 8x. The script now also records every click the page gets
+  and every change of the drawer heading, with times, so the next failure
+  shows which it is. Cause still unknown; not marked flaky or skipped.
+
 ## Findings not yet fixed
 
 * Every attempt of a read walks the source ladder: one datagram per source
