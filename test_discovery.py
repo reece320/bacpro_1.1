@@ -1191,18 +1191,25 @@ def test_discovery_speed_and_completeness():
         S.ip_client.demo_target = old_demo
 
     # The I-Am storm of a large site overflows a default receive buffer.
+    # Linux clamps the request to net.core.rmem_max and reports twice the
+    # clamped value.  Where the OS caps it below 1 MiB (208 KiB on a stock
+    # Ubuntu runner) an enlarged buffer therefore reads back as twice the
+    # cap, and one left alone as the default (rmem_default, at most the
+    # cap), so the check still tells them apart instead of being skipped.
     recv = next((e for e in S.ip_client.socks if e.get("role") == "recv"), None)
-    cap = None
-    try:
-        with open("/proc/sys/net/core/rmem_max") as fh:
-            cap = int(fh.read().strip())
-    except (OSError, ValueError):
-        pass
-    if recv is None or (cap is not None and cap < 1024 * 1024):
-        print("  SKIP  receive buffer check (OS caps it below 1 MiB)")
-    else:
+    check("the client has an I-Am receive socket", recv is not None,
+          [e.get("role") for e in S.ip_client.socks])
+    if recv is not None:
+        cap = None
+        try:
+            with open("/proc/sys/net/core/rmem_max") as fh:
+                cap = int(fh.read().strip())
+        except (OSError, ValueError):
+            pass
+        want = 1024 * 1024 if cap is None else min(1024 * 1024, 2 * cap)
         size = recv["sock"].getsockopt(_socket.SOL_SOCKET, _socket.SO_RCVBUF)
-        check("the I-Am receive buffer is enlarged", size >= 1024 * 1024, size)
+        check("the I-Am receive buffer is enlarged", size >= want,
+              f"{size} (want >= {want}; rmem_max {cap})")
 
 
 def main():
