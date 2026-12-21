@@ -4836,6 +4836,11 @@ async function loadDevice(refresh) {
     } catch (err) {
       state.settings = null;
     }
+    if (state.settings && state.settings.load_error && !state.loadErrorShown) {
+      // bacpro started on the defaults: say so once, whichever view is open.
+      state.loadErrorShown = true;
+      toast(state.settings.load_error, "warn", 20000);
+    }
     applyDensity();
     showPollInterval();
     if (state.view === "settings") renderMain();
@@ -5091,6 +5096,10 @@ async function loadDevice(refresh) {
       '<button class="btn ghost" id="settingsReset">' + icon("refresh") + " Reset to defaults</button>" +
       '<button class="btn primary" id="settingsSave">' + icon("check") + " Save settings</button>" +
       "</div></div>" +
+      (s.load_error
+        ? '<div class="warn-note settings-unreadable" role="status">' + esc(s.load_error) +
+          " Check the settings below and save them.</div>"
+        : "") +
       (s.save_error
         ? '<div class="warn-note settings-unsaved" role="status">The settings in use could not be ' +
           "saved to this machine (" + esc(s.save_error) + "). They apply until bacpro stops, " +

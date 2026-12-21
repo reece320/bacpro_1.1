@@ -16,6 +16,7 @@ still behaves.  Nothing here raises: a bad value falls back to the default.
 from __future__ import annotations
 
 import json
+import logging
 import os
 import threading
 
@@ -239,6 +240,7 @@ DEFAULTS = {key: default for key, (_, default) in SPEC.items()}
 
 _PATH = None
 _SAVE_ERROR = None        # why the last save() failed; None once one succeeds
+_LOAD_ERROR = None        # why the file could not be read at start (load())
 _STATE = dict(DEFAULTS)
 _STATE["enabled_types"] = list(DEFAULT_ENABLED)
 
@@ -251,14 +253,17 @@ def configure(path):
 
 
 def load():
+    global _LOAD_ERROR
+    _LOAD_ERROR = None
     if not _PATH or not os.path.exists(_PATH):
         return
     try:
         with open(_PATH, "r", encoding="utf-8") as handle:
             payload = json.load(handle)
-    except Exception:  # noqa: BLE001 - a corrupt file must never stop startup
-        return
-    if not isinstance(payload, dict):
+        if not isinstance(payload, dict):
+            raise ValueError("it is not a JSON object")
+    except Exception as exc:  # noqa: BLE001 - a corrupt file must never stop startup
+        _set_aside(exc)
         return
     with _LOCK:
         for key, (clean, _default) in SPEC.items():
@@ -272,11 +277,32 @@ def load():
             _STATE["enabled_types"] = sorted(OLD_DEFAULT_TYPES + NEW_POINT_TYPES)
 
 
+def _set_aside(exc):
+    """Keep an unreadable settings file as settings.json.unreadable, so the
+    first save cannot write over the site's settings, and say why."""
+    global _LOAD_ERROR
+    kept = _PATH + ".unreadable"
+    try:
+        os.replace(_PATH, kept)
+        where = f"the file was kept as {os.path.basename(kept)}"
+    except OSError as move_exc:
+        where = f"the file could not be moved aside either ({move_exc})"
+    _LOAD_ERROR = (f"The settings file could not be read ({exc}). bacpro is using "
+                   f"the defaults; {where}.")
+    logging.getLogger(__name__).warning("%s: %s", _PATH, _LOAD_ERROR)
+
+
+def load_error():
+    """Why the settings file could not be read at start, or None.  Cleared by
+    the next good save, once the settings in use are the operator's again."""
+    return _LOAD_ERROR
+
+
 def save():
     """Write the settings file.  A disk problem never breaks the app -- the
     values still apply for this session -- but it is kept for save_error(),
     so the reply can say the change was not saved."""
-    global _SAVE_ERROR
+    global _SAVE_ERROR, _LOAD_ERROR
     if not _PATH:
         return
     with _LOCK:
@@ -294,6 +320,7 @@ def save():
         _SAVE_ERROR = str(exc) or type(exc).__name__
     else:
         _SAVE_ERROR = None
+        _LOAD_ERROR = None
 
 
 def save_error():

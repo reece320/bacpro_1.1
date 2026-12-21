@@ -3818,6 +3818,8 @@ def _settings_payload():
     # The values apply either way; a disk that refused them means they are
     # for this session only, and the Settings view must say so.
     payload["save_error"] = settings.save_error()
+    # The file could not be read at start: bacpro is on the defaults.
+    payload["load_error"] = settings.load_error()
     return jsonify(payload)
 
 
