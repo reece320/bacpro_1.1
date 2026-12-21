@@ -35,6 +35,43 @@ Each fix started with a failing test.
 | 39458d3 | `inventory.py` `load` | An unreadable `inventory.json` started an empty list that was then saved over the old file. | The file is kept as `inventory.json.unreadable`, and a warning is logged. |
 | 8fd8bb3 | `modbus/api.py` `_audit` | A Modbus write or connect entry the command log could not take was lost without a trace. | The entry is written to the application log with its full text. |
 
+## Front end: catch blocks that do not use the error
+
+ESLint (`no-unused-vars`) flagged 26 `catch (err)` blocks in
+`static/app.js` that never look at the error. Each was read. Four of them
+hid a failure the operator needed to see, and are fixed:
+
+| Commit | Where | Before | After |
+|---|---|---|---|
+| d22e280 | `loadPriority` | A Priority_Array read that failed, or had not come back yet, was drawn as 16 NULL slots ("nothing commands this point"). | The slots show as unknown, the drawer says why, with a Retry, and the relinquish and write confirmations say the array was not read. |
+| a2798a8 | `loadPriority` | (found while fixing d22e280) An answer that arrived after the operator opened another point was drawn on that point. | Only the latest answer for the point on screen is drawn. |
+| 7eb8bde | `loadSettings` | With bacpro not answering, the Settings view asked for the settings again on every draw: 2156 requests in 3 s. | The view says the settings could not be read, with a Retry. |
+| 6046d0c | `loadAudit` | The Command log said "No commands issued yet" when it could not read the log. | It says the log could not be read, with a Retry. |
+
+The other 23 are deliberate. They now use a `catch` with no binding
+(`catch { ... }`), which says so, and ESLint treats an unused binding as
+an error.
+
+| Function | What is ignored | Why it is safe |
+|---|---|---|
+| `api` | A reply body that is not JSON | The status code still decides; the error path reports it. |
+| `loadPorts` | The MS/TP serial port list could not be fetched | The list says "Port scan failed". |
+| `pollMstp` | One MS/TP status poll failed | The next poll reports it; the connection pill shows the service state. |
+| `loadInterfaces` | The adapter list could not be fetched | A scan still runs on the default adapter. |
+| `selectDevice`, `backToSummary` | `history.pushState` refused (file:// or a locked-down browser) | Only the back button is affected. |
+| `refreshDeviceRow` | The Device object re-read for a scan row failed | The row keeps what the scan read; the points are already on screen. |
+| `drawerWidth`, `saveDrawerWidth`, the drawer resize handlers (x2), `uiState`, `saveUi`, `initSidebar` (x2), `toggleFieldCustomiser` | `localStorage` refused (private mode, quota) | Layout preferences only: they do not persist. |
+| `renderModbusView` | Clearing the Modbus traffic log failed | The panel is refreshed straight after and still shows the traffic. |
+| `refreshTraffic` | The Modbus traffic fetch failed | The panel keeps its last contents. |
+| `modRefreshStatus` | The Modbus status fetch failed | The view keeps its last state; the connection pill says the service is offline. |
+| `loadModbusPorts` | The Modbus serial port list could not be fetched | The list keeps its last contents. |
+| `refreshBbmd` | The BBMD status fetch failed | The Network view keeps its last state; the connection pill says the service is offline. |
+| `refreshStatus` | The status fetch failed | It sets the connection pill to "Service offline". |
+| `restoreFromHash` | Restoring a device from the inventory failed on reload | The empty start screen is shown. |
+
+`loadBinaryTexts` already had no binding: Active_Text and Inactive_Text are
+labels, and without them the drawer says Active and Inactive.
+
 ## Current handlers
 
 Handlers found: 139.
