@@ -21,10 +21,11 @@ import pytest
 import testenv
 
 from bacnet import mstp
+from bacnet.client import BacnetTimeout
 from bacnet.mstp import (
     BROADCAST_MAC, FRAME_DATA_EXPECTING_REPLY, FRAME_DATA_NOT_EXPECTING_REPLY,
     FRAME_POLL_FOR_MASTER, FRAME_REPLY_TO_POLL, FRAME_TOKEN, MstpClient,
-    FrameReceiver, MstpTimeout, MstpTransport, apdu_to_npdu,
+    FrameReceiver, MstpTransport, apdu_to_npdu,
     build_frame, npdu_to_apdu,
 )
 from bacnet.mstp_sim import FakeSerial, MstpSlaveSim, make_bus, make_trunk
@@ -236,20 +237,26 @@ def test_confirmed_request_npdu_sets_expecting_reply():
 
 
 def test_mstp_client_header_advertises_480_and_no_segmentation():
+    # A real transport on a port that never answers: only its request() is
+    # replaced, so the client's route and invoke-ID calls are the real ones.
+    # (A bare stand-in with request() alone made every call fail on
+    # route_for before anything was sent, and this test checked nothing.)
     sent = []
+    transport = MstpTransport(_Capture(), mac=1)
 
-    class _T:
-        def request(self, apdu, mac, expecting, timeout):
-            sent.append(apdu)
-            raise MstpTimeout("x")
+    def request(apdu, dest, expecting_reply=True, timeout=3.0, **route):
+        sent.append(apdu)
+        raise mstp.MstpReplyLost("captured")
 
-    client = MstpClient(_T())
-    with pytest.raises(Exception):
+    transport.request = request
+    client = MstpClient(transport)
+    with pytest.raises(BacnetTimeout):
         client.read_property(2, 0, 1, 85, retries=0)
-    with pytest.raises(Exception):
+    with pytest.raises(BacnetTimeout):
         client.read_property_multiple(2, [(0, 1, [85])])
-    with pytest.raises(Exception):
+    with pytest.raises(BacnetTimeout):
         client.write_property(2, 1, 1, 85, 1.0, priority=8)
+    assert len(sent) == 3, sent
     for apdu in sent:
         assert apdu[0] == 0x00, "SA must be clear: the MS/TP client cannot reassemble"
         assert apdu[1] == 0x03, "max-APDU code 3 = 480 octets"
