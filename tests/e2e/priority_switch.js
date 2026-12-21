@@ -31,9 +31,26 @@ const check = (id, ok, detail) =>
     // Straight away, as an operator moving down the list does: no wait for
     // the drawer to finish sliding in.
     await page.$eval(`tr.vrow[data-key="${otherKey}"]`, (row) => row.click());
-    await page.waitForFunction(
-      (name) => (document.querySelector("#drawer .drawer-head") || {}).textContent.includes(name),
-      "Spare AV 3", { timeout: 8000 });
+    const switched = await page.waitForFunction(
+      (name) => ((document.querySelector("#drawer .drawer-head") || {}).textContent || "").includes(name),
+      "Spare AV 3", { timeout: 8000 }).then(() => true, () => false);
+    if (!switched) {
+      // Say what was on screen instead, so a failure on CI can be read.
+      const seen = await page.evaluate((key) => {
+        // innerText: what is visible (the drawer keeps hidden notes in place).
+        const text = (sel) => ((document.querySelector(sel) || {}).innerText || "")
+          .replace(/\s+/g, " ").trim().slice(0, 160);
+        return {
+          head: text("#drawer .drawer-head"),
+          drawerHidden: !!(document.querySelector("#drawer") || {}).hidden,
+          rows: document.querySelectorAll("tr.vrow").length,
+          otherRow: !!document.querySelector(`tr.vrow[data-key="${key}"]`),
+          status: text("#statusUpdated"),
+          toast: text(".toast:last-child"),
+        };
+      }, otherKey);
+      throw new Error("the drawer did not switch to Spare AV 3: " + JSON.stringify(seen));
+    }
     // Past the late answer and at least one live poll, which redraws the slots.
     await page.waitForTimeout(4000);
     const shown = await slots();

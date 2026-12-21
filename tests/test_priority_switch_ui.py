@@ -88,10 +88,12 @@ def run():
 def test_priority_switch_ui(run, check):
     results = run["results"]
     row = results.get(check)
-    assert row is not None, f"not run: {check} (script: {sorted(results)})"
-    assert row["ok"], row["detail"]
     extra = [r for r in results.values() if r["id"] not in CHECKS and not r["ok"]]
-    assert not extra, extra
+    # Plain strings: pytest shortens a list message, which hid the detail.
+    why = "; ".join(f"{r['id']}: {r['detail']}" for r in extra)
+    assert row is not None, f"not run: {check} ({why or sorted(results)})"
+    assert row["ok"], row["detail"]
+    assert not extra, why
 
 
 def test_nothing_was_written(run):
