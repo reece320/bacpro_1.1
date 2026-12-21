@@ -90,7 +90,7 @@ def test_encoding():
               decoded.deviceInstanceRangeHighLimit == high,
               decoded.deviceInstanceRangeHighLimit)
     except ImportError:
-        print("  SKIP  bacpypes3 not installed (oracle check)")
+        testenv.skip("bacpypes3 not installed (oracle check)")
 
     # A one-octet limit must not grow: 7 -> 0x09 0x07.
     check("single-octet limit", enc.ctx_uint(0, 7).hex() == "0907", enc.ctx_uint(0, 7).hex())
@@ -567,7 +567,7 @@ def test_real_stack_interop():
         from bacpypes3.local.device import DeviceObject
         from bacpypes3.pdu import IPv4Address
     except Exception as exc:  # pragma: no cover - optional dependency
-        print(f"  SKIP  bacpypes3 not available ({exc})")
+        testenv.skip(f"bacpypes3 not available ({exc})")
         return
 
     port = _free_udp_port()
@@ -674,7 +674,7 @@ def test_rpm_encoding():
         from bacpypes3.basetypes import PropertyReference
         from bacpypes3.primitivedata import ObjectIdentifier
     except Exception as exc:  # pragma: no cover
-        print(f"  SKIP  bacpypes3 not available ({exc})")
+        testenv.skip(f"bacpypes3 not available ({exc})")
         return
 
     spec = ReadAccessSpecification(
