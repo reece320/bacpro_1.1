@@ -1897,11 +1897,21 @@ def _dict_text(value: dict) -> str:
     return f"{value.get('type')}:{value.get('instance')}"
 
 
-def format_value(value, obj_type: int, state_text=None):
+def format_value(value, obj_type: int, state_text=None, binary_text=None):
+    """The present value as the table and the export show it.
+
+    ``binary_text`` is a binary object's {"active", "inactive"} texts: the
+    state is then named in the controller's words next to On/Off
+    ("On (Occupied)"), unless the text only repeats the word.
+    """
     if value is None:
         return "\u2014"
     if obj_type in (3, 4, 5) and isinstance(value, int):
-        return "On" if value else "Off"
+        word = "On" if value else "Off"
+        text = (binary_text or {}).get("active" if value else "inactive")
+        if text and text.lower() not in (word.lower(), "active" if value else "inactive"):
+            return f"{word} ({text})"
+        return word
     if obj_type in (13, 14, 19) and isinstance(value, int):
         if state_text and 1 <= value <= len(state_text) and state_text[value - 1]:
             return state_text[value - 1]
@@ -2151,6 +2161,43 @@ def _live_props(obj: dict, key: str) -> list:
     return props
 
 
+def _read_binary_texts(address, object_ids, key: str, batch_size: int,
+                       device=None) -> dict:
+    """Active_Text and Inactive_Text for the binary objects of a walk.
+
+    A pass of its own after the metadata, never folded into it: the texts
+    are optional, and a controller that drops a request naming a property
+    it lacks would otherwise lose names and values with them.  One request
+    per batch of binary objects; skipped on a controller without
+    ReadPropertyMultiple (two ReadProperty requests per point) and on any
+    failure -- the drawer still reads them when a point opens.  What comes
+    back also fills the drawer's cache (``BINARY_TEXT``).
+    """
+    ids = [(t, i) for t, i in object_ids if t in (3, 4, 5)]
+    if not ids or key in RPM_UNSUPPORTED:
+        return {}
+    groups = [[(t, i, [INACTIVE_TEXT, ACTIVE_TEXT]) for t, i in batch]
+              for batch in _batches(ids, batch_size)]
+    try:
+        data = _parallel_read_many(address, groups, key, device=device)
+    except Exception:  # noqa: BLE001 - labels are a nicety, never an error
+        return {}
+    out = {}
+    for t, i in ids:
+        if (t, i) not in data:
+            continue
+        got = data[(t, i)]
+        texts = {}
+        for prop, name in ((ACTIVE_TEXT, "active"), (INACTIVE_TEXT, "inactive")):
+            value = got.get(prop)
+            if isinstance(value, str) and value.strip():
+                texts[name] = value.strip()
+        BINARY_TEXT[(key, t, i)] = {f"{n}_text": v for n, v in texts.items()}
+        if texts:
+            out[(t, i)] = texts
+    return out
+
+
 def read_metadata_batch(address, inst: int, object_ids, with_live: bool = False,
                         device=None) -> list[dict]:
     """Names, descriptions (and optionally live values) for many objects.
@@ -2264,6 +2311,7 @@ def read_metadata_batch(address, inst: int, object_ids, with_live: bool = False,
         ])
     state_data = (_parallel_read_many(address, state_groups, key, device=device)
                   if state_groups else {})
+    binary = _read_binary_texts(address, object_ids, key, batch_size, device)
 
     out = []
     for obj_type, obj_instance in object_ids:
@@ -2286,6 +2334,9 @@ def read_metadata_batch(address, inst: int, object_ids, with_live: bool = False,
             "name": name or f"{OBJECT_SHORT.get(obj_type, obj_type)}-{obj_instance}",
             "description": description or "",
             "state_text": state_text,
+            # Active_Text and Inactive_Text: never in state_text, which the
+            # console builds multi-state editors and writes from.
+            "binary_text": binary.get((obj_type, obj_instance)),
             # Until the priority array is read, a value object that may have
             # one counts as commandable: the console then reads it, and a
             # point without one becomes a direct write.  Counting it as not
@@ -2302,7 +2353,8 @@ def read_metadata_batch(address, inst: int, object_ids, with_live: bool = False,
             units_id = (values.get(PROPERTIES["units"])
                         if obj_type in ANALOG_TYPES else None)
             item["present_value"] = json_safe(present)
-            item["present_value_display"] = format_value(present, obj_type, state_text)
+            item["present_value_display"] = format_value(present, obj_type, state_text,
+                                                         item["binary_text"])
             item["units_id"] = units_id
             item["units"] = unit_label(units_id)
             item["status_flags"] = json_safe(flags)
@@ -2427,7 +2479,7 @@ def read_live_batch(address, objects, device=None) -> list[dict]:
             flags = obj["status_flags"]
         item["present_value"] = json_safe(present)
         item["present_value_display"] = format_value(
-            present, obj["type"], obj.get("state_text"))
+            present, obj["type"], obj.get("state_text"), obj.get("binary_text"))
         if units_id is None and obj.get("units_id") is not None:
             units_id = obj["units_id"]
         item["units_id"] = units_id
@@ -4353,15 +4405,16 @@ def api_write():
     # Keep the cached row in step so a poll that reuses the cache in the next
     # couple of seconds shows the value we just wrote, not the pre-write one.
     cached = CACHE.get(f"{kind}:{addr}/{device_instance}")
-    state_text = None
+    state_text = binary_text = None
     if cached:
         for o in cached.get("objects", []):
             if o["type"] == obj_type and o["instance"] == instance:
                 state_text = o.get("state_text")
+                binary_text = o.get("binary_text")
                 if new_value is not None:
                     o["present_value"] = json_safe(new_value)
                     o["present_value_display"] = format_value(
-                        new_value, obj_type, o.get("state_text"))
+                        new_value, obj_type, state_text, binary_text)
                 if flags is not None:
                     o["status_flags"] = json_safe(flags)
                     o["status"] = status_from_flags(flags) or o.get("status")
@@ -4373,7 +4426,8 @@ def api_write():
         "audit": entry,
         "written": WRITTEN.get(wkey),
         "present_value": json_safe(new_value),
-        "present_value_display": format_value(new_value, obj_type, state_text),
+        "present_value_display": format_value(new_value, obj_type, state_text,
+                                              binary_text),
         "status_flags": json_safe(flags),
         "status": status_from_flags(flags),
         "priority_array": json_safe(priority_array),

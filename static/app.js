@@ -2985,8 +2985,12 @@ async function loadDevice(refresh) {
       (state.noPriorityArray[pointKey(o)] === true || o.commandable === false);
   }
 
+  // The drawer's texts for a binary point: read when it opened, or carried
+  // on the row by the point list (Phase 5 item 7).
   function binaryTexts(o) {
-    return state.binaryText[pointKey(o)] || { active: "", inactive: "" };
+    const row = o.binary_text || {};
+    return state.binaryText[pointKey(o)] ||
+      { active: row.active || "", inactive: row.inactive || "" };
   }
 
   function binaryLabel(o, value) {
@@ -3448,7 +3452,13 @@ async function loadDevice(refresh) {
    * showed the bare number until then). */
   function formatDisplay(o, value) {
     if (value === null || value === undefined) return "—";
-    if (o.type === 3 || o.type === 4 || o.type === 5) return value ? "On" : "Off";
+    if (o.type === 3 || o.type === 4 || o.type === 5) {
+      // As the server's format_value: the controller's word next to On/Off.
+      const word = value ? "On" : "Off";
+      const text = binaryTexts(o)[value ? "active" : "inactive"];
+      const plain = [word.toLowerCase(), value ? "active" : "inactive"];
+      return text && !plain.includes(text.toLowerCase()) ? `${word} (${text})` : word;
+    }
     if ((o.type === 13 || o.type === 14 || o.type === 19) && o.state_text &&
         o.state_text[value - 1]) return o.state_text[value - 1];
     if (ANALOG.has(o.type)) {

@@ -204,7 +204,7 @@ def test_multistate_with_and_without_state_text(loaded):
     ((2, 1), 20.0, "20.00", 62),              # AV (commandable)
     ((3, 1), 1, "On", None),                  # BI
     ((4, 1), 0, "Off", None),                 # BO
-    ((5, 1), 1, "On", None),                  # BV
+    ((5, 1), 1, "On (Occupied)", None),       # BV with Active_Text
     ((13, 1), 2, "2", None),                  # MSI without State_Text
     ((14, 1), 1, "Low", None),                # MSO
     ((19, 1), 3, "Off", None),                # MSV
@@ -220,13 +220,52 @@ def test_every_default_point_type_reads_back_as_the_device_holds_it(loaded, key,
         assert row["units_id"] == units_id
 
 
+def test_the_table_shows_the_devices_binary_texts(loaded):
+    """Phase 5 item 7: the point list carries Active_Text and Inactive_Text
+    as the device has them, and the display (which the table and the CSV
+    use) names the state in the device's words next to On/Off.  A point
+    without texts keeps the plain word and carries no texts."""
+    bv = loaded["rows"][(5, 1)]
+    assert bv["binary_text"] == {"active": "Occupied", "inactive": "Unoccupied"}, bv
+    assert bv["present_value_display"] == "On (Occupied)"
+    bo = loaded["rows"][(4, 1)]
+    assert not bo.get("binary_text"), bo
+    assert bo["present_value_display"] == "Off"
+    # Never passed on as State_Text: the console builds multi-state editors
+    # and writes from that list.
+    assert not bv.get("state_text")
+
+
 def test_binary_texts_are_the_devices(loaded, dev, server):
-    """The table shows On/Off; the drawer reads the device's own texts when
-    it opens (/api/binary_texts), so they must come through as the device
-    has them, and a point without texts gets none."""
+    """The drawer reads the device's own texts when it opens
+    (/api/binary_texts), so they must come through as the device has them,
+    and a point without texts gets none."""
     api = server.app.test_client()
     base = f"/api/binary_texts?address=127.0.0.1:{dev.port}&device={INST}"
     got = api.get(f"{base}&object_type=5&instance=1").get_json()
     assert got == {"active_text": "Occupied", "inactive_text": "Unoccupied"}, got
     got = api.get(f"{base}&object_type=4&instance=1").get_json()
     assert got == {}, got
+
+
+def test_a_write_reply_and_the_cache_keep_the_devices_binary_words(loaded, dev, server):
+    """After a write the reply and the cached row (which the next poll
+    reuses) still name the state in the device's words.  Last in the file:
+    it changes the device, and puts the value back."""
+    api = server.app.test_client()
+    addr = f"127.0.0.1:{dev.port}"
+    target = {"address": addr, "object_type": 5, "instance": 1, "device_instance": INST,
+              "point_name": "Occupancy", "device_name": "B3-Accuracy",
+              "priority": 8, "confirm_no_priority_array": True}
+    try:
+        res = api.post("/api/write", json=dict(target, value=False))
+        body = res.get_json()
+        assert res.status_code == 200, body
+        assert body["present_value"] == 0, body
+        assert body["present_value_display"] == "Off (Unoccupied)", body
+        cached = server.CACHE.get(server._dev_key(addr, INST)) or {}
+        row = next(o for o in cached.get("objects", [])
+                   if o["type"] == 5 and o["instance"] == 1)
+        assert row["present_value_display"] == "Off (Unoccupied)", row
+    finally:
+        api.post("/api/write", json=dict(target, value=True))

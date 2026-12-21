@@ -1,6 +1,9 @@
 // A Binary Input shows the controller's own state text (Active_Text /
 // Inactive_Text) in the drawer, as binary outputs and values already did.
 // Usage: node bi_texts.js <baseUrl> <target>
+// Phase 5 item 7: the table and the CSV export name the state in the
+// controller's words too ("On (Proven)"), before any drawer is opened.
+const fs = require("fs");
 const { chromium } = require("playwright");
 
 const [base, target] = process.argv.slice(2);
@@ -10,7 +13,7 @@ const check = (id, ok, detail) =>
 
 (async () => {
   const browser = await chromium.launch();
-  const page = await browser.newPage({ viewport: { width: 1366, height: 768 } });
+  const page = await browser.newPage({ viewport: { width: 1366, height: 768 }, acceptDownloads: true });
   const errors = [];
   page.on("pageerror", (e) => errors.push(String(e)));
   try {
@@ -20,6 +23,23 @@ const check = (id, ok, detail) =>
     await page.waitForSelector('.sum-row[data-inst="1001"]', { timeout: 30000 });
     await page.click('.sum-row[data-inst="1001"]');
     await page.waitForSelector("#pointSearch", { timeout: 30000 });
+
+    // The table, before any drawer has been opened.
+    const cell = async (key) => ((await page.textContent(`tr.vrow[data-key="${key}"] td.pv`)) || "").trim();
+    await page.waitForSelector('tr.vrow[data-key="3:101"] td.pv');
+    const t101 = await cell("3:101");
+    const t103 = await cell("3:103");
+    const t102 = await cell("3:102");
+    check("the table names an active state in the device's words", t101 === "On (Proven)", t101);
+    check("the table names an inactive state in the device's words", t103 === "Off (No Flow)", t103);
+    check("the table keeps On/Off for a point without texts", /^(On|Off)$/.test(t102), t102);
+    // The CSV carries what the table shows.
+    const [dl] = await Promise.all([page.waitForEvent("download"), page.click("#exportCsv")]);
+    const csv = fs.readFileSync(await dl.path(), "utf8");
+    const line = (inst) => csv.split(/\r?\n/).find((l) => new RegExp(`^"Binary Input","${inst}",`).test(l)) || "";
+    check("the CSV names the state in the device's words",
+      /"On \(Proven\)"/.test(line(101)) && /"Off \(No Flow\)"/.test(line(103)),
+      `${line(101)} | ${line(103)}`);
 
     // BI 101 is active, with Active_Text "Proven"; BI 103 is inactive, "No Flow".
     await page.click('tr.vrow[data-key="3:101"]');

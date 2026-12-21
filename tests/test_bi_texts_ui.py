@@ -5,6 +5,8 @@ The drawer read Active_Text and Inactive_Text together with the priority
 array, which is fetched only for commandable objects, so a Binary Input
 showed "Active" where the controller says "Proven" or "Alarm".  The texts
 now come from their own route, /api/binary_texts, for any binary object.
+Since Phase 5 item 7 the table and the CSV export name the state in the
+controller's words too ("On (Proven)").
 
 The controller is a simulator on loopback in this process: AHU-1 with BI 101
 (active) and BI 103 (inactive) given texts, BI 102 without.
@@ -26,6 +28,10 @@ from bacnet import simulator as simmod  # noqa: E402
 import testenv  # noqa: E402
 
 CHECKS = [
+    "the table names an active state in the device's words",
+    "the table names an inactive state in the device's words",
+    "the table keeps On/Off for a point without texts",
+    "the CSV names the state in the device's words",
     "an active Binary Input shows its Active_Text",
     "an inactive Binary Input shows its Inactive_Text",
     "the state word stays next to the text",
