@@ -150,6 +150,7 @@
     priorityRead: "reading",
     priorityError: "",
     prioritySeq: 0,          // the latest priority-array request; older answers are dropped
+    settingsError: "",       // why the last settings fetch failed ("" once it worked)
     live: true,
     loading: false,
     loadError: null,         // message shown when a device could not be read
@@ -4906,8 +4907,13 @@ async function loadDevice(refresh) {
   async function loadSettings() {
     try {
       state.settings = await api("/api/settings");
+      state.settingsError = "";
     } catch (err) {
-      state.settings = null;
+      // Keep the last settings bacpro sent, if any: they are still what it
+      // runs on.  The Settings view says the fetch failed instead of asking
+      // again on every draw (which, with bacpro not answering, was a tight
+      // loop of requests).
+      state.settingsError = (err && err.message) || String(err);
     }
     if (state.settings && state.settings.load_error && !state.loadErrorShown) {
       // bacpro started on the defaults: say so once, whichever view is open.
@@ -5121,6 +5127,19 @@ async function loadDevice(refresh) {
   function renderSettingsView() {
     const main = $("#main");
     const s = state.settings;
+    if (!s && state.settingsError) {
+      main.innerHTML =
+        '<div class="empty"><div class="empty-mark">' + icon("gear") +
+        "</div><h3>Settings</h3><p></p>" +
+        '<button type="button" class="btn" id="settingsRetry">Retry</button></div>';
+      main.querySelector("p").textContent =
+        `The settings could not be read from bacpro (${state.settingsError}).`;
+      $("#settingsRetry").addEventListener("click", () => {
+        state.settingsError = "";
+        renderSettingsView();
+      });
+      return;
+    }
     if (!s) {
       main.innerHTML =
         '<div class="empty"><div class="empty-mark">' + icon("gear") +
