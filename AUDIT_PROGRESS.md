@@ -752,14 +752,24 @@ skipped.
   (docs/audit/soak_head.json when it ends). One spot run after the fix:
   load_3000 at 40 ms and 2 % loss took 5.64 s, against a 2 s target that
   BENCH.md did not measure at that condition; part of the matrix rerun.
+* 21 Dec 10:50 UTC: the 4-hour soak was stopped at the owner's request
+  ("Skip the soak"), 16 minutes in. It has no 4-hour result. The last
+  interim result (10 minutes, docs/audit/soak_interim_10min.json) passed:
+  no failed requests, every large poll returned 3,000 points, 43 threads
+  and 10 file descriptors throughout. Its first-hour-against-last-hour
+  checks compare one sample with itself, so it says nothing about leaks
+  or slowdown over hours. The 4-hour soak goes in AUDIT_REPORT.md as not
+  done.
 * Section 5 Modbus types are done: BADC/DCBA, 64-bit types, scaling, bit
   extraction, and a write confirmation showing the registers
   (ad726ee..ae6f198).
 * Section 5 builds are all done: Modbus types (ad726ee..ae6f198), the
   BACnet UDP port (1fb3558), the value editors (13bb4e2..334c237).
 * Phase 6 is under way: the safety, security and robustness findings above
-  are fixed (2ae7874..77247e6). Still open: the Windows firewall test rule,
-  SO_EXCLUSIVEADDRUSE, named skips, exe and installer smoke test.
+  are fixed (2ae7874..77247e6). The exe and installer are built and
+  smoke-tested in CI (Windows run 50051563303: exe demo scan, load, write
+  and relinquish; installer install, start and uninstall). Still open: the
+  Windows firewall test rule, SO_EXCLUSIVEADDRUSE, named skips.
 * Phase 7 is nearly done: swallowed errors, lint, dead code, README as a
   user guide, CHANGELOG, clause citations and SITE_TEST.md are done
   (above). Still open: README screenshots (with Phase 5), then the release
@@ -771,8 +781,8 @@ skipped.
   it is cheap): BVLC Forwarded-NPDU and foreign-device renewal against a
   bacpypes3 BBMD; Tframe_abort and the 501-octet limit with frames built by
   the test; Modbus gateway exceptions 10/11 against pymodbus.
-* Phase 4 after the soak: rerun the full matrix on base and head with the
-  updated bench.py (quiet machine) and refresh BENCH.md.
+* Phase 4: rerun the full matrix on base and head with the updated
+  bench.py (quiet machine) and refresh BENCH.md.
 * Windows CI shows "2 skipped" in pytest and test_rs485_pty "0 passed"
   (pty-only legacy script); test_adapters 81 vs 85 and test_scale 19 vs 20 on Linux. Name each skip
   and decide (Phase 6).

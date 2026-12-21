@@ -15,7 +15,8 @@ Raw results:
 
 * `bench_base.json` and `bench_head.json`: the full matrix, with head at
   c65e507, before the fixes below;
-* `soak_head.json`: the 4-hour soak.
+* `soak_interim_10min.json`: the first 10 minutes of the soak. The
+  4-hour soak was stopped at the owner's request and has no result.
 
 ## Targets
 
@@ -88,4 +89,7 @@ time a driver:
 * wrote and relinquished every 5 min;
 * scanned every 15 min.
 
-The result is in `soak_head.json`, and the verdict is in AUDIT_PROGRESS.md.
+The 4-hour run was stopped at the owner's request after 16 minutes, so
+there is no 4-hour result. The last interim result, at 10 minutes, is in
+`soak_interim_10min.json`; it shows no failed requests or short polls,
+but is too short to show leaks or slowdown. See AUDIT_PROGRESS.md.
