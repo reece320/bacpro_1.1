@@ -8,7 +8,7 @@ const { chromium } = require("playwright");
 const [base, target, inst, slowKey, otherKey] = process.argv.slice(2);
 const results = [];
 const check = (id, ok, detail) =>
-  results.push({ id, ok: !!ok, detail: detail === undefined ? "" : String(detail).slice(0, 600) });
+  results.push({ id, ok: !!ok, detail: detail === undefined ? "" : String(detail).slice(0, 2400) });
 
 (async () => {
   const browser = await chromium.launch();
@@ -26,6 +26,28 @@ const check = (id, ok, detail) =>
     await page.click(`.sum-row[data-inst="${inst}"]`);
     await page.waitForSelector("#pointSearch", { timeout: 30000 });
 
+    // A record for the failure message: every click the page receives (in the
+    // capture phase, before any handler) and every change of the drawer's
+    // heading, with the time.  It tells a click that never arrived from a
+    // drawer that switched and was put back.
+    await page.evaluate(() => {
+      const t0 = window.performance.now();
+      const ms = () => Math.round(window.performance.now() - t0);
+      const log = (window.__switchLog = []);
+      document.addEventListener("click", (e) => {
+        const tr = e.target && e.target.closest ? e.target.closest("tr[data-key]") : null;
+        log.push(`${ms()} click ${tr ? tr.dataset.key : e.target.tagName}` +
+          (tr ? (tr.isConnected ? "" : " (detached)") : "") + (e.isTrusted ? " trusted" : ""));
+      }, true);
+      let last = "";
+      const watch = () => {
+        const head = document.querySelector("#drawer .drawer-head h2");
+        const now = head ? head.textContent : "(none)";
+        if (now !== last) { log.push(`${ms()} drawer ${now}`); last = now; }
+      };
+      new window.MutationObserver(watch).observe(document.body, { childList: true, subtree: true });
+      watch();
+    });
     await page.click(`tr.vrow[data-key="${slowKey}"]`);
     await page.waitForSelector("#drawer:not([hidden]) #prioTable", { timeout: 8000 });
     // Straight away, as an operator moving down the list does: no wait for
@@ -47,6 +69,7 @@ const check = (id, ok, detail) =>
           otherRow: !!document.querySelector(`tr.vrow[data-key="${key}"]`),
           status: text("#statusUpdated"),
           toast: text(".toast:last-child"),
+          log: (window.__switchLog || []).slice(-30),
         };
       }, otherKey);
       throw new Error("the drawer did not switch to Spare AV 3: " + JSON.stringify(seen));
