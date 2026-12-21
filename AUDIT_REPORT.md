@@ -1,0 +1,248 @@
+# bacpro v1.10 audit report
+
+**Status: draft.** Phase 5 and decisions A and B are waiting for the owner.
+The full release gate has not been run (section 5). This report will be
+brought up to date when those are settled; until then each figure says
+which commit it was measured on.
+
+Branch audit/v1.10, against main at c0991fa (v1.9.0). Nothing is merged,
+tagged or released. VERSION still reads 1.9.0.
+
+The order follows the brief: safety, then accuracy, then speed, then
+everything not done. CHANGELOG.md lists each change with its commit.
+AUDIT_PROGRESS.md has the detail, including test counts before and after
+each fix. CONFORMANCE.md is the rule-by-rule record.
+
+All testing was on loopback, inside a network namespace with no route
+out. The test parties were:
+
+* bacpro's own simulators;
+* bacpypes3 0.2.0 (devices, a BBMD, a foreign device and a router);
+* pymodbus 3.16.3 (TCP and RTU, server and client);
+* bacnet-stack's bacserv on MS/TP, through virtual serial pairs;
+* tshark, to dissect recorded exchanges.
+
+Nothing here has been tried on a real site. SITE_TEST.md is the plan for
+that: read-only steps first, then writes only to a spare point you name.
+
+This is not a claim of compliance or certification. CONFORMANCE.md shows
+which rules have an independent test, which were not tested, and why.
+
+## 1. Safety
+
+### Kept from v1.9
+
+Every safety fix in DEFECTS.md is still in place, and each has a test in
+the suite:
+
+* every write and relinquish needs a confirmation naming the controller,
+  its address, the object, the point, the value and the priority;
+* priorities 1 and 2 need a second, explicit step, and the server refuses
+  them without it;
+* relinquish is limited: the slot you choose and, with "relinquish all",
+  only the lower slots bacpro itself wrote this session (the Decisions
+  section of AUDIT_PROGRESS.md explains why this overrides D-01);
+* a write is sent once, on a proven route, and is never redirected;
+* Modbus unit, address and value are refused when out of range, never
+  masked;
+* the MS/TP token rules (the adopted MS/TP stack keeps main's rules; the
+  token contest is in AUDIT_PROGRESS.md, section 3a).
+
+### Defects found in this audit and fixed
+
+Each began with a test that failed on the code before the fix.
+
+| Commit | What could go wrong before |
+|---|---|
+| 258efea | A write to a routed controller that had not been scanned landed on the router's own Device object. bacpro now reads the target's identity first and sends a targeted Who-Is before any request. Error replies never create routes. |
+| 4dfb8a0, 13bb4e2 | A value object without a priority array (optional on Analog, Binary, Multi-state, Integer, Large Analog and Positive Integer Values) was written "at P8". The console then claimed to hold slot 8 and offered relinquish, but the device had replaced its value for good. Now this needs its own confirmation ("direct write, cannot be relinquished"), and relinquish is refused with nothing sent. |
+| bf743d1 | Integer and Positive Integer Value writes went through a float, and widths over 32 bits were sent. They are now exact and limited to 32 bits. bacpypes3 0.2.0 itself sends 2**40 as 0. |
+| b4892e2 | An MS/TP address over 254 was masked. A write to "mstp:258" changed the controller at MAC 2 (60.15 to 77.0) and then reported "No reply from MAC 258". It is refused at every layer now. |
+| d1d3b7a | A Max_Master that did not fit was silently changed, which changed the stations being polled. It is refused instead. |
+| 2ae7874 | A failed Modbus write did not say whether the device may have applied it, and was not always in the command log. It says which now (sent and not confirmed, or exceptions 4, 5 and 11, against never sent, or exceptions 1, 2, 3, 6 and 10), and every failed write is logged. |
+| 42a4c45 | A write held off by a higher priority read as done. The answer now names the priority in control and the present value. |
+
+### Ported from the other branches
+
+These came from the safety-review and vigilant branches
+(BRANCH_RECONCILIATION.md):
+
+* NaN, infinity, multi-state 0 and mistyped binary values are refused
+  before sending (574642a);
+* priority 6 is refused (3702516);
+* relinquish is limited, as above (e81137d);
+* invoke IDs are reserved, a write goes out on one rung, and late replies
+  are accepted (059b340, 6677ec6);
+* an unnamed request never goes to Device 0 (ee40793);
+* Modbus unit 0 (broadcast) is refused by the master itself (f502261).
+
+### Weakened
+
+Nothing. Two speed targets are missed because meeting them would loosen a
+network-load guard (decision A) or open more connections at once
+(decision B). Both wait on the owner (section 3).
+
+## 2. Accuracy
+
+### Fixed in this audit
+
+Each began with a failing test. N1 and N7 were on the brief's list; the
+rest were found during the audit. Most were found by an independent party:
+bacpypes3, pymodbus, tshark, or a browser driven against them.
+
+| Commit | What was shown wrong before |
+|---|---|
+| d5e3b45, 6556c2c | When one RPM batch of a poll was lost, its rows kept the previous poll's values with no mark (48 of 300 rows in the Windows CI case). Those rows are now marked as last values on screen, in the drawer, in the status bar and in exports. |
+| e6a5682 | A controller that slowed down once was shown as not answering for good. |
+| 3bb90ae | A controller that stopped answering RPM stopped showing live values. |
+| d22e280, a2798a8 | A priority array that had not been read was drawn as 16 NULL slots. One that arrived after another point was opened was drawn on that point. |
+| b0e3ab2 | The drawer's main value was the commanded slot, not Present_Value: a fan in hand showed "Stopped" while running. Decimal places reached only some views. |
+| bd5adfe | NaN or infinity broke the page load, 0.004 showed as "0.00", and a multi-state input without State_Text showed nothing. |
+| bdbccda | A Binary Input did not show the controller's own state texts. |
+| d1c6e1e | Every CharacterString was decoded as UTF-8, whatever character set it named: a UCS-2 name showed as "\x00Z\x00o..." (N1, from the brief's list). |
+| b898d4b | The vendor table held two entries, so a controller whose Vendor_Name could not be read showed as "Vendor N" (N7, from the brief's list). It now has the 1,708 ASHRAE assigned IDs. |
+| 8ee4554, 584ea97, 7702296 | Values that were cut short, of the wrong width or of the wrong type were misread rather than refused. Nested constructed values were decoded wrongly. |
+| ad726ee, ae6f198 | A Modbus read in an unknown format was shown as a 32-bit number. A float register holding NaN or infinity was not named as such. |
+| b4ad634 | A Modbus RTU unit whose reply came back garbled during a sweep was counted silent. It is asked again, and if it garbles again it is listed as garbled. |
+| 5fb1281 | Modbus RTU accepted 7 data bits, which drop the top bit of every frame byte. It is refused now. |
+| 557cac5 | A sweep through a gateway listed a unit as online, with the gateway's data, when the gateway answered Read Device Identification itself but returned 0x0B for every read. |
+| 66c470a | Every date read "None:None". Dates and times now read as bacpypes3 prints them. |
+| 06a7ec7 | A failed read on a device a BBMD relayed said "Replies must go back through the BBMD". Requests go to the device's own address, and the message now says so. |
+| cb4fc4c | A device opened while the scan was still reading it kept the name "Device-&lt;instance&gt;" in every write confirmation. |
+
+The simulator itself encoded four things wrongly, and bacpro's lenient
+decoder had hidden them (82abab7). The interop suite found them. Since
+then, no protocol row in CONFORMANCE.md counts a simulator-only test as
+evidence.
+
+### Tests that checked nothing
+
+tests/test_mstp_conformance.py's header test sent nothing, so its loop over
+the sent APDUs was empty (54db1bc). It now uses a real transport and fails
+on the behaviour it covers.
+
+### Conformance
+
+CONFORMANCE.md has 83 rows: 63 Pass, 3 Deviation, 3 Needs hardware,
+7 Not supported and 7 Not tested. There are no Fail rows. Every Pass names
+a test that uses bacpypes3, pymodbus, bacnet-stack, tshark or byte vectors
+from a published source. tests/test_conformance_doc.py enforces this.
+
+The new protocol tests on this branch were also run with the behaviour
+they cover broken, one change at a time, with bytecode caching off. Each
+broken version failed its test.
+
+## 3. Speed
+
+Measured on 21 Dec 2026 on a quiet machine, in the isolated namespace,
+with the same tools/bench.py on both sides. Base is v1.9 (c0991fa) and
+head is bb695fb. Each figure is the median of 3 runs. docs/audit/BENCH.md
+has every cell.
+
+| Target | Result |
+|---|---|
+| First scan rows < 1.5 s (1, 50 and 250 controllers) | Met under every condition (0.53–0.81 s), the same as v1.9 |
+| 3,000 points < 2 s | Met at 0 ms (0.30 s) and at 0 ms with 2 % loss (0.57 s). **Missed** at 40 ms (2.12 s; v1.9 1.20 s) and at 200 ms (9.86 s; v1.9 5.36 s, which also misses) |
+| Write + read-back < 1 s | Met under every condition |
+| 247-unit Modbus sweep < 3 s | **Missed** by v1.9 and head alike (3.24–3.63 s) |
+| Start < 3 s | Met (0.16–0.24 s) |
+| Smooth scrolling at 10,000 rows | Met: 95th-percentile frame 17 ms, no long tasks |
+
+Fixed on the way:
+
+* The adaptive timeout learned bacpro's own waits as the device's round
+  trip. 3,000 points at 40 ms with 2 % loss took 5.6 s and now takes
+  2.4 s (8d0b51b).
+* The ported MS/TP module built a 65,536-entry CRC table at import. Start
+  is back to v1.9's (bb695fb).
+* The RPM probe reads the object count without a separate read (bf55455).
+* One Who-Is per adapter is sent, not four (95dcaf9).
+
+Slower than v1.9: opening large controllers over a slow link. Every such
+cell comes from one cause, the in-flight limit (decision A below). With
+Balanced at v1.9's 8, head matched or beat v1.9 in every load_200 and
+load_3000 cell (docs/audit/bench_balanced8.json).
+
+### Decisions for the owner
+
+* **A.** Requests in flight per controller at the Balanced pace: 4 now
+  (from safety-review, which found 8 floods small controllers and
+  2-buffer routers), against v1.9's 8. Fast already allows 8. Keeping 4
+  misses the 3,000-point target at 40 ms. Raising it to 8 meets it.
+* **B.** The Modbus TCP sweep opens 32 connections at once. The 3 s target
+  needs more width or pipelining, and either one loads gateways harder.
+  The sweep redesign (BRANCH_RECONCILIATION row 150) waits on this.
+
+## 4. Not done
+
+* **Phase 5 (interface):** waiting for approval. The before and after of
+  the points screen, with the change list, are in
+  docs/audit/PHASE5_PROPOSAL.md. No Phase 5 change is on audit/v1.10.
+  Until approval, these are not done either:
+  * the browser checks at every size (tests/test_ui_sizes.py);
+  * WCAG 2.2 AA (the "other" badge is 4.24:1);
+  * the screenshots;
+  * BRANCH_RECONCILIATION rows 89, 94, 97, 112 and 156.
+* **Decisions A and B:** waiting on the owner (section 3).
+* **The 4-hour soak:** stopped at the owner's request after 16 minutes.
+  The 10-minute interim result passed (docs/audit/soak_interim_10min.json),
+  but it says nothing about leaks or slowdown over hours.
+* **CONFORMANCE rows Not tested (7):**
+  * BIP-7 needs a broadcast domain with a second party;
+  * MSTP-8, MSTP-9 and MSTP-11: bacnet-stack cannot be made to send those
+    frames;
+  * MB-18: neither pymodbus nor Wireshark's dissector offers the
+    byte-swapped orders, so the vectors are worked by hand;
+  * R24-1 and R24-3 need the 135-2024 text, which was not available.
+* **Needs hardware (3):** MSTP-12, MSTP-13 and MB-15. They are in
+  SITE_TEST.md.
+* **Windows platform skips (5 files):**
+  * two launcher tests whose stand-in browser is a POSIX shell script;
+  * the Linux sysfs adapter check;
+  * test_rs485_pty (pseudo-terminals);
+  * test_uart_drain_shim (an LD_PRELOAD library).
+
+  On Linux nothing is skipped. The release gate allows only Needs
+  hardware skips, and it runs on Linux.
+* **BRANCH_RECONCILIATION rows 65 and 150** wait on decision B, and row
+  65 also waits on the sweep rework.
+* **Findings not fixed:** the list is in AUDIT_PROGRESS.md under "Findings
+  not yet fixed". The ones that touch the field:
+  * the Modbus RTU sweep asks a silent unit once;
+  * a Modbus TCP scan keeps only the first FC 43 chunk;
+  * each read attempt goes out once per source socket on a laptop with
+    many adapters;
+  * the API accepts a BBMD TTL from 1 s, while the console starts at 30 s;
+  * on Windows, SO_EXCLUSIVEADDRUSE is not set.
+* **Segmentation:** after a window that arrived out of order, each later
+  window draws a negative ACK and is sent twice. bacpypes3's own client
+  does the same. Recorded, not changed (CONFORMANCE APDU-4).
+* **A test flaked once:** the priority-switch UI test failed once on Linux
+  CI (run 50779371490) and passed on the next run. The cause was not found.
+  The test now reports what the drawer showed, so a recurrence can be read.
+* **Start time:** over 15 starts each, head's median is 0.191 s against
+  v1.9's 0.169 s, with a longer tail. A 3-run median can read 0.24 s,
+  which the bench gate counts as slower.
+* **No LICENSE file:** the owner has to choose one. docs/audit/LICENSES.md
+  lists what the Windows build bundles and their licences.
+* **Code signing for the exe:** not done (no certificate).
+* **VERSION:** still 1.9.0.
+
+## 5. Release gate
+
+check_release.py has not been run in full: its suite and browser gates
+need Phase 5. The static gates, run on f2fa682 on 21 Dec 2026:
+
+```
+PASS  conformance
+PASS  lint
+FAIL  reconciliation   rows 65, 89, 94, 97, 112, 156 Deferred; row 150 Pending
+FAIL  bench            the decision-A cells, sweep_247 (all conditions),
+                       start (3-run noise)
+FAIL  suite, interop, browser sizes   not run (--static)
+```
+
+The last full suite run, on 7b216ed in the isolated namespace, passed
+every legacy script and 1,314 pytest tests with no skips. The tests added
+since then pass when run alone. Linux and Windows CI results are in
+AUDIT_PROGRESS.md.

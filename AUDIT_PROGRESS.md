@@ -918,11 +918,13 @@ skipped.
 
 ## Next
 
-* Phase 2 follow-ups (raise "Not tested" rows to independent evidence where
-  it is cheap): BVLC Forwarded-NPDU and foreign-device renewal against a
-  bacpypes3 BBMD; Tframe_abort and the 501-octet limit with frames built by
-  the test. (Modbus gateway exceptions 10/11 against pymodbus: done,
-  bbd9461.)
+* Phase 2 follow-ups: done (bbd9461, 0cb225c, e5c9dbb, 14de508). The 7
+  rows still Not tested have no independent party here; CONFORMANCE.md
+  gives each reason. MSTP-8's CRCs could be checked against
+  bacnet-stack's crc.c, a small gain.
+* AUDIT_REPORT.md is drafted from the state on f2fa682. It is brought up
+  to date, with check_release.py's full output, once Phase 5 and
+  decisions A and B are settled.
 * Phase 4: base and head rerun on 21 Dec (BENCH.md). Run head again
   after decisions A and B, if either changes code.
 * The Windows CI skips are all named now (run 50783515375): two
