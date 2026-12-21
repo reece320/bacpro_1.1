@@ -104,3 +104,11 @@ def test_no_step_can_hide_an_early_failure():
                     if "LASTEXITCODE" not in run:
                         bad.append(f"{name}:{job_name}:{step.get('name')}")
     assert not bad, bad
+
+
+def test_no_workflow_copy_outside_github_workflows():
+    """A stale copy of a workflow at the repo root (GitHub never runs it)
+    differed from the real one and read as how CI works."""
+    names = set(os.listdir(WORKFLOWS))
+    strays = [name for name in os.listdir(ROOT) if name in names]
+    assert strays == [], strays
