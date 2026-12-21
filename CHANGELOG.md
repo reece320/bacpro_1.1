@@ -98,6 +98,12 @@ detail and lists what is still open.
 - Network load setting (gentle, balanced or fast) for every BACnet/IP
   request (1a5d2d5). Polling never keeps a slow device more than about 20%
   busy (e0dd53f).
+- Modbus TCP: the unit sweep holds as many connections as Network load
+  allows: 1 at Gentle (bacpro's own), 4 at Balanced, 8 at Fast. v1.9
+  opened a new connection for every unit, 32 at once, which could push a
+  site BMS off a gateway that takes only a few. The sweep is slower: 247
+  ids take about 18 s at Balanced with the console's 0.3 s timeout, where
+  v1.9 took about 3 s (8fc55c4).
 - Controllers that missed the scan can be read again without a new scan
   (e78e967, 393ec89).
 - MS/TP: a new data link adopted from the friendly-bohr branch, keeping
@@ -174,7 +180,8 @@ noisy line is counted silent; the "other" object badge is below WCAG AA
 contrast; the 4-hour stability run was stopped at the owner's request
 after 10 minutes. Opening a large controller over a slow link is about
 twice as slow as v1.9 (four requests in flight per controller against
-eight), and the 247-unit Modbus TCP sweep takes about 3.3 s against a 3 s
-target; both wait on the owner's decisions (docs/audit/BENCH.md). The
+eight), and the 247-unit Modbus TCP sweep is several times slower (above).
+Both are the owner's choices for the site's sake (decisions A and B in
+docs/audit/BENCH.md), and both miss their speed targets. The
 MS/TP interop failures at 9600 baud came from the test rig, not bacpro,
 and are fixed (61ce6fc).

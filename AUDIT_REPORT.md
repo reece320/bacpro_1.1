@@ -1,9 +1,9 @@
 # bacpro v1.10 audit report
 
-**Status: draft.** Phase 5 and decisions A and B are waiting for the owner.
-The full release gate has not been run (section 5). This report will be
-brought up to date when those are settled; until then each figure says
-which commit it was measured on.
+**Status: draft.** Phase 5 is waiting for the owner's approval. The owner
+has made decisions A and B (section 3). The full release gate has not been
+run (section 5). This report will be brought up to date when Phase 5 is
+settled; until then each figure says which commit it was measured on.
 
 Branch audit/v1.10, against main at c0991fa (v1.9.0). Nothing is merged,
 tagged or released. VERSION still reads 1.9.0.
@@ -64,6 +64,18 @@ Each began with a test that failed on the code before the fix.
 | 2ae7874 | A failed Modbus write did not say whether the device may have applied it, and was not always in the command log. It says which now (sent and not confirmed, or exceptions 4, 5 and 11, against never sent, or exceptions 1, 2, 3, 6 and 10), and every failed write is logged. |
 | 42a4c45 | A write held off by a higher priority read as done. The answer now names the priority in control and the present value. |
 
+### Load on the site's network
+
+* The Modbus TCP unit sweep holds 1, 4 or 8 connections, by the Network
+  load setting (8fc55c4, the owner's decision B). v1.9 opened a new
+  connection for every unit, 32 at once, which could push a site BMS off a
+  gateway that takes only a few. A unit whose connection the device
+  refuses, or refuses because it has not yet freed the last one, is asked
+  again on another connection or after a short wait, rather than read
+  absent at the first refusal.
+* BACnet/IP requests in flight are limited by the same setting (1a5d2d5,
+  ported); Balanced stays at 4 per controller (decision A).
+
 ### Ported from the other branches
 
 These came from the safety-review and vigilant branches
@@ -80,9 +92,10 @@ These came from the safety-review and vigilant branches
 
 ### Weakened
 
-Nothing. Two speed targets are missed because meeting them would loosen a
-network-load guard (decision A) or open more connections at once
-(decision B). Both wait on the owner (section 3).
+Nothing. Two speed targets are missed because the owner chose a lighter
+load on the site over speed: decision A keeps 4 requests in flight per
+controller at Balanced, and decision B holds the Modbus sweep to 1, 4 or 8
+connections (section 3).
 
 ## 2. Accuracy
 
@@ -147,7 +160,7 @@ has every cell.
 | First scan rows < 1.5 s (1, 50 and 250 controllers) | Met under every condition (0.53–0.81 s), the same as v1.9 |
 | 3,000 points < 2 s | Met at 0 ms (0.30 s) and at 0 ms with 2 % loss (0.57 s). **Missed** at 40 ms (2.12 s; v1.9 1.20 s) and at 200 ms (9.86 s; v1.9 5.36 s, which also misses) |
 | Write + read-back < 1 s | Met under every condition |
-| 247-unit Modbus sweep < 3 s | **Missed** by v1.9 and head alike (3.24–3.63 s) |
+| 247-unit Modbus sweep < 3 s | **Missed** by v1.9 and bb695fb alike (3.24–3.63 s on 32 connections). Since 8fc55c4 (decision B), measured through the API with the console's 0.3 s timeout: 73.6 s at Gentle, 18.4 s at Balanced, 9.4 s at Fast |
 | Start < 3 s | Met (0.16–0.24 s) |
 | Smooth scrolling at 10,000 rows | Met: 95th-percentile frame 17 ms, no long tasks |
 
@@ -166,15 +179,18 @@ cell comes from one cause, the in-flight limit (decision A below). With
 Balanced at v1.9's 8, head matched or beat v1.9 in every load_200 and
 load_3000 cell (docs/audit/bench_balanced8.json).
 
-### Decisions for the owner
+### Decisions made by the owner (21 Dec 2026)
 
-* **A.** Requests in flight per controller at the Balanced pace: 4 now
-  (from safety-review, which found 8 floods small controllers and
-  2-buffer routers), against v1.9's 8. Fast already allows 8. Keeping 4
-  misses the 3,000-point target at 40 ms. Raising it to 8 meets it.
-* **B.** The Modbus TCP sweep opens 32 connections at once. The 3 s target
-  needs more width or pipelining, and either one loads gateways harder.
-  The sweep redesign (BRANCH_RECONCILIATION row 150) waits on this.
+* **A: keep 4.** Requests in flight per controller at the Balanced pace
+  stay at 4 (from safety-review, which found 8 floods small controllers
+  and 2-buffer routers), against v1.9's 8. Fast already allows 8. Keeping
+  4 misses the 3,000-point target at 40 ms; 8 would meet it. No code
+  change.
+* **B: pace-driven connections** (8fc55c4). The Modbus TCP sweep holds 1
+  connection at Gentle (bacpro's own), 4 at Balanced and 8 at Fast, where
+  v1.9 opened 32 at once. It misses the 3 s target by design: about 18 s
+  at Balanced. This settles BRANCH_RECONCILIATION row 150 (Superseded) and
+  row 65 (Rejected).
 
 ## 4. Not done
 
@@ -186,7 +202,10 @@ load_3000 cell (docs/audit/bench_balanced8.json).
   * WCAG 2.2 AA (the "other" badge is 4.24:1);
   * the screenshots;
   * BRANCH_RECONCILIATION rows 89, 94, 97, 112 and 156.
-* **Decisions A and B:** waiting on the owner (section 3).
+* **Speed targets missed by the owner's choice:** 3,000 points at 40 ms
+  and 200 ms (decision A) and the 247-unit sweep (decision B). The bench
+  gate in check_release.py fails on these cells; it has no waiver, and none
+  was added.
 * **The 4-hour soak:** stopped at the owner's request after 16 minutes.
   The 10-minute interim result passed (docs/audit/soak_interim_10min.json),
   but it says nothing about leaks or slowdown over hours.
@@ -205,8 +224,6 @@ load_3000 cell (docs/audit/bench_balanced8.json).
 
   On Linux nothing is skipped. The release gate allows only Needs
   hardware skips, and it runs on Linux.
-* **BRANCH_RECONCILIATION rows 65 and 150** wait on decision B, and row
-  65 also waits on the sweep rework.
 * **Findings not fixed:** the list is in AUDIT_PROGRESS.md under "Findings
   not yet fixed". The ones that touch the field:
   * the Modbus RTU sweep asks a silent unit once;
@@ -248,7 +265,10 @@ FAIL  bench            the decision-A cells, sweep_247 (all conditions),
 FAIL  suite, interop, browser sizes   not run (--static)
 ```
 
-The last full suite run, on 7b216ed in the isolated namespace, passed
-every legacy script and 1,314 pytest tests with no skips. The tests added
+Since then, rows 65 and 150 are settled by decision B; rows 89, 94, 97,
+112 and 156 wait on Phase 5.
+
+The last full suite run, on 08a44bd in the isolated namespace, passed
+every legacy script and 1,368 pytest tests with no skips. The tests added
 since then pass when run alone. Linux and Windows CI results are in
 AUDIT_PROGRESS.md.

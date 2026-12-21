@@ -62,7 +62,7 @@ answering RPM, test_points) was fixed in `3bb90ae`.
 | 041569a | Close processes named "bacpro*" automatically | Rejected | a prefix match also hits third-party programs; bacpro never closes another program (tests/test_port_owner.py) |
 | 6adc050 | Sweep waits the whole budget; Windows reset = connection failure | Already in main | D-34; test ported `b43e212` |
 | 6adc050 | FC 43 "illegal function" counts as online | Rejected | an exception to FC 43 may come from a gateway that does not forward it, which would list phantom units; since `dc28988` the probe read goes first and finds a real unit by its FC 3 reply |
-| 6adc050 | Unanswered sweep probes not logged frame by frame | Deferred | Phase 4/5 (sweep rework): hiding unanswered requests from the Traffic panel is an interface trade-off |
+| 6adc050 | Unanswered sweep probes not logged frame by frame | Rejected | the Traffic panel shows the bytes that went out and what came back; leaving out requests nobody answered would show less traffic than the site saw. The panel keeps the newest 200 frames, so a sweep cannot grow it, and the scan list says which units answered. Looked at again after the sweep rework (`8fc55c4`) |
 | 6adc050 | Windows tests under bash so failures fail the build | Superseded | `be8fa2d` (N6) |
 | 23361b3 | Requests leave from the adapter's own socket (BMS host) | Already in main | `_sender_for`; vigilant's BMS-host test passes |
 | 12ef110 | Devices that ignore RPM; offline stops early | Ported | `b43c372`, `403b1c5` |
@@ -147,7 +147,7 @@ Vigilant checks rejected in the spec run (main's version kept):
 | Polling adapts to sweep time | Ported | `e0dd53f` |
 | Modbus TCP transaction-id matching, RTU unit/function check, FC 43 over RTU, writes never retried | Already in main | D-33..D-38; `_write` uses `retries=0` |
 | Modbus unit 0 refused | Ported | `f502261` |
-| Modbus sweep: one probe per unit on a few persistent connections | Pending | sweep rework (Findings in AUDIT_PROGRESS) |
+| Modbus sweep: one probe per unit on a few persistent connections | Superseded | `8fc55c4`: the owner chose pace-driven connections over safety-review's two (decision B, docs/audit/PHASE5_PROPOSAL.md item B): 1, 4 or 8 persistent connections by Network load, one unit at a time on each, with the pipelined burst |
 | server.py binds loopback; non-loopback peers refused | Ported | `8b3f480` |
 | CSV formula guard | Ported | `9be8083` (N5) |
 | MS/TP: listen before joining, duplicate MAC, token rules, Reply-Postponed, one Poll-For-Master per pass, echo | Superseded | by friendly-bohr's stack (`f70dbb0`), which has each rule: main's tests/test_mstp_conformance.py (token never generated on a busy trunk, lost-token regeneration, reply-timeout release, Reply Postponed, echo) and friendly-bohr's test_mstp.py (MAC clash, listen before joining) pass on it; safety-review's far-successor and one-poll-per-pass checks ported as tests/test_mstp_far_successor.py and pass. safety-review's own frame codec was not taken: its length field counts the data CRC ("length = data + 2") and it sends a data CRC on a zero-length frame, so its Token from 5 to 0x10 is `55 FF 00 10 05 00 02 73 00 00` where bacnet-stack's unit test (test/bacnet/datalink/crc: header 00 10 05 00 00, CRC 0x8C) and main's test give `55 FF 00 10 05 00 00 8C` |

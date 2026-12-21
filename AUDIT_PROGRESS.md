@@ -828,6 +828,34 @@ skipped.
   throttled 8x. The script now also records every click the page gets
   and every change of the drawer heading, with times, so the next failure
   shows which it is. Cause still unknown; not marked flaky or skipped.
+* CI on 08a44bd: Linux 50880560107 and Windows 50880563965 passed. Full
+  local run on 08a44bd: every legacy script and 1,368 pytest tests passed,
+  no skips.
+* **The owner's decisions (21 Dec):** A, keep 4 requests in flight per
+  controller at Balanced (no change); B, pace-driven connections for the
+  Modbus sweep. Phase 5 is still waiting for approval.
+* `8fc55c4` Decision B built. The Modbus TCP sweep runs on 1, 4 or 8
+  connections by Network load (Gentle, Balanced, Fast); the first is the
+  master's own, so Gentle opens no other. Each connection asks one unit at
+  a time with the pipelined burst. A connection the device refuses stops
+  and gives its unit to the others. Found while building it:
+  * lanes keep their connection, so a gateway working through each
+    connection's requests in order would make the next unit wait behind a
+    silent one's and read absent. exchange_many now drops a connection
+    whose requests are not all answered, as exchange() did on a timeout;
+  * the reconnect after that drop can meet a device that has not freed the
+    old connection yet (seen with bacpro's own slave on loopback: a test
+    failed 2 runs in 6 before the fix). A refusal soon after our own drop
+    is asked again after 0.25 s, in the lanes and in the final pass.
+
+  tests/test_modbus_sweep_pace.py, 16 tests; 9 fail on the old sweep.
+  Nine mutations each fail tests. Measured through the API on loopback,
+  247 ids with 3 present and the console's 0.3 s: Gentle 73.6 s, Balanced
+  18.4 s, Fast 9.4 s (0.4 s: 98.0, 24.5, 12.5 s). test_scale's sweep mark
+  and test_simulator_takes_a_burst_of_connections changed, with the
+  reasons in the commit. BRANCH_RECONCILIATION row 150 is Superseded and
+  row 65 (vigilant: leave unanswered probes out of the Traffic panel)
+  Rejected.
 
 ## Findings not yet fixed
 
@@ -909,11 +937,9 @@ skipped.
 * **Waiting for approval (brief section 6): Phase 5.** The before and
   proposed after of the points screen, with the change list, are in
   docs/audit/PHASE5_PROPOSAL.md and docs/audit/phase5/. The proposed code
-  is on a local branch only (not pushed, not on audit/v1.10). The same
-  document asks for two Phase 4 decisions: (A) requests in flight per
-  controller at the Balanced pace (4 now, v1.9 had 8), and (B) the Modbus
-  sweep's 32 parallel TCP connections. No Phase 5 change is made until
-  the answer comes.
+  is on a local branch only (not pushed, not on audit/v1.10). No Phase 5
+  change is made until the answer comes. The two Phase 4 decisions in the
+  same document are made: A keep 4, B pace-driven connections (8fc55c4).
 * Phase 4: the full matrix ran (docs/audit/BENCH.md). Fixed: the RPM probe
   reads the object count (bf55455); bench.py times load and write the way
   the console does them (2149768). The 4-hour soak (tools/soak.py) started
@@ -960,11 +986,11 @@ skipped.
 * Phase 2 follow-ups: done (bbd9461, 0cb225c, e5c9dbb, 14de508, and the
   MS/TP frame tests). The 4 rows still Not tested have no independent
   party here; CONFORMANCE.md gives each reason.
-* AUDIT_REPORT.md is drafted from the state on f2fa682. It is brought up
-  to date, with check_release.py's full output, once Phase 5 and
-  decisions A and B are settled.
-* Phase 4: base and head rerun on 21 Dec (BENCH.md). Run head again
-  after decisions A and B, if either changes code.
+* AUDIT_REPORT.md is drafted, with decisions A and B recorded. It is
+  brought up to date, with check_release.py's full output, once Phase 5 is
+  settled.
+* Phase 4: run head's bench again for decision B (8fc55c4 changes the
+  sweep) and update bench_head.json and BENCH.md.
 * The Windows CI skips are all named now (run 50783515375): two
   launcher tests whose stand-in browser is a POSIX shell script, the
   Linux sysfs adapter check (needs symlinks), and test_rs485_pty
@@ -991,3 +1017,9 @@ skipped.
 * A controller with no I-Am is identified by reading its own Device object
   before anything else is sent to it (stricter than vigilant, which only
   checked at addresses already known to be routers).
+* The owner's decision A (21 Dec): Balanced keeps 4 requests in flight per
+  controller. The 3,000-point target at 40 ms stays missed.
+* The owner's decision B (21 Dec): the Modbus TCP sweep holds 1, 4 or 8
+  connections by Network load (8fc55c4). The 3 s sweep target stays
+  missed. The Traffic panel keeps every probe frame, answered or not
+  (vigilant's change to drop unanswered ones is Rejected).

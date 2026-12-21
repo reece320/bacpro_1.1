@@ -100,10 +100,17 @@ Together, items 3–5 give the table about 110 pixels more at 1280×720:
 8. **Reset all settings uses bacpro's inline confirmation card** instead of
    the browser's native confirm dialog, like every write does.
 
-## Two speed decisions that are yours (Phase 4)
+## Two speed decisions (Phase 4): decided by the owner on 21 Dec 2026
 
 These come from the benchmark (docs/audit/BENCH.md). Each changes how hard
-bacpro works a site's network, so I have not changed either.
+bacpro works a site's network, so the owner chose:
+
+* **A: keep 4** requests in flight per controller at Balanced. No change.
+* **B: pace-driven connections**, built in `8fc55c4`. Measured on
+  loopback with the console's 0.3 s timeout, 247 ids take 74 s at Gentle,
+  18 s at Balanced and 9 s at Fast.
+
+The options as they were put:
 
 * **A. Requests in flight per controller at the default "Balanced" pace.**
   * Head allows 4 requests in flight per controller at Balanced. v1.9
