@@ -15,11 +15,12 @@ constructed value is refused (ValueError), not returned as a shorter list that
 looks complete.
 """
 import pytest
+import testenv
 
 from bacnet import client as bc
 from bacnet import encoding as enc
 
-bp = pytest.importorskip("bacpypes3")
+bp = testenv.pytest_importorskip("bacpypes3")
 
 from bacpypes3.apdu import ReadPropertyACK, ReadPropertyMultipleACK  # noqa: E402
 from bacpypes3.basetypes import (DateTime, ReadAccessResult,  # noqa: E402

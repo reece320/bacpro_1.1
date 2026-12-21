@@ -13,8 +13,9 @@ import random
 import struct
 
 import pytest
+import testenv
 
-pytest.importorskip("pymodbus")
+testenv.pytest_importorskip("pymodbus")
 
 from modbus import codec as mc  # noqa: E402
 

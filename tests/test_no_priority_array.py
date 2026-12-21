@@ -24,6 +24,7 @@ evidence of what reached the device.
 from __future__ import annotations
 
 import pytest
+import testenv
 
 from b3stack import B3Stack
 
@@ -57,7 +58,7 @@ def _objects():
 
 @pytest.fixture
 def dev(server):
-    pytest.importorskip("bacpypes3")
+    testenv.pytest_importorskip("bacpypes3")
     stack = B3Stack(_objects, INST).start()
     writes = []
     original = stack.app.do_WritePropertyRequest

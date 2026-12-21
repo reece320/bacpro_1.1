@@ -14,6 +14,7 @@ import threading
 import time
 
 import pytest
+import testenv
 
 from bacnet import encoding as enc
 from bacnet import client as bc
@@ -34,7 +35,7 @@ B3_AVS = 3000
 
 @pytest.fixture(scope="module")
 def b3dev():
-    b3 = pytest.importorskip("bacpypes3")  # noqa: F841
+    b3 = testenv.pytest_importorskip("bacpypes3")  # noqa: F841
     from bacpypes3.app import Application, NormalLinkLayer_ipv4
     from bacpypes3.local.analog import AnalogValueObject
     from bacpypes3.local.binary import BinaryValueObject

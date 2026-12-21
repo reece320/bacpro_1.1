@@ -25,11 +25,12 @@ import struct
 import time
 
 import pytest
+import testenv
 
 from modbus import codec as mc
 from modbus.master import ModbusMaster, RtuTransport, TcpTransport
 
-pytest.importorskip("pymodbus")
+testenv.pytest_importorskip("pymodbus")
 
 from mbstack import PtyPair, PymodbusServer, SocketLine  # noqa: E402
 

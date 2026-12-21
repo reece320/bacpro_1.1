@@ -41,7 +41,7 @@ def run():
     from test_no_priority_array import INST, _objects
     if not shutil.which("node"):
         testenv.pytest_skip("node not installed")
-    pytest.importorskip("bacpypes3")
+    testenv.pytest_importorskip("bacpypes3")
     dev = B3Stack(_objects, INST).start()
     writes = []
     original = dev.app.do_WritePropertyRequest

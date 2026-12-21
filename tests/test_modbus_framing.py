@@ -29,8 +29,9 @@ import socket
 import time
 
 import pytest
+import testenv
 
-pytest.importorskip("pymodbus")
+testenv.pytest_importorskip("pymodbus")
 
 from mbstack import PymodbusServer, SocketLine, SplitRelay  # noqa: E402
 

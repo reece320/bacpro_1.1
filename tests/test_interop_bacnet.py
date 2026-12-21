@@ -24,10 +24,11 @@ from __future__ import annotations
 import time
 
 import pytest
+import testenv
 
 from b3stack import B3Stack, client_stack
 
-pytest.importorskip("bacpypes3")
+testenv.pytest_importorskip("bacpypes3")
 
 B3_INST = 432100
 

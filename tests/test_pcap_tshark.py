@@ -87,7 +87,7 @@ def _answered(rows, request, kinds=("2", "3")):
 
 # ===================================================================== A
 def test_bacpro_to_a_bacpypes3_device_dissects_cleanly(server, api, tmpdir_path):
-    pytest.importorskip("bacpypes3")
+    testenv.pytest_importorskip("bacpypes3")
     from b3stack import B3Stack
     from test_interop_bacnet import B3_INST, _device_objects, _scan
 
@@ -156,7 +156,7 @@ def test_bacpro_to_a_bacpypes3_device_dissects_cleanly(server, api, tmpdir_path)
 
 # ===================================================================== B
 def test_bacpypes3_to_bacpros_simulator_dissects_cleanly(tmpdir_path):
-    pytest.importorskip("bacpypes3")
+    testenv.pytest_importorskip("bacpypes3")
     from bacpypes3.primitivedata import Null, Real
     from b3stack import client_stack
     from bacnet.simulator import BacnetSimulator
@@ -268,7 +268,7 @@ def test_mstp_exchange_dissects_cleanly(tmpdir_path):
 
 # ===================================================================== D
 def test_modbus_tcp_exchange_dissects_cleanly(tmpdir_path):
-    pytest.importorskip("pymodbus")
+    testenv.pytest_importorskip("pymodbus")
     from mbstack import PymodbusServer
     from modbus import codec as mc
     from modbus.master import ModbusMaster, TcpTransport
@@ -321,7 +321,7 @@ def test_modbus_tcp_exchange_dissects_cleanly(tmpdir_path):
 # ===================================================================== E
 @pytest.mark.parametrize("kind", ["pty", "socket"] if os.name == "posix" else ["socket"])
 def test_modbus_rtu_exchange_dissects_cleanly(kind, tmpdir_path):
-    pytest.importorskip("pymodbus")
+    testenv.pytest_importorskip("pymodbus")
     from modbus import codec as mc
     from modbus.master import ModbusMaster
     from test_interop_modbus import _rtu_master_and_server

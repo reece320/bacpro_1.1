@@ -15,11 +15,12 @@ octet is tag number << 4 | length); the valid twins are checked against
 bacpypes3 so the vectors themselves are known good.
 """
 import pytest
+import testenv
 
 from bacnet import client as bc
 from bacnet import encoding as enc
 
-bp = pytest.importorskip("bacpypes3")
+bp = testenv.pytest_importorskip("bacpypes3")
 
 
 def _bp_octets(value) -> bytes:

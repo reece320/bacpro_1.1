@@ -60,6 +60,22 @@ def pytest_skip(reason: str) -> None:
     pytest.skip(reason)
 
 
+def pytest_importorskip(name: str):
+    """``pytest.importorskip`` for the tests' reference tools (bacpypes3,
+    pymodbus, PyYAML): the module, or a skip, or a failure under
+    BACPRO_REQUIRE_ORACLES=1.  pytest's own skips even then, so a run could
+    pass with the independent checks never run.  Works at module level."""
+    import importlib
+    import pytest
+    try:
+        return importlib.import_module(name)
+    except ImportError as exc:
+        reason = f"{name} is not installed ({exc})"
+        if os.environ.get("BACPRO_REQUIRE_ORACLES") == "1":
+            pytest.fail(f"required check could not run: {reason}", pytrace=False)
+        pytest.skip(reason, allow_module_level=True)
+
+
 BLOCKED: list = []
 WHO_IS_PORT = 47808
 # The ports a scan may broadcast its Who-Is to: 47808, plus any port a test

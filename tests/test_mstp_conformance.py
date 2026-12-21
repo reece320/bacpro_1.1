@@ -15,6 +15,7 @@ import threading
 import time
 
 import pytest
+import testenv
 
 from bacnet import mstp
 from bacnet.mstp import (
@@ -266,7 +267,7 @@ def test_ranged_who_is_uses_unsigned_limits():
     assert dest == BROADCAST_MAC
     assert apdu == bytes.fromhex("1008" "0A03E8" "1A07D0")
     # Independent oracle: bacpypes3 decodes the same limits.
-    bacpypes3 = pytest.importorskip("bacpypes3.apdu")
+    bacpypes3 = testenv.pytest_importorskip("bacpypes3.apdu")
     pdu = bacpypes3.UnconfirmedRequestPDU()
     pdu.apduType = 1
     pdu.apduService = 8
