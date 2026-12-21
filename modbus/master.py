@@ -179,6 +179,10 @@ class TcpTransport(ModbusTransport):
         return {"kind": "tcp", "host": self.host, "port": self.port}
 
 
+RTU_DATA_BITS_ERROR = ("Modbus RTU needs 8 data bits (7 data bits is Modbus ASCII, "
+                       "which bacpro does not speak)")
+
+
 class RtuTransport(ModbusTransport):
     """Modbus RTU over a serial port (typically a USB RS-485 converter).
 
@@ -216,8 +220,12 @@ class RtuTransport(ModbusTransport):
         if self.stopbits not in (1, 2):
             raise mc.ModbusError("stop bits must be 1 or 2")
         self.bytesize = int(bytesize)
-        if self.bytesize not in (7, 8):
-            raise mc.ModbusError("data bits must be 7 or 8")
+        if self.bytesize != 8:
+            # RTU sends every byte of the frame, CRC included, as a full
+            # octet; with 7 data bits the top bit of each byte is lost.
+            # 7 data bits belongs to Modbus ASCII, which bacpro does not
+            # speak.  Modbus over serial line, clause not verified.
+            raise mc.ModbusError(RTU_DATA_BITS_ERROR)
         self.timeout = timeout
         # None: not known yet; True: the converter hands back our own request
         # ahead of the reply (2-wire converters whose receiver stays on).

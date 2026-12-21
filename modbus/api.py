@@ -14,7 +14,7 @@ import time
 from flask import jsonify, request
 
 from modbus import codec as mc
-from modbus.master import ModbusMaster, RtuTransport, TcpTransport
+from modbus.master import RTU_DATA_BITS_ERROR, ModbusMaster, RtuTransport, TcpTransport
 from modbus.slave import ModbusTcpSlave
 
 STATE = {
@@ -354,7 +354,9 @@ def register(app, audit=None):
                                "port", 1, 65535)
             baudrate = _strict_int(body.get("baudrate", 9600), "baud rate", 300, 921600)
             stopbits = _strict_int(body.get("stopbits", 1), "stop bits", 1, 2)
-            bytesize = _strict_int(body.get("bytesize", 8), "data bits", 7, 8)
+            bytesize = _strict_int(body.get("bytesize", 8), "data bits", 1, 99)
+            if bytesize != 8:
+                raise BadRequest(RTU_DATA_BITS_ERROR)
             parity = str(body.get("parity", "N")).upper()[:1] or "N"
             if parity not in ("N", "E", "O"):
                 raise BadRequest("parity must be N, E or O")
