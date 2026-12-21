@@ -789,6 +789,29 @@ skipped.
   3,000-point target at 40 ms: decision A is the whole remaining gap.
   BENCH.md rewritten with these figures.
 
+* Windows CI on ece31d9 (50854332918): passed.
+* MSTP-8, MSTP-9 and MSTP-11 raised to Pass against bacnet-stack's own
+  MS/TP code. tests/mstp_frame_oracle.c is compiled against the bacnet-stack
+  tree bacserv is built from (its libbacnet.a) and drives its frame encoder
+  and Receive Frame state machine on virtual time
+  (tests/test_conformance_independent_mstp_frames.py, 40 tests):
+  * bacpro's frames equal bacnet-stack's for every type, 0 to 501 octets;
+  * past 501, bacnet-stack switches to the extended type and bacpro refuses;
+  * a standard frame of 502 to 1,000 octets whose CRCs bacnet-stack's
+    receiver accepts is refused by bacpro, which reads the next frame;
+  * a 20 ms or 150 ms silence at five places in a frame gives the same
+    frames in both;
+  * a station built from bacnet-stack frames (and bacpypes3 APDUs)
+    answers Reply Postponed, then sends an answer forged from station 3
+    and its own: bacpro takes its own.
+
+  Seven deliberate breaks each fail a test: no 501 limit in the receiver,
+  none in build_frame, no abort in the data, no abort at all, replies
+  matched by invoke ID alone, Reply Postponed taken as a failure, and the
+  header CRC not complemented. Five runs with test_mstp_conformance: 72
+  passed each time. Left out on Windows, like the bacserv interop test.
+  4 rows are still Not tested: BIP-7, MB-18, R24-1 and R24-3.
+
 ## Findings not yet fixed
 
 * Every attempt of a read walks the source ladder: one datagram per source
@@ -918,10 +941,9 @@ skipped.
 
 ## Next
 
-* Phase 2 follow-ups: done (bbd9461, 0cb225c, e5c9dbb, 14de508). The 7
-  rows still Not tested have no independent party here; CONFORMANCE.md
-  gives each reason. MSTP-8's CRCs could be checked against
-  bacnet-stack's crc.c, a small gain.
+* Phase 2 follow-ups: done (bbd9461, 0cb225c, e5c9dbb, 14de508, and the
+  MS/TP frame tests). The 4 rows still Not tested have no independent
+  party here; CONFORMANCE.md gives each reason.
 * AUDIT_REPORT.md is drafted from the state on f2fa682. It is brought up
   to date, with check_release.py's full output, once Phase 5 and
   decisions A and B are settled.

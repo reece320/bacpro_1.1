@@ -19,7 +19,9 @@ out. The test parties were:
 * bacpro's own simulators;
 * bacpypes3 0.2.0 (devices, a BBMD, a foreign device and a router);
 * pymodbus 3.16.3 (TCP and RTU, server and client);
-* bacnet-stack's bacserv on MS/TP, through virtual serial pairs;
+* bacnet-stack at a pinned commit: bacserv on MS/TP through virtual serial
+  pairs, and its MS/TP frame encoder and receive state machine, compiled
+  into a test harness;
 * tshark, to dissect recorded exchanges.
 
 Nothing here has been tried on a real site. SITE_TEST.md is the plan for
@@ -123,8 +125,8 @@ on the behaviour it covers.
 
 ### Conformance
 
-CONFORMANCE.md has 83 rows: 63 Pass, 3 Deviation, 3 Needs hardware,
-7 Not supported and 7 Not tested. There are no Fail rows. Every Pass names
+CONFORMANCE.md has 83 rows: 66 Pass, 3 Deviation, 3 Needs hardware,
+7 Not supported and 4 Not tested. There are no Fail rows. Every Pass names
 a test that uses bacpypes3, pymodbus, bacnet-stack, tshark or byte vectors
 from a published source. tests/test_conformance_doc.py enforces this.
 
@@ -187,10 +189,8 @@ load_3000 cell (docs/audit/bench_balanced8.json).
 * **The 4-hour soak:** stopped at the owner's request after 16 minutes.
   The 10-minute interim result passed (docs/audit/soak_interim_10min.json),
   but it says nothing about leaks or slowdown over hours.
-* **CONFORMANCE rows Not tested (7):**
+* **CONFORMANCE rows Not tested (4):**
   * BIP-7 needs a broadcast domain with a second party;
-  * MSTP-8, MSTP-9 and MSTP-11: bacnet-stack cannot be made to send those
-    frames;
   * MB-18: neither pymodbus nor Wireshark's dissector offers the
     byte-swapped orders, so the vectors are worked by hand;
   * R24-1 and R24-3 need the 135-2024 text, which was not available.
