@@ -30,6 +30,7 @@ sys.path.insert(0, os.path.join(ROOT, "tools"))
 
 import testenv  # noqa: E402,F401  (private data folder for the run)
 from rs485_hub import Rs485Hub  # noqa: E402
+import uart_shim  # noqa: E402
 
 DEVICE_MACS = (2, 3, 7, 12, 25, 40, 64, 99)
 
@@ -48,11 +49,16 @@ def run(bacserv: str, baud: int, count: int, latency: float, echo: bool,
     wire_log = collections.deque(maxlen=4000)
     hub.taps.append(lambda name, data, rate, when: wire_log.append((when, name, bytes(data[:8]))))
     client = server.app.test_client()
+    # The stations' drain waits for the line as a UART's does, so their
+    # silence timers start when a frame has left, not when it was written
+    # (see tools/uart_drain_shim.c).
+    shim = uart_shim.build()
     try:
         for mac in macs:
             env = dict(os.environ, BACNET_IFACE=hub.path(f"mac{mac}"),
                        BACNET_MSTP_MAC=str(mac), BACNET_MSTP_BAUD=str(baud),
-                       BACNET_MAX_MASTER="127", BACNET_MAX_INFO_FRAMES="1")
+                       BACNET_MAX_MASTER="127", BACNET_MAX_INFO_FRAMES="1",
+                       LD_PRELOAD=shim)
             log = open(os.path.join(workdir, f"bacserv-{baud}-{mac}.log"), "w")
             procs.append(subprocess.Popen([bacserv, str(100000 + mac)], env=env,
                                           stdout=log, stderr=subprocess.STDOUT,
