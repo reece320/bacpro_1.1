@@ -317,17 +317,20 @@ button { cursor: pointer; }
 .filters { display: flex; gap: 3px; flex-wrap: wrap; }
 .filter-chip {
   border: 1px solid var(--line); background: #fff; border-radius: 999px;
-  padding: 3px 9px; font-size: 11px; color: var(--ink-2); font-weight: 600;
+  padding: 3px 8px; font-size: 11px; color: var(--ink-2); font-weight: 600;
 }
 .filter-chip.active { background: var(--navy-700); border-color: var(--navy-700); color: #fff; }
 .bar-selects { display: flex; gap: 5px; align-items: center; }
 .bar-select {
   border: 1px solid var(--line); background: #fff; border-radius: 5px;
   padding: 4px 6px; font-size: 11px; font-weight: 600; color: var(--ink-2);
-  font-family: var(--font); outline: none; max-width: 150px; cursor: pointer;
+  font-family: var(--font); outline: none; max-width: 124px; cursor: pointer;
 }
 .bar-select:focus { border-color: var(--blue); }
-.search-box { position: relative; margin-left: auto; flex: 1 1 130px; min-width: 130px; max-width: 240px; }
+/* The toolbar holds one row at 1280x720 in wider fallback fonts too (DejaVu
+   Sans, a Linux desktop's system-ui): a select is as wide as its longest
+   option, so it is capped, and the search box gives way first. */
+.search-box { position: relative; margin-left: auto; flex: 1 1 130px; min-width: 104px; max-width: 240px; }
 .search-box .ico { position: absolute; left: 7px; top: 7px; color: var(--ink-3); width: 14px; height: 14px; }
 .search-box input {
   border: 1px solid var(--line); border-radius: 5px; padding: 6px 8px 6px 26px;

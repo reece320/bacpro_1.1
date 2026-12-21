@@ -53,10 +53,34 @@ PER_SIZE = [
      for what in ("has no WCAG A/AA violations", "does not scroll sideways")] + [
     "no console errors",
 ]
+
+
+def _fallback_fonts():
+    """Fonts of the console's stack that other machines draw with, where this
+    one has them: Segoe UI and Arial on Windows, DejaVu Sans (most Linux
+    desktops' system-ui) and Liberation Sans (Arial's metrics) on Linux.
+    The layout was tuned in Inter; wider text wrapped the toolbar on CI."""
+    wanted = {"Segoe UI": "segoeui.ttf", "Arial": "arial.ttf",
+              "DejaVu Sans": None, "Liberation Sans": None}
+    if os.name == "nt":
+        folder = os.path.join(os.environ.get("WINDIR", r"C:\Windows"), "Fonts")
+        return [f for f, file in wanted.items()
+                if file and os.path.isfile(os.path.join(folder, file))]
+    if not shutil.which("fc-list"):
+        return []
+    out = subprocess.run(["fc-list", ":", "family"], capture_output=True, text=True).stdout
+    have = {name.strip() for line in out.splitlines() for name in line.split(",")}
+    return [f for f in wanted if f in have]
+
+
+FONTS = _fallback_fonts()
 CHECKS = [f"{size}: {name}" for size in SIZES for name in PER_SIZE] + [
     "1280x720: at least 10 full point rows with the drawer closed",
     "1280x720: at least 9 full point rows with the drawer open",
-]
+] + [f"1280x720 in {font}: {what}" for font in FONTS
+     for what in ("the filter toolbar is one row",
+                  "at least 10 full point rows with the drawer closed",
+                  "at least 9 full point rows with the drawer open")]
 
 
 def _axe_js():
@@ -83,7 +107,7 @@ def results():
     proc, base = start_guarded_app(data, log)
     try:
         out = subprocess.run(["node", os.path.join(ROOT, "tests/e2e/ui_sizes.js"), base,
-                              f"127.0.0.1:{sim.port}", axe],
+                              f"127.0.0.1:{sim.port}", axe, json.dumps(FONTS)],
                              capture_output=True, text=True, encoding="utf-8",
                              errors="replace", timeout=600, cwd=ROOT)
         rows = [json.loads(line) for line in out.stdout.splitlines() if line.startswith("{")]

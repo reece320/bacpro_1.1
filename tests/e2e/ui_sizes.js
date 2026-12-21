@@ -1,11 +1,15 @@
 // The console at every size the brief names (1280x720, 1366x768, 1920x1080,
 // 125% and 150% scaling): WCAG 2.2 A and AA by axe-core, no console errors,
 // no sideways scrolling, and enough of the point list on screen.
-// Usage: node ui_sizes.js <baseUrl> <target> <axe.min.js>
+// Usage: node ui_sizes.js <baseUrl> <target> <axe.min.js> [fonts JSON]
+// The fonts are installed fallbacks for the console's font stack: the point
+// list is measured again at 1280x720 in each, since a machine without the
+// font the layout was tuned in (a site laptop, a CI runner) draws wider text.
 const fs = require("fs");
 const { chromium } = require("playwright");
 
-const [base, target, axePath] = process.argv.slice(2);
+const [base, target, axePath, fontsJson] = process.argv.slice(2);
+const FONTS = JSON.parse(fontsJson || "[]");
 const AXE = fs.readFileSync(axePath, "utf8");
 const TAGS = ["wcag2a", "wcag2aa", "wcag21a", "wcag21aa", "wcag22aa"];
 const SIZES = [
@@ -151,6 +155,40 @@ async function fullRows(page) {
       check(at("script completed"), false, err.stack || err);
     }
     check(at("no console errors"), errors.length === 0, errors.join(" | "));
+    await context.close();
+  }
+  // 1280x720 in each fallback font: the toolbar stays on one row and the
+  // point list keeps its rows.
+  for (const font of FONTS) {
+    const context = await browser.newContext({ viewport: { width: 1280, height: 720 },
+      reducedMotion: "reduce" });
+    const page = await context.newPage();
+    const at = (what) => `1280x720 in ${font}: ${what}`;
+    try {
+      await page.goto(base + "/");
+      await page.addStyleTag({ content: `:root { --font: "${font}", sans-serif !important; }` });
+      await page.fill("#targetsInput", target);
+      await page.click("#scanBtn");
+      await page.waitForSelector('.sum-row[data-inst="1001"]', { timeout: 30000 });
+      await page.click('.sum-row[data-inst="1001"]');
+      await page.waitForSelector("tr.vrow", { timeout: 30000 });
+      await page.waitForTimeout(800);
+      const bar = await page.evaluate(() => {
+        const tb = document.querySelector(".toolbar");
+        const tops = [...tb.children].map((c) => c.getBoundingClientRect().top);
+        return { spread: Math.max(...tops) - Math.min(...tops), height: tb.getBoundingClientRect().height };
+      });
+      check(at("the filter toolbar is one row"), bar.spread < 8, JSON.stringify(bar));
+      const closed = await fullRows(page);
+      check(at("at least 10 full point rows with the drawer closed"), closed >= 10, closed);
+      await page.click("tr.vrow");
+      await page.waitForSelector("#drawer:not([hidden]) #drawerBig", { timeout: 15000 });
+      await page.waitForTimeout(800);
+      const open = await fullRows(page);
+      check(at("at least 9 full point rows with the drawer open"), open >= 9, open);
+    } catch (err) {
+      check(at("script completed"), false, err.stack || err);
+    }
     await context.close();
   }
   await browser.close();
