@@ -201,8 +201,17 @@ def run(repo, hours, latency, loss, out):
                    drv.every(2, modbus_read), drv.every(300, write_cycle),
                    drv.every(900, scan), drv.every(60, sample)]
         end = started + hours * 3600
+        # A container restart kills the run without a word: keep an interim
+        # result on disk (<out>.partial, marked partial) every 10 minutes so
+        # a lost run still shows how far it got and what it saw.
+        checkpoint = started + CHECKPOINT_S
         while time.time() < end:
             time.sleep(min(30, max(0.1, end - time.time())))
+            if out and time.time() >= checkpoint and time.time() < end:
+                checkpoint += CHECKPOINT_S
+                verdict(list(drv.requests), list(samples), list(large_short), started,
+                        (time.time() - started) / 3600, latency, loss, out + ".partial",
+                        partial=True)
         drv.stop.set()
         for thread in threads:
             thread.join(timeout=90)
@@ -222,7 +231,11 @@ def _p95(values):
     return values[min(len(values) - 1, int(0.95 * len(values)))]
 
 
-def verdict(requests, samples, large_short, started, hours, latency, loss, out):
+CHECKPOINT_S = 600
+
+
+def verdict(requests, samples, large_short, started, hours, latency, loss, out,
+            partial=False):
     hour = 3600.0
     first = [r for r in requests if r[1] == "poll_large" and r[0] < started + hour]
     last = [r for r in requests if r[1] == "poll_large" and r[0] >= started + (hours - 1) * hour]
@@ -260,14 +273,19 @@ def verdict(requests, samples, large_short, started, hours, latency, loss, out):
     if p_first and p_last:
         checks["large-poll p95 in the last hour within 50 % of the first"] = (
             p_last <= 1.5 * p_first, f"{p_first:.3f} s -> {p_last:.3f} s")
-    result = {"hours": hours, "latency_ms": latency, "loss_pct": loss,
+    result = {"hours": round(hours, 3), "partial": partial,
+              "latency_ms": latency, "loss_pct": loss,
               "started": time.strftime("%Y-%m-%d %H:%M:%S", time.localtime(started)),
               "checks": {k: {"ok": bool(v[0]), "detail": v[1]} for k, v in checks.items()},
               "requests": summary, "samples": samples,
               "ok": all(v[0] for v in checks.values())}
     if out:
-        with open(out, "w", encoding="utf-8") as fh:
+        tmp = out + ".tmp"
+        with open(tmp, "w", encoding="utf-8") as fh:
             json.dump(result, fh, indent=1)
+        os.replace(tmp, out)
+    if partial:
+        return 0 if result["ok"] else 1
     for name, check in result["checks"].items():
         print(f"{'PASS' if check['ok'] else 'FAIL'}  {name}: {check['detail']}")
     for name, e in sorted(summary.items()):
