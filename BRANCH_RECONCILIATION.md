@@ -83,17 +83,17 @@ answering RPM, test_points) was fixed in `3bb90ae`.
 | 66ae41c | L1 nested constructed values | Ported | `7702296` (own implementation, checked against bacpypes3) |
 | 66ae41c | L2 remove segment reassembly | Rejected | main reassembles segmented replies (verified against bacpypes3, D-23) |
 | 66ae41c | L3 delete root client.py | Ported | `050d93f` |
-| 66ae41c | L3 delete root build-windows.yml | Deferred | Phase 7 dead-file removal (it is a stale copy GitHub never runs) |
+| 66ae41c | L3 delete root build-windows.yml | Ported | `1d1291f` (it was a stale copy GitHub never runs) |
 | 66ae41c | L4 device instance 0 is a real device | Ported | `ee40793` (S2: an unnamed request at a router went to device 0) |
 | 66ae41c | L5 probe() applies its timeout | Already in main | test_modbus section 8 |
 | 66ae41c | L6 toast styles for "ok" and "warn" | Deferred | Phase 5 (approval checkpoint) |
 | 66ae41c | L7 tests | Ported | recheck, explanation and probe-timeout tests are in the ported suites |
 | 4d66549 | server.py standalone binds 127.0.0.1 | Already in main | `app.run(host="127.0.0.1")` |
 | 4d66549 | paths.py, one VERSION | Ported | `92a9746` (keeps BACPRO_DATA_DIR, which vigilant dropped) |
-| 4d66549 | Unused imports, dead locals, logging | Deferred | Phase 7 |
+| 4d66549 | Unused imports, dead locals, logging | Ported | `213fbf1` (flake8 --select F clean). Server messages use logging; the last print, when the Modbus section cannot load at start-up, became a log warning in `789c5ba` (the windowed exe has no console, so the print was lost) |
 | 4d66549 | Unused CSS, `.dirty` style | Deferred | Phase 5 |
 | 4d66549 | requirements-dev.txt | Superseded | main's requirements.txt carries the test-only section |
-| 4d66549 | CHANGELOG.md, README, BUILD.md, GITHUB.md | Deferred | Phase 7 |
+| 4d66549 | CHANGELOG.md, README, BUILD.md, GITHUB.md | Ported | CHANGELOG `f58e679`, `42e7583`; README `94b09c1` (version notes in docs/HISTORY.md); BUILD.md and GITHUB.md `93c4072` |
 | 4d66549 | Screenshots retaken | Deferred | Phase 5 (docs/audit/) |
 | 4d66549 | .gitignore for .venv, build, dist, installer/Output | Ported | with this file's commit (also .pytest_cache) |
 | da67320 | DNS rebinding, cross-site requests | Already in main | `refuse_forged_requests`; tests/test_security.py ported |
@@ -107,10 +107,10 @@ answering RPM, test_points) was fixed in `3bb90ae`.
 | da67320 | Tests for undocumented routes | Ported | `d5da691` |
 | da67320 | Inventory saves serialised, failed saves retried | Ported | `f8fe645` (snapshot taken inside the lock, which vigilant's is not) |
 | da67320 | Decoders raise only ValueError (fuzz) | Ported | `8ee4554` |
-| da67320 | portwatch.py extracted | Deferred | Phase 7 (structure only) |
-| da67320 | Optional code signing | Deferred | Phase 6 |
+| da67320 | portwatch.py extracted | Rejected | Structure only: moving the code changes no behaviour and adds review risk for no fix (the launcher's port handling is covered by vigilant's port tests, ported with adaptations as tests/test_launcher_port.py) |
+| da67320 | Optional code signing | Rejected | Signing needs the owner's certificate and a decision on where it is kept (repository secrets) and which timestamp server to trust; that is the owner's call, not an audit fix. Noted for the owner in AUDIT_REPORT.md |
 | da67320 | WCAG AA contrast, axe-core | Deferred | Phase 5 |
-| da67320 | README API table | Deferred | Phase 7 |
+| da67320 | README API table | Ported | `91bfc00` (every route, checked by tests/test_api_reference.py) |
 
 Vigilant checks rejected in the spec run (main's version kept):
 
@@ -178,7 +178,7 @@ code and tests; pushed history was not rewritten.
 | bb27292 | Routed SegmentACK on the request's socket with DNET/DADR | Already in main | D-23, `_send_segment_ack` |
 | bb27292 | requirements-dev.txt, required oracles fail CI | Already in main | requirements-dev.txt, BACPRO_REQUIRE_ORACLES in both workflows |
 | bb27292 | "rows start as probing" flake | Already in main | main's check does not race (no failure in any run of this audit) |
-| bb27292 | README API table | Deferred | Phase 7 (every route documented) |
+| bb27292 | README API table | Ported | `91bfc00` (every route, checked by tests/test_api_reference.py) |
 | 248c89b | Test network guard | Ported | `078d4ed`, `286920b` |
 | 248c89b | Modbus traffic log lock (32 sweep threads) | Ported | `f6fe15b`; test_modbus.py concurrent-merge check |
 | 248c89b | Escape handled twice | Already in main | `onEscape` handles it once |
@@ -201,7 +201,7 @@ code and tests; pushed history was not rewritten.
 | 6741c55 | Status bar shows the real refresh interval | Ported | `990c8b9`, `5a7a171` |
 | 6741c55 | Test fleets below 32768 | Superseded | the ported fleets use OS-chosen ports instead (`6e871a4`, `9dd94dc`, `75bd27e`), so nothing can clash |
 | 6741c55 | Remove the stale top-level client.py | Already in main | `050d93f` (awesome-johnson) |
-| 6741c55 | Remove the stale top-level build-windows.yml | Deferred | Phase 7 dead-file removal (same as vigilant 66ae41c) |
+| 6741c55 | Remove the stale top-level build-windows.yml | Ported | `1d1291f` (same as vigilant 66ae41c) |
 | 3921439 | A send failure no longer hides a timeout (offline polls on Windows) | Already in main | `5fe33e9`, tests/test_send_failures.py |
 | 3921439 | A Modbus unit answering in more than 250 ms is found by a sweep | Already in main | main's exchange_many waits to the deadline; the branch's 350 ms check passes on audit/v1.10 (units 1-3 found, 1-5 in the traffic log), and tests/test_modbus_conformance.py's 400 ms gateway covers it |
 | 1f5a96c | Temporary Windows diagnostic | Rejected | temporary by its own description |
