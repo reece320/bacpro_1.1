@@ -5279,6 +5279,7 @@ async function loadDevice(refresh) {
       '<button class="btn ghost" id="settingsReset">' + icon("refresh") + " Reset to defaults</button>" +
       '<button class="btn primary" id="settingsSave">' + icon("check") + " Save settings</button>" +
       "</div></div>" +
+      '<div class="confirm-slot" data-confirm-slot="reset"></div>' +
       (s.load_error
         ? '<div class="warn-note settings-unreadable" role="status">' + esc(s.load_error) +
           " Check the settings below and save them.</div>"
@@ -5409,7 +5410,21 @@ async function loadDevice(refresh) {
   }
 
   async function resetSettings() {
-    if (!window.confirm("Reset every setting to its factory default?")) return;
+    // bacpro's own confirmation card, like every write: it says what goes
+    // and what stays, Cancel has the focus, and Cancel or Esc answer no.
+    const ok = await askConfirm("reset", {
+      title: "Reset settings to defaults",
+      rows: [
+        ["Settings", "Every setting returns to its factory default, BACnet port included"],
+        ["Also cleared", "Point lists held in memory: open devices are read again"],
+        ["Kept", "The command log and the devices saved on this machine"],
+      ],
+      note: "Unsaved changes on this page are lost too.",
+      confirmLabel: "Reset settings",
+      tone: "danger",
+      lock: ["#settingsReset", "#settingsSave"],
+    });
+    if (!ok) return;
     try {
       state.settings = await postJson("/api/settings/reset", {});
       state.data = null;
