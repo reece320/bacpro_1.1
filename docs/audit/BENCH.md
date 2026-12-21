@@ -6,13 +6,17 @@ because this kernel has no netem. The docstring at the top of bench.py
 explains each scenario.
 
 * **base** is v1.9.0, main c0991fa (a `git archive` copy).
-* **head** is audit/v1.10 at eda08a9 (after Phase 5). The run before, at
+* **head** is audit/v1.10 at fbb330a (Phase 5, with the toolbar fix for
+  fallback fonts, a CSS change). It is within noise of the eda08a9 run in
+  every cell but load_10000 at 0/0 (0.854 s against 0.727 s; v1.9 0.821 s),
+  and load_10000 at 0/2 no longer reads slower than v1.9. The eda08a9 run,
+  first after Phase 5, compared with the one before, at
   2cb6aef, is within noise of it in every cell but three that are faster
   now (load_3000 and load_10000 at 0/0, start). The one before that, at
   bb695fb, matched 2cb6aef in every cell but the sweep. Phase 5's walk
   pass for binary state texts sends nothing here: the large test devices
   have no binary objects (the datagram counts are the same as at 2cb6aef).
-* load_3000 at 0/2 reads 0.546 s here against 0.503 s at 2cb6aef, with
+* load_3000 at 0/2 read 0.546 s at eda08a9 against 0.503 s at 2cb6aef, with
   the same datagrams. Run side by side on 21 Dec, 2cb6aef gave 0.551 and
   0.517 s and eda08a9 0.508 and 0.539 s: the difference is the machine,
   not the code.

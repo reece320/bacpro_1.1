@@ -881,6 +881,11 @@ skipped.
   crosses the slower-than-base line (0.546 s against 0.458 s); a side by
   side run of 2cb6aef and eda08a9 shows the same times for both, and the
   8-in-flight experiment gives 0.43 s, so it is decision A's limit.
+* CI on eda08a9 failed on Linux and Windows: 9 full rows at 1280x720 in
+  the runners' fonts (the layout was tuned in Inter). Fixed in fbb330a
+  (the toolbar keeps one row in DejaVu Sans, Liberation Sans, Segoe UI and
+  Arial; test_ui_sizes checks each installed one). Head bench rerun on
+  fbb330a: within noise of eda08a9.
 
 ## Findings not yet fixed
 
