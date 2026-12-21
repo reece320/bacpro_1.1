@@ -19,10 +19,12 @@ import testenv  # noqa: E402,F401  (first: throwaway BACPRO_DATA_DIR)
 
 import pytest  # noqa: E402
 
-# bacnet-stack's MS/TP bacserv and the virtual RS-485 hub need POSIX ptys.
-# Left out on Windows (not skipped: there is nothing to run it against);
-# Linux CI runs it with a bacserv built from a pinned commit.
-collect_ignore = [] if os.name == "posix" else ["test_interop_mstp_stack.py"]
+# bacnet-stack's MS/TP bacserv and the virtual RS-485 hub need POSIX ptys,
+# and the MS/TP frame oracle is built from the same bacnet-stack tree.  Left
+# out on Windows (not skipped: there is nothing to run them against); Linux
+# CI runs them with bacnet-stack built from a pinned commit.
+collect_ignore = [] if os.name == "posix" else ["test_interop_mstp_stack.py",
+                                                "test_conformance_independent_mstp_frames.py"]
 
 
 def start_guarded_app(data_dir: str, log_path: str):
