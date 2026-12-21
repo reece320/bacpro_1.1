@@ -1,7 +1,6 @@
 """BACnet audit tests (ANSI/ASHRAE 135-2020, Annex J).  Loopback only."""
 import os
 import re
-import socket
 import threading
 import time
 

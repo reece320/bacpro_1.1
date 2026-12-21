@@ -11,7 +11,6 @@ Device 0 is a valid instance (0..4194302; only 4194303 is the wildcard).
 The I-Ams here are built by hand from the frame layout and fed through the
 client's own receive path; nothing is sent.
 """
-import socket
 import struct
 
 import pytest

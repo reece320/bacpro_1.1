@@ -3128,7 +3128,6 @@ def _enrich(job: dict, params: dict) -> None:
                "segmentation": row.get("segmentation_from_iam"),
                "snet": row.get("network"), "sadr": row.get("remote_mac"),
                "mac": row.get("mac")}
-        started = time.time()
         try:
             summary = read_device_summary(address, iam)
             return row, summary, None

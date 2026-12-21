@@ -14,7 +14,6 @@ The pinned rung still gets the whole timeout to answer: its request stays
 outstanding while the rest of the ladder is tried, and a late reply on it is
 accepted.  A write is never re-sent on another rung (unchanged).
 """
-import socket
 import time
 
 import pytest

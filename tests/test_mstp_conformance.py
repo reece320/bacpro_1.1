@@ -20,7 +20,7 @@ from bacnet import mstp
 from bacnet.mstp import (
     BROADCAST_MAC, FRAME_DATA_EXPECTING_REPLY, FRAME_DATA_NOT_EXPECTING_REPLY,
     FRAME_POLL_FOR_MASTER, FRAME_REPLY_TO_POLL, FRAME_TOKEN, MstpClient,
-    Frame, FrameReceiver, MstpTimeout, MstpTransport, apdu_to_npdu,
+    FrameReceiver, MstpTimeout, MstpTransport, apdu_to_npdu,
     build_frame, npdu_to_apdu,
 )
 from bacnet.mstp_sim import FakeSerial, MstpSlaveSim, make_bus, make_trunk

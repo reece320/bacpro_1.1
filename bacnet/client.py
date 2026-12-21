@@ -9,7 +9,6 @@ from __future__ import annotations
 import functools
 import ipaddress
 import logging
-import os
 import queue
 import random
 import socket
