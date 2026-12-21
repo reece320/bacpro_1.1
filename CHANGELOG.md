@@ -78,6 +78,10 @@ detail and lists what is still open.
   address, where bacpro sends its requests, and says what to check (NAT,
   a VPN, a firewall). A device behind a router there is still addressed
   through the BBMD, and its message says so (06a7ec7).
+- Modbus: a TCP sweep names a unit with all its identification objects.
+  A unit whose objects need more than one reply (More Follows) was listed
+  with those of the first reply only, such as its vendor without its
+  product code and revision (17563b1).
 - Dates and times are shown as dates and times, in bacpypes3's notation
   ("2024-5-21 tue", "*-5-* *" with the unspecified parts as "*",
   "12:*:*.*"). A Date Value point read "None:None" whatever its date

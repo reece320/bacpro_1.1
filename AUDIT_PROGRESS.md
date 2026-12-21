@@ -846,9 +846,8 @@ skipped.
   testenv.skip(required=False).
 * resetSettings uses a native window.confirm (Phase 5).
 
-* Modbus TCP scan keeps only the first FC43 chunk when the slave sets More
-  Follows (read_device_identification itself follows it). Accuracy gap, not
-  a wrong value; fix with the sweep rework.
+* ~~Modbus TCP scan keeps only the first FC43 chunk when the slave sets More
+  Follows.~~ Fixed in 17563b1.
 * Modbus sweep: main opens 20 connections and sends 72 requests where
   safety-review expects 2 and 18. Redesign planned (few persistent lanes,
   pace-driven width, pipelined burst only for native TCP).

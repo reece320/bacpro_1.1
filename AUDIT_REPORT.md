@@ -108,6 +108,7 @@ bacpypes3, pymodbus, tshark, or a browser driven against them.
 | b4ad634 | A Modbus RTU unit whose reply came back garbled during a sweep was counted silent. It is asked again, and if it garbles again it is listed as garbled. |
 | 5fb1281 | Modbus RTU accepted 7 data bits, which drop the top bit of every frame byte. It is refused now. |
 | 557cac5 | A sweep through a gateway listed a unit as online, with the gateway's data, when the gateway answered Read Device Identification itself but returned 0x0B for every read. |
+| 17563b1 | A Modbus TCP sweep named a unit from its first Read Device Identification reply only. A pymodbus unit whose objects needed two replies was listed with its vendor and without its product code or revision. |
 | 66c470a | Every date read "None:None". Dates and times now read as bacpypes3 prints them. |
 | 06a7ec7 | A failed read on a device a BBMD relayed said "Replies must go back through the BBMD". Requests go to the device's own address, and the message now says so. |
 | cb4fc4c | A device opened while the scan was still reading it kept the name "Device-&lt;instance&gt;" in every write confirmation. |
@@ -209,7 +210,6 @@ load_3000 cell (docs/audit/bench_balanced8.json).
 * **Findings not fixed:** the list is in AUDIT_PROGRESS.md under "Findings
   not yet fixed". The ones that touch the field:
   * the Modbus RTU sweep asks a silent unit once;
-  * a Modbus TCP scan keeps only the first FC 43 chunk;
   * each read attempt goes out once per source socket on a laptop with
     many adapters;
   * the API accepts a BBMD TTL from 1 s, while the console starts at 30 s;
@@ -217,9 +217,15 @@ load_3000 cell (docs/audit/bench_balanced8.json).
 * **Segmentation:** after a window that arrived out of order, each later
   window draws a negative ACK and is sent twice. bacpypes3's own client
   does the same. Recorded, not changed (CONFORMANCE APDU-4).
-* **A test flaked once:** the priority-switch UI test failed once on Linux
-  CI (run 50779371490) and passed on the next run. The cause was not found.
-  The test now reports what the drawer showed, so a recurrence can be read.
+* **A UI test that fails now and then on Linux CI:** the priority-switch
+  test failed in runs 50779371490 and 50854329110, and never on Windows CI
+  or locally (it was not reproduced under CPU load or with the browser
+  throttled 8x). In the second failure the drawer stayed on the first
+  point for 8 s after a click on another. No code path in the console puts
+  the first point back, so the click seems not to have reached the row
+  handler. The cause is not known. The test now records every click and
+  every change of the drawer heading, so the next failure shows which it
+  is. It is not marked flaky or skipped.
 * **Start time:** over 15 starts each, head's median is 0.191 s against
   v1.9's 0.169 s, with a longer tail. A 3-run median can read 0.24 s,
   which the bench gate counts as slower.
