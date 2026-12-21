@@ -1,9 +1,10 @@
 # bacpro v1.10 audit report
 
-**Status: draft.** The owner approved Phase 5 on 21 Dec 2026 and it is
-built. The owner has made decisions A and B (section 3). The full release
-gate has not been run yet (section 5); each figure says which commit it
-was measured on.
+**Status: not release-ready.** The owner approved Phase 5 on 21 Dec 2026
+and it is built. The owner has made decisions A and B (section 3). The
+full release gate was stopped at the owner's request and Windows CI fails
+on one layout check (section 5); each figure says which commit it was
+measured on.
 
 Branch audit/v1.10, against main at c0991fa (v1.9.0). Nothing is merged,
 tagged or released. VERSION still reads 1.9.0.
@@ -246,21 +247,36 @@ load_3000 cell (docs/audit/bench_balanced8.json).
 
 ## 5. Release gate
 
-check_release.py has not been run in full: its suite and browser gates
-need Phase 5. The static gates, run on 21 Dec 2026 after the head bench
-on 2cb6aef:
+**The full release check was not completed.** It was started on 384089c
+and stopped 7 minutes into its first of three suite runs at the owner's
+request ("Can we skip this, this is taking too long"). The definition of
+done (brief section 7) is therefore not met. The static gates, run on
+384089c on 21 Dec 2026:
 
 ```
+FAIL  suite            not run (--static)
+FAIL  interop          not run (--static)
+PASS  reconciliation
 PASS  conformance
+FAIL  bench            decision A cells (load_200 at 200 ms; load_3000 at
+                       40 and 200 ms and at 0 ms with 2 % loss; load_10000
+                       at 40 and 200 ms) slower than v1.9 or over target;
+                       sweep_247 in every condition (decision B)
 PASS  lint
-FAIL  reconciliation   rows 89, 94, 97, 112, 156 Deferred (all Phase 5)
-FAIL  bench            the decision-A cells (load_3000 at 40 and 200 ms,
-                       load_10000 and load_200 at 200 ms slower than v1.9)
-                       and sweep_247 in every condition (decision B)
-FAIL  suite, interop, browser sizes   not run (--static)
+FAIL  browser sizes    not run (--static)
+RELEASE CHECK FAILED: suite, interop, browser sizes, bench
 ```
 
-The last full suite run, on 2cb6aef in the isolated namespace, passed
-every legacy script and 1,384 pytest tests with no skips. The tests added
-since then pass when run alone. Linux and Windows CI results are in
-AUDIT_PROGRESS.md.
+What was run instead:
+
+* Full local suite on 6389c7e (isolated namespace): every legacy script
+  and 1,502 pytest tests passed; one MS/TP timing check failed once
+  (42.4 ms against 35 ms) and passed 36 of 36 alone (AUDIT_PROGRESS.md).
+* CI on fbb330a: **Linux passed** (run 50925655332). **Windows failed**
+  (run 50925659334) on two checks of the same thing: at 1280x720 in
+  Segoe UI, Windows' own font, 9 full point rows fit, not the 10 that
+  Phase 5 item 3 promised (before Phase 5: 8). Every other Windows test
+  passed. Because the test step failed, that run skipped building the exe
+  and installer and their smoke tests: **neither has been built or
+  smoke-tested since Phase 5.** Not fixed.
+* The independent reviewer subagent was not run.
