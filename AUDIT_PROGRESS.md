@@ -952,6 +952,15 @@ skipped.
   A second pass over silent units would double a quiet sweep: left as is
   unless you want it.
 
+* tests/test_rtt_learning.py's setup needs the simulator's loopback round
+  trip under about 83 ms at its 95th percentile (timeout at the 0.25 s
+  floor). On a loaded machine it can miss: the full run on 34979ca learned
+  0.283 s (one error at setup), as Windows CI did once on 5e4094c. It
+  passes 5 of 5 alone, and the device it walks has no binary objects, so
+  Phase 5 item 7 is not involved. Its own assertions (a learned round trip
+  under 0.1 s) are load-sensitive in the same way. Not changed or skipped;
+  rerun under load if it fails again.
+
 ## In progress
 
 * **Phase 5: approved by the owner on 21 Dec ("Approve Phase 5") and

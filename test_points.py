@@ -67,9 +67,14 @@ def test_all_nine_types():
                   isinstance(obj["present_value"], (int, float)), obj["present_value"])
         for obj_type in (3, 4, 5):
             obj = by_type[obj_type][0]
+            # On/Off, followed by the device's own text for that state when
+            # it has one ("On (Start)", Phase 5 item 7), and nothing else.
+            word = "On" if obj["present_value"] else "Off"
+            text = (obj.get("binary_text") or {}).get(
+                "active" if obj["present_value"] else "inactive")
             check(f"{server.OBJECT_SHORT[obj_type]} decodes to On/Off",
-                  obj["present_value_display"] in ("On", "Off"),
-                  obj["present_value_display"])
+                  obj["present_value_display"] == (f"{word} ({text})" if text else word),
+                  f'{obj["present_value_display"]} {obj.get("binary_text")}')
         for obj_type in (13, 14, 19):
             obj = by_type[obj_type][0]
             check(f"{server.OBJECT_SHORT[obj_type]} has state text",
