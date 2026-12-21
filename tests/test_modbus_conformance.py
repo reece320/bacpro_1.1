@@ -286,6 +286,28 @@ def test_device_identification_follows_more_follows():
         sim.stop()
 
 
+class FirstIdReplyOnlySlave(StreamingIdSlave):
+    """Sets More Follows, then never answers the request for the rest."""
+
+    def handle_pdu(self, unit, pdu):
+        if pdu[:2] == bytes([0x2B, 0x0E]) and pdu[3] != 0:
+            time.sleep(1.0)
+            return None
+        return super().handle_pdu(unit, pdu)
+
+
+def test_a_scan_keeps_the_first_objects_when_the_rest_never_come():
+    sim = _tcp_slave(FirstIdReplyOnlySlave, units=[1])
+    master = ModbusMaster(TcpTransport("127.0.0.1", sim.port, timeout=1.0), unit=1)
+    try:
+        (result,) = master.scan(units=[1], timeout=0.3)
+    finally:
+        master.close()
+        sim.stop()
+    assert result["online"] and result["status"] == "online", result
+    assert result["identification"] == {"VendorName": "Acme", "ProductCode": "AC-9"}, result
+
+
 def test_reply_with_bad_mbap_header_drops_the_connection():
     server = socket.socket()
     server.bind(("127.0.0.1", 0))

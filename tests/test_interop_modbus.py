@@ -110,6 +110,59 @@ def test_device_identification_matches_the_server(master):
     assert ident["named"]["VendorName"] == IDENTITY[0]
 
 
+# Basic identification objects too long for one reply (253 octets): pymodbus
+# sets More Follows and names the next object, so the reply comes in two.
+SPLIT_IDENTITY = {0: "ACME Pumps " + "V" * 189, 1: "AP-100 " + "P" * 113, 2: "2.4.1"}
+
+
+@pytest.fixture
+def split_server():
+    srv = PymodbusServer({1: {"hr": U1_HR}}, identity=SPLIT_IDENTITY).start()
+    yield srv
+    srv.stop()
+
+
+def _split_master(srv):
+    return ModbusMaster(TcpTransport("127.0.0.1", srv.port, timeout=2.0), unit=1)
+
+
+def test_pymodbus_splits_this_identification_over_two_replies(split_server):
+    """The premise of the next two tests: pymodbus really sets More Follows."""
+    master = _split_master(split_server)
+    try:
+        first = mc.parse_device_id_response(
+            master._exchange_pdu(mc.build_device_id_request(1, 0), 1))
+    finally:
+        master.close()
+    assert first["more"], first
+    assert set(first["objects"]) < set(SPLIT_IDENTITY), first["objects"]
+    assert first["next_object"] == max(first["objects"]) + 1, first
+
+
+def test_device_identification_follows_pymodbus_more_follows(split_server):
+    master = _split_master(split_server)
+    try:
+        ident = master.read_device_identification(1)
+    finally:
+        master.close()
+    assert ident["objects"] == SPLIT_IDENTITY
+
+
+def test_a_scan_names_the_unit_with_every_object_pymodbus_sends(split_server):
+    """A sweep names a unit from its identification.  The sweep's one burst
+    gets pymodbus' first reply only; the rest must be read too, or the unit
+    is shown with its vendor and without its product code and revision."""
+    master = _split_master(split_server)
+    try:
+        (result,) = master.scan(units=[1], timeout=0.5)
+    finally:
+        master.close()
+    assert result["online"], result
+    assert result["identification"] == {"VendorName": SPLIT_IDENTITY[0],
+                                        "ProductCode": SPLIT_IDENTITY[1],
+                                        "MajorMinorRevision": SPLIT_IDENTITY[2]}, result
+
+
 # ===================================================================== B
 @pytest.fixture(scope="module")
 def slave():

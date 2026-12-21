@@ -929,7 +929,7 @@ class ModbusMaster:
             # some gateways name themselves), and the unit is not there.
             if identity is not None and (unit_spoke or not gateway_says_absent):
                 result["online"] = True
-                result["identification"] = identity["named"]
+                result["identification"] = self._rest_of_identity(unit, identity, timeout)
                 if result["status"] == "absent":
                     result["status"] = "online"
                     result["response"] = "data"
@@ -972,6 +972,22 @@ class ModbusMaster:
                 pass
         result["ms"] = round((time.perf_counter() - started) * 1000)
         return result
+
+    def _rest_of_identity(self, unit: int, first: dict, timeout: float) -> dict:
+        """The named objects of a probe's identification reply, plus the rest
+        when the unit set More Follows (the burst carries the first request
+        only, and a unit whose objects fill more than one reply would be
+        named by its first objects alone).  If reading the rest fails, the
+        objects already read are kept."""
+        named = dict(first["named"])
+        if first["more"] and first["next_object"] not in first["objects"]:
+            try:
+                rest = self.read_device_identification(unit, object_id=first["next_object"],
+                                                       timeout=timeout)
+                named.update(rest["named"])
+            except Exception:  # noqa: BLE001  (the unit is named by what it sent)
+                pass
+        return named
 
     def probe(self, unit: int, function: int = mc.FC_READ_HOLDING_REGISTERS,
               address: int = 0, count: int = 1, timeout: float = 0.4) -> dict:
