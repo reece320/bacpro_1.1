@@ -77,6 +77,14 @@ modes) is used for main.
     because latency plus frame time exceed it. This is a converter latency
     limit; friendly-bohr mitigates it on hardware by lowering the FTDI
     latency timer (Needs hardware to prove).
+    *Corrected 21 Dec:* these collisions came from the rig, not the
+    latency. A pseudo-terminal's drain returns at once, so bacnet-stack
+    started its usage timer when it wrote a frame rather than when the
+    frame left the line (fixed in 61ce6fc, see Phase 6 below). With that
+    fixed, six runs at 9600 baud with 16 ms latency had no collision. The
+    latency still puts bacpro's first octet about 20.6 ms after a token,
+    past the 15 ms Tusage_delay, so CONFORMANCE MSTP-13 stays Needs
+    hardware.
   * 38400 and 115200: both pass.
 * Round 3, echoing adapter: 38400 main loads 2.6-5.3 s per device,
   friendly-bohr 0.85 s; both pass at 115200.
@@ -653,6 +661,50 @@ else running): EXIT 0. All 16 legacy scripts passed (test_rs485_pty
 64/64, test_discovery 177, test_browser 48) and pytest 1235 passed, none
 skipped.
 
+### Phase 6: test rig, skips and CI (21 Dec 2026)
+
+* `789c5ba` When the Modbus section cannot load, the reason goes to
+  bacpro.log. It was a print(), which the windowed exe has nowhere to
+  show (tests/test_modbus_section_load_logged.py failed before).
+* `c34af0c` The disk-refusal UI tests expected Linux's wording ("Is a
+  directory"); Windows says "Permission denied". They now take the
+  reason the OS gives and still require it on screen. The product was
+  right on both.
+* `d283925` The priority-switch UI test failed once on Linux CI (run
+  50779371490) with only "Timeout 8000ms exceeded". It passes here, also
+  on one CPU shared with three busy loops (8 of 8), and passed on the
+  next CI run. It now reports what the drawer showed when the wait
+  ends, so a recurrence can be read. Cause still unknown.
+* `76313a5`, `6d063e9` test_discovery's three bacpypes3 checks and
+  test_ui's Node check printed SKIP and passed when the tool was
+  missing; they now fail under BACPRO_REQUIRE_ORACLES=1, like the other
+  scripts (each test failed before).
+* `b1c8e07` The receive-buffer check no longer skips where the OS caps
+  the buffer: it expects twice the cap there. With the product's
+  enlargement disabled it fails (212992 against 1 MiB). The capped
+  branch itself could not be produced here (rmem_max cannot be set from
+  a network namespace) and the CI runners do not cap it.
+* test_discovery had 177 checks here and 180 on CI (178 here now, with
+  the receive-socket check): three checks run per network adapter, and
+  this namespace has one adapter where a runner has two. Not a skip.
+* `61ce6fc` MS/TP interop at 9600 baud failed about 1 run in 6
+  ("mac2 talked over bacpro"). Instrumented runs showed bacpro reading
+  the token 0.25 ms after it left the line and writing 0.1 ms later. The
+  passer, bacnet-stack, starts its usage timer after draining the frame
+  it sent (ports/linux/rs485.c), and a pseudo-terminal's drain returns
+  at once, so its 35 ms began about 31 ms early, before bacpro could
+  even hear the token. tools/uart_drain_shim.c, preloaded into the
+  bacnet-stack stations, makes the drain take the line time
+  (tests/test_uart_drain_shim.py failed before). Six runs at 9600 then
+  had no collision at all, where every run had had at least one (some
+  between the two bacnet-stack stations), and bacpro's token-to-first-
+  octet time was at most 7.1 ms on the wire, of which 4.17 ms is
+  Tturnaround. The verdict rule is unchanged.
+* CI on c34af0c: Linux (50783511743) 1269 passed, nothing skipped;
+  Windows (50783515375) 1258 passed, 2 skipped (platform), exe and
+  installer built and smoke-tested. Full run here on d283925: one
+  failure, the 9600 interop test above, before 61ce6fc.
+
 ## Findings not yet fixed
 
 * Every attempt of a read walks the source ladder: one datagram per source
@@ -705,11 +757,10 @@ skipped.
 * The command log shows a write that may have applied as "failed" (BACnet
   and Modbus alike; the error text says it may have applied). An
   "unconfirmed" outcome would be more exact (Phase 5 proposal).
-* tests/test_interop_mstp_stack.py at 9600 baud failed once while three
-  heavy runs shared the machine (soak, a full suite, the MS/TP suites); it
-  passed 5 times alone. It failed again on Linux CI (run 50051559605),
-  where a test bug hid the real error (fixed in fcea14c). Still open:
-  capture the detail when it recurs.
+* ~~tests/test_interop_mstp_stack.py at 9600 baud fails now and then.~~
+  Fixed 21 Dec in the rig (61ce6fc); see Phase 6 below. It failed 1 run
+  in 6 on a quiet machine; the cause was the pseudo-terminal drain, not
+  bacpro.
 * README links two images that are not on this branch:
   docs/screenshot-summary.png (top of the README) and
   docs/screenshot-obscure.png (1.7.1 notes, now docs/HISTORY.md). They are
@@ -783,15 +834,12 @@ skipped.
   the test; Modbus gateway exceptions 10/11 against pymodbus.
 * Phase 4: rerun the full matrix on base and head with the updated
   bench.py (quiet machine) and refresh BENCH.md.
-* Windows CI shows "2 skipped" in pytest and test_rs485_pty "0 passed"
-  (pty-only legacy script); test_adapters 81 vs 85 and test_scale 19 vs 20 on Linux. Name each skip
-  and decide (Phase 6).
-* test_discovery reports 177 checks in the local namespace and on some
-  Windows runs, 180 on Linux CI: the three adapter-switch checks run only
-  when the client opened a per-adapter sender (`if pinned:`), and the
-  receive-buffer check prints a bare SKIP when the OS caps SO_RCVBUF.
-  Make both explicit (a reported skip with a reason) so check_release can
-  count them (Phase 7).
+* The Windows CI skips are all named now (run 50783515375): two
+  launcher tests whose stand-in browser is a POSIX shell script, the
+  Linux sysfs adapter check (needs symlinks), and test_rs485_pty
+  (pseudo-terminals). All four are platform skips; on Linux nothing is
+  skipped. Whether the launcher tests can get a Windows stand-in is open
+  (Phase 6).
 
 ## Decisions
 
