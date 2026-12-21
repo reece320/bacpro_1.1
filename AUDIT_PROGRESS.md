@@ -740,8 +740,18 @@ skipped.
   reads the object count (bf55455); bench.py times load and write the way
   the console does them (2149768). The 4-hour soak (tools/soak.py) started
   17 Dec 07:34 UTC was killed when the cloud container was restarted, and
-  wrote no result. It has to run again, start to finish, while the
-  container stays up.
+  wrote no result.
+* 21 Dec: before restarting it, a two-minute soak failed with every
+  BACnet request timing out. Cause: since 7e5de89 the simulator's loop
+  ends when its socket is swapped, which is how bench.py's rig added loss
+  and latency, so bench and soak measured a simulator that had stopped
+  reading. BENCH.md predates 7e5de89 and stands; the product is not
+  affected. Fixed in the rig (cefd489, tests/test_bench_rig.py). The soak
+  now keeps an interim result every 10 minutes (357ffae). The 4-hour soak
+  restarted 21 Dec 10:34 UTC from a detached worktree at 357ffae
+  (docs/audit/soak_head.json when it ends). One spot run after the fix:
+  load_3000 at 40 ms and 2 % loss took 5.64 s, against a 2 s target that
+  BENCH.md did not measure at that condition; part of the matrix rerun.
 * Section 5 Modbus types are done: BADC/DCBA, 64-bit types, scaling, bit
   extraction, and a write confirmation showing the registers
   (ad726ee..ae6f198).
