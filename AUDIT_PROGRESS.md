@@ -871,6 +871,16 @@ skipped.
   walk, one request per batch of binary points, skipped without RPM; ten
   server mutations caught. Item 8 (8f6558b): 5 of 8 checks failed on the
   native dialog. All UI tests: 372 passed on 585a85b.
+* Full run on 34979ca: test_points (legacy) failed on the approved item 7
+  display, fixed in 6389c7e; test_rtt_learning's setup missed its floor
+  once (above, under Findings). Full run on 6389c7e: every legacy script
+  and 1,502 pytest tests passed but one MS/TP timing check (above). Pushed
+  eda08a9.
+* Head bench rerun on eda08a9 (docs/audit/bench_head.json): within noise
+  of 2cb6aef in every cell but three faster ones. load_3000 at 0/2 now
+  crosses the slower-than-base line (0.546 s against 0.458 s); a side by
+  side run of 2cb6aef and eda08a9 shows the same times for both, and the
+  8-in-flight experiment gives 0.43 s, so it is decision A's limit.
 
 ## Findings not yet fixed
 
@@ -1032,7 +1042,8 @@ skipped.
   brought up to date, with check_release.py's full output, now that Phase 5
   is built.
 * Phase 4: done but for the soak, which the owner stopped. Head's bench
-  was run again on 2cb6aef for decision B (BENCH.md).
+  was run again on 2cb6aef for decision B and on eda08a9 after Phase 5
+  (BENCH.md).
 * The Windows CI skips are all named now (run 50783515375): two
   launcher tests whose stand-in browser is a POSIX shell script, the
   Linux sysfs adapter check (needs symlinks), and test_rs485_pty

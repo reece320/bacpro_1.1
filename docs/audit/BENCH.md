@@ -6,8 +6,16 @@ because this kernel has no netem. The docstring at the top of bench.py
 explains each scenario.
 
 * **base** is v1.9.0, main c0991fa (a `git archive` copy).
-* **head** is audit/v1.10 at 2cb6aef (after decision B, 8fc55c4). The
-  previous head run, at bb695fb, matched it in every cell but the sweep.
+* **head** is audit/v1.10 at eda08a9 (after Phase 5). The run before, at
+  2cb6aef, is within noise of it in every cell but three that are faster
+  now (load_3000 and load_10000 at 0/0, start). The one before that, at
+  bb695fb, matched 2cb6aef in every cell but the sweep. Phase 5's walk
+  pass for binary state texts sends nothing here: the large test devices
+  have no binary objects (the datagram counts are the same as at 2cb6aef).
+* load_3000 at 0/2 reads 0.546 s here against 0.503 s at 2cb6aef, with
+  the same datagrams. Run side by side on 21 Dec, 2cb6aef gave 0.551 and
+  0.517 s and eda08a9 0.508 and 0.539 s: the difference is the machine,
+  not the code.
 * Both were measured on 21 Dec 2026 with the same bench.py, on a quiet
   machine, in the isolated network namespace.
 * Latency and loss are added to BACnet's UDP only. The Modbus TCP sweep
@@ -43,7 +51,7 @@ Raw results:
 
 | Scenario | Head vs base | Cause | Now |
 |---|---|---|---|
-| load_3000 and load_10000 at 40 and 200 ms, with and without loss; load_10000 at 0 ms; load_200 at 200 ms | 3,000 points at 40 ms: 2.14 s vs 1.20 s | The in-flight limit | Kept by the owner (decision A). With 8 in flight, head matches base in every one of these cells it was run on (below) |
+| load_3000 and load_10000 at 40 and 200 ms, with and without loss; load_10000 at 0 ms; load_3000 at 0 ms with 2% loss; load_200 at 200 ms | 3,000 points at 40 ms: 2.14 s vs 1.20 s | The in-flight limit | Kept by the owner (decision A). With 8 in flight, head matches base in every one of these cells it was run on (below) |
 | sweep_247, every condition | 24.5 s vs 3.3 s | 4 connections at Balanced, where v1.9 opened 32 | The owner's decision B (8fc55c4), for gateways that take only a few connections. See "Sweep" |
 | load_3000 at 40 ms with 2% loss, in the first head run (bbd9461) | 5.6 s vs 1.6 s | The adaptive timeout learned bacpro's own waits as the device's round trip | Fixed in 8d0b51b: 2.44 s. The rest is the in-flight limit. See "Loss" |
 | start, in the first head run (06a7ec7) | 0.239 s vs 0.161 s (5 runs each) | The MS/TP module built a 256 × 256 CRC table at import: 31 ms | Fixed in bb695fb: 0.158 s vs 0.161 s (7 runs). The matrix's 0.24 s is the noise of 3 samples. See "Start" |
