@@ -46,7 +46,7 @@ MS/TP and RTU tools listen before they send anything.
 | # | Step | Expected | Result |
 |---|------|----------|--------|
 | A1 | Start bacpro. Time it from double-click to the device list. | Ready in under 3 s. bacpro adds its Windows Firewall rule for the BACnet/IP port, or says plainly that it could not (README, Windows Firewall); note which. No error banner. | |
-| A2 | Start a Wireshark capture on every adapter (filter `udp port 47808`, or the port set in Settings). Press Scan. | One Who-Is per adapter per attempt, sent as Original-Broadcast-NPDU. First rows appear in under 1.5 s. (CONFORMANCE BIP-7) | |
+| A2 | Start a Wireshark capture on every adapter (filter `udp port 47808`, or the port set in Settings). Press Scan. | Two Who-Is per adapter per attempt, sent as Original-Broadcast-NPDU: one for the local network and one for every network behind a router (DNET 65535). With "Include devices behind routers" off, only the first. First rows appear in under 1.5 s. (CONFORMANCE BIP-7) | |
 | A3 | Compare the device list with the BMS front end's. | Same devices, same names and instances. Note any device bacpro shows that the front end does not, and the reverse. | |
 | A4 | Open one controller with at least 50 points. Pick ten: an analog input, an analog value, a binary input, a binary output, a multi-state value, and five others. | Name, value, units and status match the front end. Multi-state and binary points show the controller's own state texts. | |
 | A5 | Load the largest controller on site. Time it. | 3,000 points in under 2 s on BACnet/IP. Scrolling stays smooth. | |

@@ -208,3 +208,15 @@ def test_it_climbs_again_after_the_hold(rig, monkeypatch):
     mark = len(controller.history)
     _read(client, controller, 150)
     assert controller.peak(mark) == 8
+
+
+def test_a_coarse_windows_clock_does_not_look_like_strain(rig, monkeypatch):
+    """Before Python 3.13 time.monotonic() on Windows ticks every 15.6 ms.
+    Reply times taken with it jumped by a whole tick, which read as a
+    controller slowing down: the limit fell back to 4 for no reason."""
+    real = time.monotonic
+    monkeypatch.setattr(time, "monotonic", lambda: real() // 0.015625 * 0.015625)
+    client, make = rig
+    for controller in [make() for _ in range(6)]:
+        assert _read(client, controller, 150) == [21.5] * 150
+        assert controller.peak() == 8

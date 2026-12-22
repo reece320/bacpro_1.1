@@ -74,7 +74,7 @@ labels, and without them the drawer says Active and Inactive.
 
 ## Current handlers
 
-Handlers found: 146.
+Handlers found: 147.
 
 | Kind | Count | Why it is safe |
 |---|---:|---|
@@ -120,6 +120,7 @@ Handlers found: 146.
 | `server.py` `_load_device_cache` | `except Exception: return None` | An unreadable or stale object-list cache is not used; the device is walked again. |
 | `server.py` `_read_indexed_parallel` | `except Exception: continue` | A lost batch is a gap: those rows are marked unread (fixed in Phase 3), not given old values. |
 | `server.py` `_save_device_cache` | `except OSError: pass` | The object-list cache is a speed-up only; not saving it costs a re-walk next time. |
+| `server.py` `_same_written` | `except Exception: return False` | A value read back that this point type cannot be written with is not the value bacpro wrote, so the slot is not claimed. |
 | `server.py` `api_mstp_connect` | `except Exception: pass` | Setting the baud found by the probe on a port that was already at that baud during the probe; a fake port may lack the attribute. |
 | `server.py` `binary_texts` | `except Exception: pass` | Active_Text/Inactive_Text are labels; without them the drawer says Active/Inactive. |
 | `server.py` `check_point` | `except BacnetError: pass` | The controller itself refused the label, so it is gone: a change, which stops the write. A timeout is raised above this line and also stops it. |

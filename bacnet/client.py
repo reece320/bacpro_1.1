@@ -42,17 +42,16 @@ BVLC_BROADCAST = 0x0B
 from .errors import (ABORT_REASONS, ERROR_CLASSES, ERROR_CODES,  # noqa: E402,F401
                      REJECT_REASONS, abort_text, error_text, reject_text)
 
-# BVLC-Result codes (ASHRAE 135 Table 5-1)
+# BVLC-Result codes, as bacnet-stack's bvlc.h and Wireshark name them.  Each NAK
+# only says that the BBMD refused, never why.  [clause not verified]
 BVLC_RESULT_CODES = {
     0x0000: "successful completion",
-    0x0010: "write-BDT: incorrect length",
-    0x0011: "write-BDT: register foreign device full",
-    0x0020: "read-BDT: incorrect length",
-    0x0030: "register-foreign-device: incorrect length",
-    0x0031: "register-foreign-device: unsupported",
-    0x0040: "read-FDT: incorrect length",
-    0x0050: "delete-FDT-entry: incorrect length",
-    0x0060: "distribute-broadcast: incorrect length",
+    0x0010: "the BBMD refused to write its broadcast distribution table",
+    0x0020: "the BBMD refused to read out its broadcast distribution table",
+    0x0030: "the BBMD refused the foreign device registration",
+    0x0040: "the BBMD refused to read out its foreign device table",
+    0x0050: "the BBMD refused to delete the entry; it may not be in the table",
+    0x0060: "the BBMD refused to distribute the broadcast",
 }
 
 
@@ -465,6 +464,10 @@ def apdu_failure(apdu: bytes) -> "BacnetError":
     return failure or BacnetError(f"unexpected APDU type 0x{(pdu_type or 0):02X}")
 
 
+# BVLC-Result "Distribute-Broadcast-To-Network NAK": nothing waits for it.
+BVLC_DISTRIBUTE_NAK = b"\x00\x60"
+
+
 class BacnetNotLocated(BacnetError):
     """The controller a request names could not be found where it was sent.
 
@@ -474,6 +477,11 @@ class BacnetNotLocated(BacnetError):
 
 class BacnetTimeout(BacnetError):
     pass
+
+
+class BacnetWriteUnconfirmed(BacnetTimeout):
+    """A write went out once and its reply was lost: the device may have
+    applied it.  A write that was never sent is any other error."""
 
 
 # Receive buffer for the sockets that collect I-Am replies.  A Who-Is on a
@@ -527,7 +535,7 @@ class _Gate:
             return max(1, int(limit() if callable(limit) else limit))
         with self._cond:
             while self.busy >= size():
-                left = deadline - time.time()
+                left = deadline - time.monotonic()
                 if left <= 0:
                     raise BacnetTimeout(
                         f"{label or 'Request'} was not sent: the device's "
@@ -677,6 +685,7 @@ class BacnetClient:
         self._suspects: dict = {}
         self._source_ips: dict = {}
         self._bvlc_inbox: "queue.Queue" = queue.Queue(maxsize=64)
+        self._bvlc_lock = threading.Lock()      # one BVLC request at a time
         self._foreign = None
         self._foreign_thread = None
         self._foreign_stop = None
@@ -1278,7 +1287,7 @@ class BacnetClient:
                 buf = slot["segments"] = {"next": 0, "data": bytearray(),
                                           "count": 0, "window": window,
                                           "start": 0, "service": service}
-            slot["last_rx"] = time.time()
+            slot["last_rx"] = time.monotonic()
             expected = buf["next"]
             if seq != expected:
                 last = (expected - 1) & 0xFF
@@ -1395,7 +1404,7 @@ class BacnetClient:
         key = (addr[0], int(addr[1]), int(inst) if inst is not None else None)
         entry = {"snet": info.get("snet"), "sadr": info.get("sadr"),
                  "via": tuple(via) if via else None,
-                 "local_port": local_port, "seen": time.time()}
+                 "local_port": local_port, "seen": time.monotonic()}
         with self._route_lock:
             previous = self._routes.get(key) or self._routes.get(key[:2])
             if previous and previous.get("local_port") and not local_port:
@@ -1596,7 +1605,7 @@ class BacnetClient:
         if cache is None:
             cache = self._source_ips = {}
         hit = cache.get(host)
-        if hit and time.time() - hit[1] < 60:
+        if hit and time.monotonic() - hit[1] < 60:
             return hit[0]
         probe = socket.socket(socket.AF_INET, socket.SOCK_DGRAM)
         try:
@@ -1606,7 +1615,7 @@ class BacnetClient:
             source = None
         finally:
             probe.close()
-        cache[host] = (source, time.time())
+        cache[host] = (source, time.monotonic())
         return source
 
     def _send_plan(self, address, device=None, every_source: bool = False) -> tuple:
@@ -1678,7 +1687,7 @@ class BacnetClient:
 
         pinned = False
         winner = route.get("winner")
-        if (winner and time.time() - winner.get("at", 0) < 300
+        if (winner and time.monotonic() - winner.get("at", 0) < 300
                 and same_device(winner["dest"], winner.get("kwargs") or {})
                 and (shared is None or winner.get("sock") is not shared)):
             add(winner.get("sock"), tuple(winner["dest"]), dict(winner["kwargs"]))
@@ -1852,7 +1861,7 @@ class BacnetClient:
             return
         with self._gate_lock:
             if suspect:
-                self._suspects[key] = time.time() + self.SUSPECT_SECONDS
+                self._suspects[key] = time.monotonic() + self.SUSPECT_SECONDS
             else:
                 self._suspects.pop(key, None)
 
@@ -1864,7 +1873,7 @@ class BacnetClient:
         except (TypeError, IndexError, ValueError):
             return []
         held = []
-        deadline = time.time() + self.QUEUE_SECONDS
+        deadline = time.monotonic() + self.QUEUE_SECONDS
         try:
             if routed:
                 device_key = self._device_key(address, route)
@@ -1875,7 +1884,7 @@ class BacnetClient:
                 # device's queue: a controller that timed out meanwhile has
                 # become a suspect, and must not take a healthy slot.
                 with self._gate_lock:
-                    suspect = self._suspects.get(device_key, 0) > time.time()
+                    suspect = self._suspects.get(device_key, 0) > time.monotonic()
                 if suspect and router > 1:
                     gate, limit = self._gate(base + ("suspect",)), 1
                 else:
@@ -1933,18 +1942,18 @@ class BacnetClient:
         for sock in (self._sender_for(host), recv["sock"] if recv else self.sock):
             if sock is not None and all(sock is not s for s in sockets):
                 sockets.append(sock)
-        started = time.time()
+        started = time.monotonic()
         deadline = started + timeout
         next_send = started
-        while time.time() < deadline:
-            if time.time() >= next_send:
+        while time.monotonic() < deadline:
+            if time.monotonic() >= next_send:
                 for sock in sockets:
                     for frame in frames:
                         try:
                             sock.sendto(frame, (host, port))
                         except OSError:
                             pass
-                next_send = time.time() + max(0.5, timeout / 3.0)
+                next_send = time.monotonic() + max(0.5, timeout / 3.0)
             with self._route_lock:
                 entry = self._routes.get(key)
             if entry and (entry.get("seen") or 0) >= started:
@@ -2129,7 +2138,7 @@ class BacnetClient:
                 # took 3.0 s, and every budget above (the scan's device
                 # summary, a poll) ran out on a device that was answering.
                 if not carry:
-                    deadline = time.time() + timeout
+                    deadline = time.monotonic() + timeout
                 first = len(outstanding)
                 winner = None
                 requeue = False
@@ -2146,7 +2155,10 @@ class BacnetClient:
                     npdu = self._npdu(apdu, expecting_reply=True, **kwargs)
                     frame = self._bvlc(BVLC_UNICAST, npdu)
                     strategy = self._strategy_name(kwargs)
-                    started = time.time()
+                    # Not monotonic(): on Windows that ticks every 15.6 ms
+                    # before Python 3.13, and one tick looks like strain to
+                    # the adaptive limit (_Window).
+                    started = time.perf_counter()
                     try:
                         sock.sendto(frame, dest)
                     except OSError as exc:
@@ -2159,12 +2171,12 @@ class BacnetClient:
                         if not isinstance(last_error, BacnetTimeout):
                             last_error = BacnetError(f"Send failed: {exc}")
                         self._record_attempt(address, strategy, False,
-                                             (time.time() - started) * 1000)
+                                             (time.perf_counter() - started) * 1000)
                         continue
                     outstanding.append((invoke, slot, (sock, dest, kwargs),
                                         strategy, started))
 
-                    remaining = max(0.0, deadline - time.time())
+                    remaining = max(0.0, deadline - time.monotonic())
                     if pinned and index == 0:
                         # The proven rung.  A write keeps the whole timeout (it
                         # is never re-sent elsewhere).  A read leaves a third
@@ -2204,7 +2216,7 @@ class BacnetClient:
                 if winner is None and not requeue and len(outstanding) > first:
                     # The last rung could not be sent, so no rung was given
                     # the rest of the timeout: give it to those that went out.
-                    remaining = deadline - time.time()
+                    remaining = deadline - time.monotonic()
                     if remaining > 0 and self._wait_reply(
                             answered, [o[1] for o in outstanding], remaining, timeout):
                         winner = settled()
@@ -2216,7 +2228,7 @@ class BacnetClient:
                     winner = settled()       # landed while we were deciding
                 if winner is not None:
                     _invoke, slot, (sock, dest, kwargs), strategy, started = winner
-                    took = time.time() - started
+                    took = time.perf_counter() - started
                     self._round_trip.seconds = took
                     self._round_trip.clean = len(outstanding) == 1
                     self._record_attempt(address, strategy, True, took * 1000)
@@ -2229,7 +2241,7 @@ class BacnetClient:
                     return slot["value"]
                 for _invoke, _slot, _rung, strategy, started in outstanding[first:]:
                     self._record_attempt(address, strategy, False,
-                                         (time.time() - started) * 1000)
+                                         (time.perf_counter() - started) * 1000)
                 if write:
                     break
                 carry = False
@@ -2272,7 +2284,7 @@ class BacnetClient:
             receiving = [s for s in slots if s.get("segments") is not None]
             if not receiving:
                 return event.is_set()
-            quiet = time.time() - max(s.get("last_rx", 0) for s in receiving)
+            quiet = time.monotonic() - max(s.get("last_rx", 0) for s in receiving)
             left = max(0.25, segment_timeout) - quiet
             if left <= 0:
                 return event.is_set()
@@ -2313,7 +2325,7 @@ class BacnetClient:
                     return
                 entry = self._routes[key] = {}
             entry["winner"] = {"sock": sock, "dest": tuple(dest),
-                               "kwargs": dict(kwargs), "at": time.time()}
+                               "kwargs": dict(kwargs), "at": time.monotonic()}
 
     def _clear_pin(self, address, device=None) -> None:
         key = self._resolve_route_key(address, device)
@@ -2347,7 +2359,7 @@ class BacnetClient:
             apdu += enc.ctx_uint(1, 77)          # object-name
             frame = self._bvlc(BVLC_UNICAST,
                                self._npdu(apdu, expecting_reply=True, **kwargs))
-            started = time.time()
+            started = time.perf_counter()
             outcome = "no reply"
             value = None
             try:
@@ -2379,7 +2391,7 @@ class BacnetClient:
                 "source_port": sock.getsockname()[1] if sock else None,
                 "routed": kwargs.get("dnet") is not None,
                 "outcome": outcome,
-                "ms": round((time.time() - started) * 1000, 1),
+                "ms": round((time.perf_counter() - started) * 1000, 1),
                 "value": value,
             })
         worked = next((r for r in results if r["outcome"] == "ok"), None)
@@ -2449,16 +2461,31 @@ class BacnetClient:
 
     def _bvlc_request(self, bbmd, function: int, payload: bytes,
                       expect: int, timeout: float = 3.0) -> bytes:
-        """Send a BVLC request and wait for the matching BVLC reply."""
-        self._bbmd_sock(bbmd).sendto(self._bvlc(function, payload), bbmd)
-        deadline = time.time() + timeout
-        while time.time() < deadline:
-            try:
-                fn, data, _addr = self._bvlc_inbox.get(
-                    timeout=max(0.02, deadline - time.time()))
-            except queue.Empty:
-                break
-            if fn == expect:
+        """Send a BVLC request and wait for the matching BVLC reply.
+
+        BVLC carries no invoke ID, so a reply is matched by what is left: one
+        request at a time, nothing left over from an earlier one, and only
+        from the BBMD that was asked.
+        """
+        peer = (socket.gethostbyname(str(bbmd[0])), int(bbmd[1]))
+        with self._bvlc_lock:
+            while True:
+                try:
+                    self._bvlc_inbox.get_nowait()
+                except queue.Empty:
+                    break
+            self._bbmd_sock(bbmd).sendto(self._bvlc(function, payload), bbmd)
+            deadline = time.monotonic() + timeout
+            while time.monotonic() < deadline:
+                try:
+                    fn, data, addr = self._bvlc_inbox.get(
+                        timeout=max(0.02, deadline - time.monotonic()))
+                except queue.Empty:
+                    break
+                if fn != expect or (addr[0], int(addr[1])) != peer:
+                    continue
+                if fn == BVLC_RESULT and data[:2] == BVLC_DISTRIBUTE_NAK:
+                    continue        # a scan's broadcast was refused, not this
                 return data
         raise BacnetTimeout(f"No BVLC reply (function {expect:#04x}) from {bbmd[0]}:{bbmd[1]}")
 
@@ -2534,7 +2561,7 @@ class BacnetClient:
         result = self.register_foreign_device(bbmd, ttl)
         if not result["ok"]:
             return result
-        now = time.time()
+        now = time.monotonic()
         foreign = {"bbmd": bbmd, "ttl": int(ttl), "registered_at": now,
                    "renewed_at": now, "renewals": 0, "last_error": None}
         self._foreign = foreign
@@ -2549,7 +2576,7 @@ class BacnetClient:
                     foreign["last_error"] = str(exc) or type(exc).__name__
                     continue
                 if reply["ok"]:
-                    foreign["renewed_at"] = time.time()
+                    foreign["renewed_at"] = time.monotonic()
                     foreign["renewals"] += 1
                     foreign["last_error"] = None
                 else:
@@ -2609,7 +2636,7 @@ class BacnetClient:
         foreign = getattr(self, "_foreign", None)
         if not foreign:
             return None
-        now = time.time()
+        now = time.monotonic()
         since = now - foreign["renewed_at"]
         return {
             "bbmd": f"{foreign['bbmd'][0]}:{foreign['bbmd'][1]}",
@@ -2909,7 +2936,7 @@ class BacnetClient:
         # The full timeout is still honoured when nothing answers.
         burst(True)
         bursts = 1
-        start = time.time()
+        start = time.monotonic()
         deadline = start + timeout
         gap = max(0.4, timeout / 3.0)
         quiet = min(4.0, max(0.35, timeout / 2.0))
@@ -2920,7 +2947,7 @@ class BacnetClient:
         seen_keys: set = set()
         processed = 0
         last_new = start
-        while time.time() < deadline:
+        while time.monotonic() < deadline:
             time.sleep(0.02)
             with self._iam_lock:
                 fresh = self._iams[processed:]
@@ -2930,9 +2957,9 @@ class BacnetClient:
                          record.get("port"))
                 if ident not in seen_keys:
                     seen_keys.add(ident)
-                    last_new = time.time()
+                    last_new = time.monotonic()
                 answered.add(_endpoint(record.get("address"), record.get("port")))
-            now = time.time()
+            now = time.monotonic()
             if seen_keys:
                 if expect and expect <= answered:
                     if now - last_new >= target_grace:
@@ -2971,7 +2998,7 @@ class BacnetClient:
         are in use the caller waits for one to free up.  It never falls back
         to a random, possibly shared, ID.
         """
-        deadline = time.time() + max(10.0, 3 * float(self.timeout or 0))
+        deadline = time.monotonic() + max(10.0, 3 * float(self.timeout or 0))
         while True:
             with self._pending_lock:
                 for _ in range(255):
@@ -2981,7 +3008,7 @@ class BacnetClient:
                             "event": threading.Event(), "value": None,
                             "error": None, "reserved": True}
                         return self._invoke
-            if time.time() >= deadline:
+            if time.monotonic() >= deadline:
                 raise BacnetTimeout(
                     "Every request ID is in use (255 requests outstanding); "
                     "nothing was sent.")
@@ -3123,7 +3150,7 @@ class BacnetClient:
                            f"WriteProperty {obj_type}:{instance} property {prop_id}",
                            device=device, write=True)
         except BacnetTimeout as exc:
-            raise BacnetTimeout(
+            raise BacnetWriteUnconfirmed(
                 f"{exc}. The write was sent once and its reply was lost: the "
                 f"device may have applied it. Read the value back before "
                 f"writing again.")

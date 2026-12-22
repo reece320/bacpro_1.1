@@ -84,6 +84,12 @@ class CovManager:
                 return "on", ""
             return "starting", ""
 
+    def mark(self) -> int:
+        """Now, as a ``since`` for changes().  A count, not a clock reading:
+        on Windows two events within one 15.6 ms tick have the same time."""
+        with self._cond:
+            return self._seq
+
     def changes(self, key: str, since: int) -> tuple:
         """(seq, [(point, {property: value}, received at)]) newer than *since*."""
         with self._cond:
@@ -111,7 +117,7 @@ class CovManager:
                 return
             self._seq += 1
             before = self._values.get((key, point), (0, {}, 0))[1]
-            self._values[(key, point)] = (self._seq, {**before, **report["values"]}, time.time())
+            self._values[(key, point)] = (self._seq, {**before, **report["values"]}, time.monotonic())
 
     # -------------------------------------------------------------- the worker
     def _wanted(self) -> list:

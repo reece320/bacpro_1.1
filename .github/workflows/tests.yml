@@ -69,5 +69,19 @@ jobs:
           test -x "$RUNNER_TEMP/bacnet-stack/bin/bacserv"
           echo "BACPRO_BACSERV_MSTP=$RUNNER_TEMP/bacnet-stack/bin/bacserv" >> "$GITHUB_ENV"
 
+      - name: Build bacnet-stack's BACnet/IP device, client and MS/TP router (same commit)
+        run: |
+          git clone --shared "$RUNNER_TEMP/bacnet-stack" "$RUNNER_TEMP/bacnet-stack-ip"
+          git -C "$RUNNER_TEMP/bacnet-stack-ip" checkout --detach d079897df44b75c0ebaf34a74ef4604547be3902
+          for program in server readprop router-mstp; do
+            make -C "$RUNNER_TEMP/bacnet-stack-ip" BACDL=bip BBMD=full "$program"
+          done
+          for program in bacserv bacrp router-mstp; do
+            test -x "$RUNNER_TEMP/bacnet-stack-ip/bin/$program"
+          done
+          echo "BACPRO_BACNET_STACK_IP=$RUNNER_TEMP/bacnet-stack-ip/bin" >> "$GITHUB_ENV"
+          # tests/test_interop_bacnet_stack.py makes private network namespaces.
+          echo "BACPRO_NETNS_SUDO=1" >> "$GITHUB_ENV"
+
       - name: Run every test (one command; any failure fails the job)
         run: python run_tests.py

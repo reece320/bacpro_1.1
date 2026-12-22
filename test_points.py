@@ -929,7 +929,7 @@ def test_batch_size_follows_the_devices_max_apdu():
     lkey = server._dev_key(addr, 4) + "|5"
     server._set_learned(lkey, 6)
     check("a learned size applies", server._learned_size(lkey) == 6)
-    server.LEARNED_AT[lkey] = time.time() - server.LEARN_TTL - 1
+    server.LEARNED_AT[lkey] = time.monotonic() - server.LEARN_TTL - 1
     check("a learned size expires", server._learned_size(lkey) is None)
     check("an expired size no longer limits the batch",
           server._apdu_batch_size(addr, props, 48, device=4) == default)

@@ -505,7 +505,7 @@ def register(app, audit=None, pace=None):
         if end - start + 1 > MAX_SCAN_UNITS:
             return jsonify({"error": "range too large"}), 400
 
-        started = time.time()
+        started = time.perf_counter()
         width = _sweep_width()
         try:
             results = master.scan(units=range(start, end + 1), function=function,
@@ -526,7 +526,7 @@ def register(app, audit=None, pace=None):
             "online": online,
             "garbled": garbled,
             "offline_count": len(results) - len(online) - len(garbled),
-            "elapsed": round(time.time() - started, 2),
+            "elapsed": round(time.perf_counter() - started, 2),
             # TCP connections the sweep held at once ("Network load").  A
             # serial sweep asks one unit at a time on the one port.
             "connections": width if master.transport.kind == "tcp" else 1,
@@ -579,7 +579,7 @@ def register(app, audit=None, pace=None):
         if address + count - 1 > 65535:
             return jsonify({"error": "the block runs past address 65535"}), 400
 
-        started = time.time()
+        started = time.perf_counter()
         try:
             values = master.read(function, address, count, unit=unit)
         except mc.ModbusException as exc:
@@ -606,7 +606,7 @@ def register(app, audit=None, pace=None):
             "values": values,
             "rows": rows,
             "unit": unit if unit is not None else master.unit,
-            "ms": round((time.time() - started) * 1000),
+            "ms": round((time.perf_counter() - started) * 1000),
             "format": fmt,
         }
         if not bits:

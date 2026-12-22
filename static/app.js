@@ -1280,8 +1280,11 @@ async function loadDevice(refresh) {
       if (before && before.list_state === "unchecked" && data.stats.list_state === "checked" &&
           data.stats.list_changes) {
         const n = data.stats.list_changes;
-        toast(`${n} point${n === 1 ? " has" : "s have"} changed on the controller since its ` +
-              "list was saved. The list is now up to date.", "warn", 9000);
+        toast(before.incomplete
+          ? "The points that could not be read at first have now been read. The list is complete."
+          : `${n} point${n === 1 ? " has" : "s have"} changed on the controller since its ` +
+              "list was saved. The list is now up to date.",
+              before.incomplete ? "info" : "warn", 9000);
       }
       adoptDeviceName(data);
       // A device that stopped answering comes back in one probe with its last
@@ -1416,6 +1419,12 @@ async function loadDevice(refresh) {
     return !!(state.data && state.data.stats && state.data.stats.list_state === "unchecked");
   }
 
+  // Part of the list was lost while it was first read: points or names are
+  // missing until the background check has read them.
+  function listIncomplete() {
+    return listUnchecked() && state.data.stats.incomplete === true;
+  }
+
   function deviceChips(device) {
     // Each chip carries its own text as a tooltip: the header cuts chips
     // that do not fit on one line.
@@ -1428,7 +1437,8 @@ async function loadDevice(refresh) {
           )}</span>`
         : "") +
       (listUnchecked()
-        ? '<span class="chip amber">Saved list \u00b7 checking names</span>' : "") +
+        ? `<span class="chip amber">${listIncomplete()
+            ? "List incomplete \u00b7 reading again" : "Saved list \u00b7 checking names"}</span>` : "") +
       `<span class="chip blue">${esc(device.vendor)}</span>` +
       `<span class="chip">${esc(device.model)}</span>` +
       `<span class="chip ${device.system_status === "Operational" ? "ok" : ""}">${esc(device.system_status)}</span>` +
@@ -2141,7 +2151,7 @@ async function loadDevice(refresh) {
       `<td class="inst">${esc(o.instance)}</td>` +
       `<td><div class="point-name"><span>${esc(o.name)}</span>` +
       (o.written
-        ? `<span class="written-badge" title="Written by bacpro${o.written.direct ? " directly (no priority array)" : o.written.priority ? " at priority " + esc(o.written.priority) : ""}${o.written.time ? " at " + esc(o.written.time) : ""}">` +
+        ? `<span class="written-badge" title="${o.written.unconfirmed ? "The reply was lost: this may have been written" : "Written"} by bacpro${o.written.direct ? " directly (no priority array)" : o.written.priority ? " at priority " + esc(o.written.priority) : ""}${o.written.time ? " at " + esc(o.written.time) : ""}">` +
           `<svg class="ico"><use href="#i-pencil"></use></svg>WRITTEN</span>`
         : "") +
       `</div>` +
@@ -3511,7 +3521,18 @@ async function loadDevice(refresh) {
         state.priority = null;
         renderDrawer();
       }
-      toast(err.message, "error");
+      const lost = err.body && err.body.audit && err.body.audit.outcome === "unconfirmed";
+      if (lost) {
+        // The reply was lost: the device may have carried it out.  Show what
+        // bacpro may now hold, and read the priority array again.
+        o.written = err.body.written || null;
+        const fresh = findObject(o.type, o.instance);
+        if (fresh) fresh.written = o.written;
+        loadSeq++;                 // a poll begun before the write is out of date
+        renderMain();
+        if (state.point && pointKey(state.point) === pointKey(o)) loadPriority(state.point);
+      }
+      toast(err.message, lost ? "warn" : "error", lost ? 12000 : undefined);
       loadAudit();
     } finally {
       btn.disabled = false;
@@ -3697,11 +3718,13 @@ async function loadDevice(refresh) {
     const head = el("div", "device-header");
     const ok = state.audit.filter((e) => auditOutcome(e) === "ok").length;
     const failed = state.audit.filter((e) => auditOutcome(e) === "failed").length;
+    const unsure = state.audit.filter((e) => auditOutcome(e) === "unconfirmed").length;
     head.innerHTML =
       '<div class="device-title"><h1>Command log</h1>' +
       (state.auditRead
         ? `<div class="chips"><span class="chip">${plural(state.audit.length, "operation")}</span>` +
           `<span class="chip ok">${ok} ok</span>` +
+          (unsure ? `<span class="chip amber">${unsure} unconfirmed</span>` : "") +
           `<span class="chip red">${failed} failed</span></div>`
         : "") +
       "</div>" +
@@ -3759,7 +3782,7 @@ async function loadDevice(refresh) {
         (what ? ` \u00b7 ${esc(what)}` : "") + "</div>" +
         (sub.length ? `<div class="audit-sub">${sub.map(esc).join(" \u00b7 ")}</div>` : "") +
         "</div>" +
-        `<span class="outcome ${outcome === "ok" ? "ok" : "failed"}">${esc(outcome)}</span>`;
+        `<span class="outcome ${["ok", "unconfirmed"].includes(outcome) ? outcome : "failed"}">${esc(outcome)}</span>`;
       list.appendChild(row);
     });
     main.appendChild(list);
@@ -5864,7 +5887,9 @@ async function loadDevice(refresh) {
       return;
     }
     if (listUnchecked()) {
-      toast("Exported from a saved list: its point names have not all been checked against " +
+      toast(listIncomplete()
+        ? "Exported from an incomplete list: some points or names could not be read yet."
+        : "Exported from a saved list: its point names have not all been checked against " +
             "the controller yet.", "warn", 7000);
     }
     const name = state.selected ? state.selected.device.name.replace(/[^\w-]+/g, "_") : "device";
@@ -6359,7 +6384,9 @@ async function loadDevice(refresh) {
     // Heartbeat: the desktop launcher uses this to notice the page has gone
     // away when it could not track its own app-window process.
     const beat = () => {
-      if (document.visibilityState === "visible") fetch("/api/ping").catch(() => {});
+      // Hidden too: a minimised window or a tab in the background is still
+      // open, and bacpro must not close under it.
+      fetch("/api/ping").catch(() => {});
     };
     beat();
     setInterval(beat, 5000);

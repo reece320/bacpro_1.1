@@ -359,8 +359,8 @@ class FakeSerial:
         return len(self.rx)
 
     def read(self, size: int = 1) -> bytes:
-        deadline = time.time() + self.timeout
-        while not self.rx and time.time() < deadline:
+        deadline = time.monotonic() + self.timeout
+        while not self.rx and time.monotonic() < deadline:
             time.sleep(0.002)
         chunk = bytes(self.rx[:size])
         del self.rx[:size]

@@ -475,6 +475,7 @@ button.alarm-row:focus-visible { outline: 2px solid var(--blue); outline-offset:
 .outcome { font-size: 10px; font-weight: 700; border-radius: 999px; padding: 2px 8px; }
 .outcome.ok { background: #e8f6ee; color: #146c3c; }
 .outcome.failed { background: #fdecea; color: #a11a12; }
+.outcome.unconfirmed { background: #fdf1da; color: #7a4d00; }
 
 /* ------------------------------------------------------------------ drawer */
 .drawer {
