@@ -50,8 +50,8 @@ below. No point data is read until you open a controller.*
 | [BUILD.md](BUILD.md) | Every way to build the executable |
 | [CHANGELOG.md](CHANGELOG.md) | What changed in 1.10 |
 | [docs/HISTORY.md](docs/HISTORY.md) | Release notes, 1.2 to 1.9 |
-| [TEST_PLAN.md](TEST_PLAN.md) · [TEST_REPORT.md](TEST_REPORT.md) · [DEFECTS.md](DEFECTS.md) | The December 2026 audit: cases, results and fixes |
-| [PHASE0_INVENTORY.md](PHASE0_INVENTORY.md) | Feature inventory taken for that audit |
+| [TEST_PLAN.md](docs/audit/TEST_PLAN.md) · [TEST_REPORT.md](docs/audit/TEST_REPORT.md) · [DEFECTS.md](docs/audit/DEFECTS.md) | The December 2026 audit: cases, results and fixes |
+| [docs/audit/](docs/audit) | Everything else from the audits: progress, conformance, benchmarks and the 1.10 report |
 | [Design notes](docs/bacnet-modbus-discovery-tool-design.md) | The thinking behind the discovery pipeline |
 
 ---
@@ -883,7 +883,7 @@ pip install -r requirements.txt     # includes pytest, bacpypes3, pymodbus
 python run_tests.py                 # add --quick for the pytest suite only
 ```
 
-The audit suite (see `TEST_PLAN.md`, `DEFECTS.md`, `TEST_REPORT.md`) covers ASHRAE 135
+The audit suite (see `docs/audit/TEST_PLAN.md`, `docs/audit/DEFECTS.md`, `docs/audit/TEST_REPORT.md`) covers ASHRAE 135
 error decoding against bacpypes3, priority/relinquish safety, Modbus quantity, address,
 unit and value limits, MBAP transaction matching, RTU timing and CRC, fuzzing, a 10,000-point
 controller, and a headless-Chromium run of the console that tries to bypass every write

@@ -3,7 +3,7 @@
 ## 1.10.0 (22 December 2026)
 
 Changes since 1.9.0 (main at c0991fa). Each line names the commit that
-made the change, so you can look up its test. AUDIT_PROGRESS.md has the
+made the change, so you can look up its test. docs/audit/AUDIT_PROGRESS.md has the
 detail and lists what is still open.
 
 ### Writes (safety)
@@ -201,7 +201,7 @@ detail and lists what is still open.
   only to a spare point you name before the visit (e58c349).
 - Clause numbers in the code and the tests that were not checked against
   the standard are marked "clause not verified" (c2f3f42, d0588ce).
-- CONFORMANCE.md is a rule-by-rule record with its evidence, and has a draft
+- docs/audit/CONFORMANCE.md is a rule-by-rule record with its evidence, and has a draft
   PICS (ee4a252). Clause numbers that have not been checked against the
   standard are marked "clause not verified".
 - docs/audit/LICENSES.md: the repo has no LICENSE file (a licence has to be
@@ -212,7 +212,7 @@ detail and lists what is still open.
 
 ### Known issues
 
-See "Findings not yet fixed" in AUDIT_PROGRESS.md. In short: the Modbus RTU
+See "Findings not yet fixed" in docs/audit/AUDIT_PROGRESS.md. In short: the Modbus RTU
 sweep asks a silent unit once, so a unit that misses its one reply on a
 noisy line is counted silent; the 4-hour stability run was stopped at the owner's request
 after 10 minutes. Opening a large controller over a slow link is about

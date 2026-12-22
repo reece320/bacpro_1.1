@@ -9,7 +9,7 @@ things have changed since:
 * Clause and annex numbers in these notes were not checked against the
   standard; treat each as "clause not verified". The current,
   rule-by-rule record of what was tested, and how, is
-  [CONFORMANCE.md](../CONFORMANCE.md).
+  [CONFORMANCE.md](audit/CONFORMANCE.md).
 
 What changed in 1.10 is in [CHANGELOG.md](../CHANGELOG.md).
 
@@ -285,7 +285,7 @@ single-shot tool misses.
 A layer-by-layer audit against ASHRAE 135-2020 and the Modbus MB-AP, MB-TCP and MB-SL
 specifications found and fixed 23 defects (D-20 to D-42). Each fix was checked against an
 independent stack (bacpypes3, pymodbus) or the standard's own test vector. The full write-up
-is in [DEFECTS.md](../DEFECTS.md) and [TEST_REPORT.md](../TEST_REPORT.md).
+is in [DEFECTS.md](audit/DEFECTS.md) and [TEST_REPORT.md](audit/TEST_REPORT.md).
 
 * **Writes reach exactly one device.**
   * A device found through a BBMD is written at its own address, never via the BBMD.
@@ -514,8 +514,6 @@ pane, the full filter-and-cards device list on the left was redundant clutter. W
 controller with its address or network number — plus one line of context. Open a controller
 and the full list comes straight back. You keep a fast way to jump between controllers without
 the panel fighting the map for attention.
-
-![an undescribed analogue value shown honestly](screenshot-obscure.png)
 
 ### The discovered-devices summary, and a console that reads at a glance (1.7.0)
 
