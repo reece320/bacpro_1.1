@@ -16,7 +16,7 @@ import os
 import re
 
 ROOT = os.path.dirname(os.path.dirname(os.path.abspath(__file__)))
-DOC = os.path.join(ROOT, "CONFORMANCE.md")
+DOC = os.path.join(ROOT, "docs", "audit", "CONFORMANCE.md")
 RESULTS = {"Pass", "Fail", "Deviation", "Not supported", "Needs hardware", "Not tested"}
 INDEPENDENT = {"bacpypes3", "pymodbus", "tshark", "bacnet-stack", "vector", "measured"}
 ROW = re.compile(r"^\| ([A-Z0-9]+-[0-9]+) \|(.*)\|\s*$")

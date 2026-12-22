@@ -11,9 +11,9 @@ Gates:
    unless its reason says "Needs hardware".
 2. interop: in every run, every tests/test_interop_*.py file had tests that
    ran and passed.
-3. reconciliation: BRANCH_RECONCILIATION.md leaves no row Pending or
+3. reconciliation: docs/audit/BRANCH_RECONCILIATION.md leaves no row Pending or
    Deferred.
-4. conformance: CONFORMANCE.md has no Fail row, and every Pass names an
+4. conformance: docs/audit/CONFORMANCE.md has no Fail row, and every Pass names an
    independent test (tests/test_conformance_doc.py).
 5. bench: docs/audit/bench_head.json meets every target, nothing in it is
    slower than docs/audit/bench_base.json (bench.py's rule: more than 10 %
@@ -204,7 +204,7 @@ def gate_suite(runs: int):
 
 
 def gate_reconciliation():
-    path = os.path.join(ROOT, "BRANCH_RECONCILIATION.md")
+    path = os.path.join(ROOT, "docs/audit/BRANCH_RECONCILIATION.md")
     with open(path, encoding="utf-8") as fh:
         return reconciliation_problems(fh.read())
 
