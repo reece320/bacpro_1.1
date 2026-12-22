@@ -1817,6 +1817,9 @@ async function loadDevice(refresh) {
       (state.data && state.data.stats && state.data.stats.skipped_types
         ? `<span class="muted">${plural(state.data.stats.skipped_types, "object")} hidden by Settings</span>`
         : "") +
+      (state.data && state.data.stats && state.data.stats.missing
+        ? `<span class="chip red">${plural(state.data.stats.missing, "object")} could not be read. Press Refresh to try again.</span>`
+        : "") +
       "<span>Click a row to inspect & command</span>";
     wrap.appendChild(foot);
 
@@ -2956,6 +2959,8 @@ async function loadDevice(refresh) {
       ["CRC errors", stats.crc_errors],
       ["Timeouts", stats.timeouts],
       ["Polls", stats.polls],
+      ["Routed frames ignored", stats.routed_ignored],
+      ["MACs heard", (mstpStatus.heard || []).map((h) => h.mac).join(", ") || null],
       ["Next station", mstpStatus.next_station],
       ["Token state", mstpStatus.sole_master ? "Sole master" : mstpStatus.state],
     ];

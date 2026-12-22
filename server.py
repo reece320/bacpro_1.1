@@ -4,11 +4,13 @@ from __future__ import annotations
 import ipaddress
 import itertools
 import json
+import logging
 import os
 import re
 import sys
 import threading
 import time
+from collections import deque
 from concurrent.futures import ThreadPoolExecutor, as_completed
 from concurrent.futures import TimeoutError as FuturesTimeout
 from typing import Optional
@@ -20,6 +22,7 @@ from bacnet import BacnetClient, BacnetSimulator, MstpClient, MstpTransport
 from bacnet.mstp import MSTP_BAUD_RATES
 from bacnet import firewall, netinfo
 from bacnet.client import DEMO_PORT, BacnetError, BacnetTimeout
+from bacnet.pacing import Pacer
 from bacnet.constants import (
     ANALOG_TYPES, OBJECT_SHORT, OBJECT_TYPES, PROPERTIES, SEGMENTATION,
     SYSTEM_STATUS, VALUE_TYPES, VENDORS, unit_label,
@@ -30,6 +33,8 @@ import settings
 
 APP_NAME = "bacpro"
 APP_VERSION = "1.9.0"
+
+log = logging.getLogger("bacpro.server")
 
 
 def _data_dir() -> str:
@@ -187,6 +192,7 @@ BATCH_POOL = ThreadPoolExecutor(max_workers=32, thread_name_prefix="batch")
 READ_POOL = ThreadPoolExecutor(max_workers=32, thread_name_prefix="read")
 
 DEVICE_CONCURRENCY = 8
+SINGLE_READ_HELPERS = 7          # threads that help one batch of single reads
 _DEVICE_SEMS: dict[str, threading.Semaphore] = {}
 _DEVICE_SEMS_GUARD = threading.Lock()
 
@@ -204,6 +210,45 @@ def _device_sem(key: str) -> threading.Semaphore:
             sem = threading.Semaphore(DEVICE_CONCURRENCY)
             _DEVICE_SEMS[key] = sem
         return sem
+
+
+# Requests in flight at one *device*, learned as it answers (bacnet/pacing.py).
+# The address semaphore above still caps everything behind one router.
+_PACERS: dict[str, Pacer] = {}
+_PACERS_GUARD = threading.Lock()
+
+
+def _pacer(key: str) -> Pacer:
+    with _PACERS_GUARD:
+        pacer = _PACERS.get(key)
+        if pacer is None:
+            # MS/TP carries one request per token: a second one waiting for the
+            # token keeps the bus busy, more would only sit in our own queue.
+            pacer = Pacer(ceiling=2) if key.startswith("mstp:") else Pacer()
+            _PACERS[key] = pacer
+        return pacer
+
+
+def _paced(key: str, kind: str, call):
+    """Run one read inside the device's pacing.
+
+    Returns ``(value, seconds)``; the time excludes the wait for a slot, which
+    says nothing about how fast the device is.  Writes are never paced.
+    """
+    pacer = _pacer(key)
+    ahead = pacer.acquire()
+    started = time.time()
+    outcome = "lost"
+    try:
+        value = call()
+        outcome = "ok"
+        return value, time.time() - started
+    except Exception as exc:
+        if _answered(exc):
+            outcome = "refused"
+        raise
+    finally:
+        pacer.release(ahead, time.time() - started, outcome, kind)
 
 
 class DeviceSilent(Exception):
@@ -352,6 +397,9 @@ def _parallel_read_many(address, groups, key: str, device=None,
     return merged
 
 
+GAP_REPAIR_LIMIT = 64            # indices re-read one at a time after a lossy walk
+
+
 def _read_indexed_parallel(address, inst: int, prop: int, indices, batch_size: int,
                            key: str, device=None) -> dict:
     """Read many array indices of one property concurrently.
@@ -378,21 +426,41 @@ def _read_indexed_parallel(address, inst: int, prop: int, indices, batch_size: i
                               device=device)
 
     out: dict = {}
-    silent = False
     futures = [BATCH_POOL.submit(work, chunk)
                for chunk in _batches(indices, batch_size)]
     for future in as_completed(futures):
         try:
             values = future.result()
-        except DeviceSilent:
-            silent = True
-            continue
-        except Exception:  # noqa: BLE001 - a lost batch is a gap, not a failure
+        except Exception:  # noqa: BLE001 - a lost batch is a gap, repaired below
             continue
         for (pid, index), value in values.items():
             if pid == prop:
                 out[index] = value
-    if silent or (device_silent(dev) and len(out) < len(indices)):
+    # A batch lost on every retry used to leave a hole in the object list: 32
+    # points missing with nothing on screen to say so.  Ask again for exactly
+    # what is missing, narrower each time, so one bad entry cannot hide its
+    # neighbours.
+    #
+    # An entry the device never answers for times out just like a dead device,
+    # so silence is only believed once it has ignored its own identifier too.
+    def gone():
+        return device_silent(dev) and safe_read(
+            address, 8, inst, PROPERTIES["object-identifier"],
+            device=device) is None
+
+    for width in (8, 1):
+        gaps = [index for index in indices if out.get(index) is None]
+        if not gaps:
+            break
+        for chunk in _batches(gaps if width > 1 else gaps[:GAP_REPAIR_LIMIT], width):
+            if gone():
+                raise DeviceSilent(dev, out)
+            values = read_props(address, 8, inst, [(prop, i) for i in chunk],
+                                timeout=None, device=device)
+            for (_pid, index), value in values.items():
+                if value is not None:
+                    out[index] = value
+    if any(out.get(index) is None for index in indices) and gone():
         raise DeviceSilent(dev, out)
     return out
 
@@ -604,6 +672,23 @@ def mstp_connected() -> bool:
 def scan_uses_mstp(transport: str) -> bool:
     """Whether a scan with this transport setting runs over MS/TP."""
     return transport == "mstp" or (transport == "auto" and mstp_connected())
+
+
+def mstp_who_is(timeout: float) -> list:
+    """Who-Is on the trunk, then ask the masters that stayed quiet directly.
+
+    A master that passes the token is certainly there, whether or not it
+    answers Who-Is (one that is busy, or has I-Am switched off, does not).
+    """
+    transport = MSTP["transport"]
+    found = transport.who_is(timeout=timeout)
+    answered = {iam.get("mac") for iam in found}
+    quiet = [node["mac"] for node in transport.heard()
+             if node["master"] and node["mac"] not in answered
+             and node["mac"] != transport.mac]
+    if quiet and MSTP["client"] is not None:
+        found += MSTP["client"].identify(quiet[:32])
+    return found
 
 
 MSTP_TARGETS_ERROR = ("Device IP applies to BACnet/IP scans, but this scan would run "
@@ -1106,13 +1191,14 @@ def read_many(address, specs, timeout=None, device=None,
                 if remaining < 0.05:
                     break
                 wait = min(wait, remaining)
-            started = time.time()
             try:
-                result = link_rpm(address, specs, timeout=wait, device=device)
+                shape = f"rpm:{next(_spec_props(specs[0][2]), (0, None))[0]}"
+                result, took = _paced(key, shape, lambda: link_rpm(
+                    address, specs, timeout=wait, device=device))
                 # Batch reads are most of the traffic, so they are what the
                 # adaptive timeout has to learn from.  They used not to be
                 # recorded at all, which left every device on the 1.5 s default.
-                inv.record_rtt(key, time.time() - started)
+                inv.record_rtt(key, took)
                 break
             except BacnetTimeout:
                 timed_out += 1
@@ -1254,17 +1340,46 @@ def _single_reads(address, specs, key, device, deadline, out=None) -> dict:
         if device_silent(key):
             return job, None
         t, i, pid, index = job
-        return job, safe_read(address, t, i, pid, index, per_read, retries, device)
+        return job, safe_read(address, t, i, pid, index, per_read, retries, device,
+                              on_timeout=lambda: unheard.append(job))
 
-    futures = [READ_POOL.submit(one, job) for job in jobs]
+    # This thread works through the list too, with a few helpers.  One slow
+    # controller used to put hundreds of reads in the shared pool at once, and
+    # every other device's reads then waited behind them.
+    queue = deque(jobs)
+    results: list = []
+    unheard: list = []
+
+    def drain():
+        while deadline is None or time.time() < deadline:
+            try:
+                job = queue.popleft()
+            except IndexError:
+                break
+            results.append(one(job))
+
+    helpers = [READ_POOL.submit(drain)
+               for _ in range(min(len(jobs) - 1, SINGLE_READ_HELPERS))]
+    drain()
     wait = None if deadline is None else max(0.05, deadline - time.time()) + 0.05
     try:
-        for future in as_completed(futures, timeout=wait):
-            job, value = future.result()
-            store(job, value)
+        for future in as_completed([f for f in helpers if not f.cancel()],
+                                   timeout=wait):
+            future.result()
     except FuturesTimeout:
-        for future in futures:
-            future.cancel()
+        pass
+    for job, value in list(results):
+        store(job, value)
+    # Every object has a name and every device an object list, so a timeout on
+    # one of those is a lost datagram: ask again, alone.  Other properties may
+    # just not exist on a device that ignores what it does not know.
+    if deadline is None:
+        needed = (PROPERTIES["object-name"], PROPERTIES["object-list"])
+        for job in [j for j in list(unheard) if j[2] in needed][:32]:
+            if device_silent(key):
+                break
+            store(job, safe_read(address, job[0], job[1], job[2], job[3],
+                                 per_read, 0, device))
     return out
 
 def link_read(address, obj_type, instance, prop, index=None, timeout=2.0,
@@ -1313,8 +1428,11 @@ def json_safe(value):
 
 
 def safe_read(address, obj_type, instance, prop, index=None, timeout=None,
-              retries=1, device=None):
+              retries=1, device=None, on_timeout=None):
     """One ReadProperty that never raises: ``None`` on any failure.
+
+    ``on_timeout`` is called when nothing came back at all, which ``None``
+    alone cannot tell apart from "the device has no such property".
 
     Every outcome feeds the device's liveness: a value or an Error PDU is proof
     of life, a timeout is a miss (see ``device_silent``).
@@ -1325,23 +1443,22 @@ def safe_read(address, obj_type, instance, prop, index=None, timeout=None,
     key = _dev_key(address, device)
     if timeout is None:
         timeout = inv.timeout_for(key, 1.5)
-    started = time.time()
+    if kind == "mstp" and not mstp_connected():
+        return None
+    client = MSTP["client"] if kind == "mstp" else ip_client
     try:
-        if kind == "mstp":
-            if not mstp_connected():
-                return None
-            value = MSTP["client"].read_property(addr, obj_type, instance, prop,
-                                                 array_index=index, timeout=timeout,
-                                                 retries=retries, device=device)
-        else:
-            value = ip_client.read_property(addr, obj_type, instance, prop,
-                                            array_index=index, timeout=timeout,
-                                            retries=retries, device=device)
-        inv.record_rtt(key, time.time() - started)
+        # A whole array is a wide reply; do not time it against a single value.
+        shape = "array" if index is None and prop == PROPERTIES["object-list"] else "one"
+        value, took = _paced(key, shape, lambda: client.read_property(
+            addr, obj_type, instance, prop, array_index=index, timeout=timeout,
+            retries=retries, device=device))
+        inv.record_rtt(key, took)
         _heard(key)
         return value
     except BacnetTimeout:
         _missed(key, max(1, int(retries) + 1))
+        if on_timeout:
+            on_timeout()
         return None
     except Exception as exc:  # noqa: BLE001 - an Error PDU still means "alive"
         if _answered(exc):
@@ -1683,6 +1800,16 @@ def read_metadata_batch(address, inst: int, object_ids, with_live: bool = False,
     else:
         data = _parallel_read_many(address, groups, key, device=device)
 
+    # Objects with no answer at all (their batch was lost): ask once more, so
+    # they are not shown -- and cached -- under a made-up name.
+    lost = [obj for obj in object_ids if obj not in data]
+    if lost and len(lost) < len(object_ids):
+        again = {spec[:2]: spec for group in groups for spec in group}
+        retry = [again[obj] for obj in lost if obj in again]
+        data.update(_parallel_read_many(
+            address, list(_batches(retry, max(1, batch_size // 2))), key,
+            device=device, probe=False))
+
     # Record the width this controller accepted, so the next walk (and the
     # next session, via the device cache) starts at the right size instead of
     # re-discovering it.  ``setdefault`` means a halve that already happened
@@ -1929,6 +2056,10 @@ def _walk_device(address, kind: str, addr: str, inst: int) -> dict:
     reported = count
     count = max(0, min(count, MAX_OBJECTS))
     truncated = reported > count
+    # Read before the list: an edit made during the walk then shows up as a
+    # changed revision next time instead of being missed.
+    revision = _database_revision(address, inst)
+    missing = 0
 
     kind_key = _dev_key(address, inst)
     if whole_list is not None:
@@ -1946,6 +2077,7 @@ def _walk_device(address, kind: str, addr: str, inst: int) -> dict:
             value = values.get(index)
             if isinstance(value, dict) and "type" in value:
                 object_ids.append((value["type"], value["instance"]))
+        missing = count - len(object_ids)
     object_ids = [(item["type"], item["instance"])
                   if isinstance(item, dict) else item for item in object_ids]
     # Drop the object types the operator has switched off.  This is the single
@@ -1975,7 +2107,27 @@ def _walk_device(address, kind: str, addr: str, inst: int) -> dict:
         "reported_count": reported,
         "truncated": truncated,
         "skipped_types": skipped,
+        "missing": missing,
+        "database_revision": revision,
     }
+
+
+def _database_revision(address, inst: int):
+    """Database_Revision (clause 12.11.35): changes when an object is created,
+    deleted or renamed.  ``None`` if the device does not report it."""
+    value = safe_read(address, 8, inst, PROPERTIES["database-revision"],
+                      timeout=None, retries=0, device=inst)
+    return value if isinstance(value, int) else None
+
+
+def _points_changed(address, inst: int, meta: dict) -> bool:
+    """Has the controller's point list changed since *meta* was read?  Only a
+    different revision counts; no answer is not a change."""
+    known = meta.get("database_revision")
+    if known is None:
+        return False
+    now = _database_revision(address, inst)
+    return now is not None and now != known
 
 
 # ---------------------------------------------------------------------------
@@ -1989,6 +2141,9 @@ def _walk_device(address, kind: str, addr: str, inst: int) -> dict:
 # costs one count read plus the value sweep, not a full metadata walk.
 # ---------------------------------------------------------------------------
 DEVICE_CACHE_TTL = 7 * 24 * 3600.0
+# Without a Database_Revision only the object count can show an edit, and a
+# rename does not change the count, so such a list is kept for a day at most.
+UNREVISIONED_CACHE_TTL = 24 * 3600.0
 
 
 def _learned_for(key: str) -> dict:
@@ -2044,6 +2199,8 @@ def _load_device_cache(key: str, address, inst: int):
     ttl = settings.cache_seconds()
     if ttl <= 0:
         return None
+    if blob.get("database_revision") is None:
+        ttl = min(ttl, UNREVISIONED_CACHE_TTL)
     if time.time() - blob.get("saved_at", 0) > ttl:
         return None
     if blob.get("enabled") != sorted(settings.enabled_types()):
@@ -2059,7 +2216,7 @@ def _load_device_cache(key: str, address, inst: int):
                           timeout=None, retries=0, device=inst)
     except Exception:  # noqa: BLE001
         return None
-    if count != blob.get("count"):
+    if count != blob.get("count") or _points_changed(address, inst, blob):
         return None
     _restore_learned(key, blob.get("learned"), blob.get("max_width"))
     for o in objects:
@@ -2072,11 +2229,15 @@ def _load_device_cache(key: str, address, inst: int):
         "reported_count": blob.get("count"),
         "truncated": False,
         "skipped_types": blob.get("skipped_types", 0),
+        "missing": 0,
+        "database_revision": blob.get("database_revision"),
         "from_disk": True,
     }
 
 
 def _save_device_cache(key: str, meta: dict, inst: int) -> None:
+    if meta.get("missing"):
+        return              # never keep a list with holes in it for next time
     path = _device_cache_path(key)
     try:
         os.makedirs(os.path.dirname(path), exist_ok=True)
@@ -2089,6 +2250,7 @@ def _save_device_cache(key: str, meta: dict, inst: int) -> None:
             "saved_at": time.time(),
             "instance": inst,
             "count": meta.get("reported_count"),
+            "database_revision": meta.get("database_revision"),
             "skipped_types": meta.get("skipped_types", 0),
             "enabled": sorted(settings.enabled_types()),
             # Persist the RPM batch width this controller accepted, so the
@@ -2224,6 +2386,21 @@ def load_device(address, inst: int, refresh: bool = False,
         if not stale:
             meta["loaded_at"] = time.time()
 
+    # Refresh also re-reads the point list itself when the last walk had gaps or
+    # the controller has been edited since.  Checked after the sweep, so a
+    # device that is not answering costs nothing extra here.
+    if refresh and not walked_now and not stale and (
+            meta.get("missing") or _points_changed(address, inst, meta)):
+        with _load_lock(key):
+            try:
+                meta = _walk_device(address, kind, addr, inst)
+            except Exception as exc:  # noqa: BLE001 - keep the list we have
+                log.info("re-reading the point list of %s failed: %s", key, exc)
+            else:
+                _save_device_cache(key, meta, inst)
+                CACHE[key] = meta
+                live_objects = [dict(o) for o in meta["objects"]]
+
     # Flag the points the operator has written this session.  Done on the way
     # out so a poll can never clear the badge.
     for o in live_objects:
@@ -2247,6 +2424,7 @@ def load_device(address, inst: int, refresh: bool = False,
             "truncated": meta.get("truncated", False),
             "skipped_types": meta.get("skipped_types", 0),
             "stale": stale,
+            "missing": meta.get("missing", 0),
         },
     }
 
@@ -2372,7 +2550,7 @@ def _presence(job: dict, params: dict) -> None:
     if scan_uses_mstp(transport):
         if not mstp_connected():
             raise RuntimeError("MS/TP is not connected")
-        found = MSTP["transport"].who_is(timeout=timeout)
+        found = mstp_who_is(timeout)
         used = "mstp"
         if ranges:
             found = [iam for iam in found
@@ -2926,7 +3104,7 @@ def api_discover():
         if not mstp_connected():
             return jsonify({"error": "MS/TP is not connected"}), 400
         try:
-            found = MSTP["transport"].who_is(timeout=timeout)
+            found = mstp_who_is(timeout)
         except Exception as exc:  # noqa: BLE001
             return jsonify({"error": str(exc)}), 502
         # MS/TP Who-Is is a plain broadcast, so a device-instance range is
@@ -3145,6 +3323,8 @@ def api_cache_clear():
         NO_VALUE_TYPES.clear()
         RPM_UNSUPPORTED.clear()
         MERGED_UNSUPPORTED.clear()
+        with _PACERS_GUARD:
+            _PACERS.clear()
     if what in ("all", "disk"):
         folder = os.path.join(_data_dir(), "devices")
         try:

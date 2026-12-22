@@ -253,12 +253,16 @@ class MstpTransport:
         self._request_lock = threading.Lock()
         self._iams: list[dict] = []
         self._iam_lock = threading.Lock()
+        # Every MAC heard on the wire -> when, and whether it passes the token.
+        # A device can be alive on the trunk and still not answer Who-Is.
+        self._heard: dict[int, dict] = {}
 
         self.state = "idle"
         self.stats = {
             "tokens": 0, "frames_sent": 0, "frames_received": 0,
             "crc_errors": 0, "timeouts": 0, "polls": 0,
             "postponed": 0, "tokens_generated": 0, "frames_not_for_us": 0,
+            "routed_ignored": 0,
         }
 
     # -- lifecycle ---------------------------------------------------------
@@ -332,6 +336,12 @@ class MstpTransport:
             if src == self.mac:
                 continue        # our own frame echoed back by the adapter
             self.stats["frames_received"] += 1
+            if src != BROADCAST_MAC:
+                self._heard[src] = {
+                    "at": time.monotonic(),
+                    "master": frame_type in (FRAME_TOKEN, FRAME_POLL_FOR_MASTER,
+                                             FRAME_REPLY_TO_POLL)
+                    or self._heard.get(src, {}).get("master", False)}
             return frame_type, dest, src, data
 
     def _read_frame(self, timeout: float):
@@ -402,6 +412,13 @@ class MstpTransport:
         """Hand a data frame to the APDU layer; True if it answered a request."""
         apdu = npdu_to_apdu(data)
         if not apdu:
+            return False
+        if data[1] & 0x08:
+            # Source specifier: this came through a router from another
+            # network, and ``src`` is the router's MAC, not the device's.  This
+            # client cannot address a routed device, and listing it under the
+            # router's MAC would read the router's points as the device's.
+            self.stats["routed_ignored"] += 1
             return False
         pdu_type = apdu[0] & 0xF0
         if (frame_type == FRAME_DATA_EXPECTING_REPLY and dest == self.mac
@@ -773,14 +790,30 @@ class MstpTransport:
             apdu += enc.ctx_uint(0, int(low)) + enc.ctx_uint(1, int(high))
         with self._iam_lock:
             self._iams.clear()
-        self.request(apdu, BROADCAST_MAC, expecting_reply=False, timeout=timeout)
-        time.sleep(timeout)
+        # Asked three times over the window: MS/TP does not retry a broadcast,
+        # so one corrupted frame used to hide a device for the whole scan.
+        started = time.monotonic()
+        for burst in range(3 if timeout >= 1.0 else 1):
+            pause = started + burst * timeout / 3.0 - time.monotonic()
+            if pause > 0:
+                time.sleep(pause)
+            self.request(apdu, BROADCAST_MAC, expecting_reply=False, timeout=timeout)
+        time.sleep(max(0.0, started + timeout - time.monotonic()))
         with self._iam_lock:
             records = list(self._iams)
+        # By instance *and* MAC: two devices sharing an instance is a fault the
+        # operator has to see, not a repeat to drop.
         unique = {}
         for record in records:
-            unique.setdefault(record["device_instance"], record)
+            unique.setdefault((record["device_instance"], record["mac"]), record)
         return list(unique.values())
+
+    def heard(self, within: float = 60.0) -> list[dict]:
+        """MACs heard on the trunk lately, lowest first."""
+        now = time.monotonic()
+        return [{"mac": mac, "master": seen["master"]}
+                for mac, seen in sorted(dict(self._heard).items())
+                if now - seen["at"] <= within]
 
     def status(self) -> dict:
         return {
@@ -791,6 +824,7 @@ class MstpTransport:
             "have_token": self._have_token,
             "next_station": self._ns,
             "sole_master": self._sole_master,
+            "heard": self.heard(),
             "stats": dict(self.stats),
         }
 
@@ -840,6 +874,32 @@ class MstpClient:
                 raise apdu_failure(response)
             last_error = BacnetError(f"unexpected APDU type 0x{pdu_type:02X}")
         raise last_error or BacnetTimeout("MS/TP read timed out")
+
+    def identify(self, macs, timeout: float = 1.0) -> list[dict]:
+        """Ask nodes that did not answer Who-Is who they are.
+
+        Reads the Device object by the wildcard instance 4194303, which means
+        "whatever your instance is" (clause 12.11.1).  Same records as Who-Is.
+        """
+        from .client import BacnetError
+        from .constants import PROPERTIES
+
+        found = []
+        for mac in macs:
+            try:
+                value = self.read_property(mac, 8, 4194303,
+                                           PROPERTIES["object-identifier"],
+                                           timeout=timeout, retries=0)
+            except (BacnetError, MstpError):
+                continue
+            if (isinstance(value, dict) and value.get("type") == 8
+                    and value.get("instance") != 4194303):
+                found.append({"device_instance": value["instance"],
+                              "max_apdu": None, "segmentation": None,
+                              "vendor_id": None, "mac": mac,
+                              "address": f"MS/TP {mac}", "port": 0,
+                              "transport": "mstp"})
+        return found
 
     def read_property_multiple(self, mac: int, specs, timeout: float = 4.0,
                                retries: int = 0, device=None):

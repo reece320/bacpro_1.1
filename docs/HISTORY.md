@@ -813,3 +813,22 @@ The simulator gained `refuse_rpm` and `max_props_per_object` options so both per
 are exercised in `test_points.py`: a device that refuses RPM entirely and one that refuses
 anything wider than two properties per object must still report a name, a value, units and
 a status for every point.
+
+### Complete point lists, gentler loading, MS/TP discovery (after 1.9.0)
+
+* **Pacing.** Reads in flight are now learned per device (`bacnet/pacing.py`)
+  instead of fixed at 8 batches or up to 32 single reads. Small controllers that
+  work on one request at a time are no longer flooded; quick ones still overlap.
+  Writes are never paced.
+* **No silent gaps.** An object-list batch lost on every retry used to drop up to
+  32 points without a word, and the short list was then cached. Missing entries
+  are read again, down to one at a time; anything still missing is shown in the
+  table foot, and an incomplete list is never written to disk.
+* **Edits show up.** The cached list is checked against `Database_Revision` as
+  well as the object count, so a rename is seen. Controllers that do not report
+  a revision keep a cached list for a day at most.
+* **MS/TP discovery.** Who-Is is sent three times per scan; masters that pass the
+  token but do not answer Who-Is are asked directly; two devices sharing an
+  instance are both listed; MACs heard are shown under the link statistics.
+  I-Ams from beyond a router on the trunk are counted, not listed under the
+  router's MAC. Tested on the simulated trunk only.

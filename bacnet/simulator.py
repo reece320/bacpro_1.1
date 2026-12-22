@@ -875,6 +875,8 @@ class BacnetSimulator:
             return 1, "unsigned"
         if prop == P_PROTOCOL_REVISION:
             return 24, "unsigned"
+        if prop == P_DATABASE_REVISION and "database_revision" in device:
+            return device["database_revision"], "unsigned"
         if prop == P_SYSTEM_STATUS:
             return 0, "enum"
         if prop == P_LOCATION:
