@@ -1,9 +1,11 @@
 # bacpro v1.10 audit report
 
-**Status: not release-ready.** The owner approved Phase 5 on 21 Dec 2026
-and it is built. The owner has made decisions A and B (section 3). The
-full release gate was stopped at the owner's request and Windows CI fails
-on one layout check (section 5); each figure says which commit it was
+**Status: the definition of done (brief section 7) is not met.** The
+owner stopped the full release gate (section 5), and the bench gate
+fails on the speeds the owner traded for site load (decisions A and B,
+section 3). On 624aeba the full suite passes, and Windows CI built the
+exe and installer and passed their smoke tests. The owner approved
+Phase 5 on 21 Dec 2026. Each figure names the commit it was
 measured on.
 
 Branch audit/v1.10, against main at c0991fa (v1.9.0). Nothing is merged,
@@ -269,14 +271,16 @@ RELEASE CHECK FAILED: suite, interop, browser sizes, bench
 
 What was run instead:
 
-* Full local suite on 6389c7e (isolated namespace): every legacy script
-  and 1,502 pytest tests passed; one MS/TP timing check failed once
-  (42.4 ms against 35 ms) and passed 36 of 36 alone (AUDIT_PROGRESS.md).
-* CI on fbb330a: **Linux passed** (run 50925655332). **Windows failed**
-  (run 50925659334) on two checks of the same thing: at 1280x720 in
-  Segoe UI, Windows' own font, 9 full point rows fit, not the 10 that
-  Phase 5 item 3 promised (before Phase 5: 8). Every other Windows test
-  passed. Because the test step failed, that run skipped building the exe
-  and installer and their smoke tests: **neither has been built or
-  smoke-tested since Phase 5.** Not fixed.
+* Full local suite on 624aeba (isolated namespace, 22 Dec 2026): **all
+  passed**: every legacy script and 1,512 pytest tests, no skips.
+* **Windows CI on 624aeba passed in full** (run 50932869698): every test,
+  then the exe built and smoke-tested (start, then a demo scan, load,
+  write and relinquish), and the installer built and smoke-tested
+  (install, start, uninstall). The portable exe and the installer are the
+  run's artifacts. The Segoe UI row check that failed on fbb330a was
+  fixed in dc467c9 (fixed line heights; test_ui_sizes now simulates
+  Segoe UI's line metrics on Linux).
+* Linux CI on 624aeba was cancelled by its 30-minute limit, 80 % through
+  with no failure; the limit is 45 minutes from cd9714d, as on Windows.
+  Linux CI on cd9714d (the workflow limit only) passed: run 50937951507.
 * The independent reviewer subagent was not run.
