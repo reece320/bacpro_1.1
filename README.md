@@ -717,6 +717,7 @@ bacpro uses a fixed three-pane console layout:
   many. Until then a write first reads that point's name and state labels again, and stops
   if they differ or cannot be read. A controller whose object count or database revision
   has changed is read in full. **Refresh** looks at both again.
+* **Keyboard** — **/** goes to the point search; arrow keys move between rows, Enter opens a point, Esc closes it.
 * **Status bar** — transport, port, device count, poll state, last update time.
 * **Modbus view** — connection bar, unit scan, register viewer/writer, slave simulator.
 * **Network view** — transport and MS/TP statistics, plus the BBMD / foreign-device card.

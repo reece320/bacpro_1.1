@@ -1,5 +1,10 @@
 # Changelog
 
+## Unreleased
+
+- Press / to go to the point search. Every time on screen is in 24-hour form.
+- The menu says BACnet, not BacNet.
+
 ## 1.10.0 (22 December 2026)
 
 Changes since 1.9.0 (main at c0991fa). Each line names the commit that

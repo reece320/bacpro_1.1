@@ -229,11 +229,15 @@
   }
 
   /* ----------------------------------------------------------------- clock */
-  function tickClock() {
-    const now = new Date();
+  // Every time on screen: 21:42:04, as the service writes it, whatever the
+  // browser's language.
+  function clockText(when) {
     const pad = (n) => String(n).padStart(2, "0");
-    $("#clock").textContent =
-      `${pad(now.getHours())}:${pad(now.getMinutes())}:${pad(now.getSeconds())}`;
+    return `${pad(when.getHours())}:${pad(when.getMinutes())}:${pad(when.getSeconds())}`;
+  }
+
+  function tickClock() {
+    $("#clock").textContent = clockText(new Date());
   }
 
   /* ----------------------------------------------------------- transport UI */
@@ -811,7 +815,7 @@
     renderScanStrip(payload);
     renderScanLog(payload);
     $("#statusUpdated").textContent = payload.done
-      ? `Scanned ${payload.elapsed_ms} ms \u00b7 ${new Date().toLocaleTimeString()}`
+      ? `Scanned ${payload.elapsed_ms} ms \u00b7 ${clockText(new Date())}`
       : `Scanning\u2026 ${payload.completed}/${payload.total} read`;
   }
 
@@ -1313,7 +1317,7 @@ async function loadDevice(refresh) {
         state.lastUpdated = new Date();
         // The same clock text both ways, so "last values" matches the
         // "Updated" time the operator saw before the device went quiet.
-        state.lastUpdatedLabel = data.loaded_at || state.lastUpdated.toLocaleTimeString();
+        state.lastUpdatedLabel = data.loaded_at || clockText(state.lastUpdated);
       }
       const notRead = staleCount(data.objects);
       $("#statusUpdated").textContent = stale
@@ -2047,7 +2051,8 @@ async function loadDevice(refresh) {
         state.live ? "LIVE" : "PAUSED"
       }</span>` +
       '<div class="search-box">' + icon("search") +
-      `<input id="pointSearch" placeholder="Search points" value="${esc(state.search)}"></div>`;
+      `<input id="pointSearch" placeholder="Search points" title="Search points (press /)" ` +
+      `aria-keyshortcuts="/" value="${esc(state.search)}"></div>`;
     panel.appendChild(toolbar);
 
     toolbar.addEventListener("change", (event) => {
@@ -3633,8 +3638,8 @@ async function loadDevice(refresh) {
     if (secs === null) return entry.time || "";
     const when = new Date(secs * 1000);
     return when.toDateString() === new Date().toDateString()
-      ? when.toLocaleTimeString()
-      : when.toLocaleDateString() + " " + when.toLocaleTimeString();
+      ? clockText(when)
+      : when.toLocaleDateString() + " " + clockText(when);
   }
 
   // The outcome the CSV export gives an entry (audit_log._row): its own
@@ -6103,6 +6108,7 @@ async function loadDevice(refresh) {
     );
     document.addEventListener("keydown", (event) => {
       if (event.key === "Escape") onEscape(event);
+      if (event.key === "/") onSlash(event);
       if (event.key === "Enter" && !event.isComposing &&
           (event.target.id === "targetsInput" ||
            event.target.id === "instanceInput")) discover();
@@ -6117,6 +6123,19 @@ async function loadDevice(refresh) {
   // sheet, else the point drawer, else leave the controller for the summary.
   // Escape typed into a field (search, value box, select) belongs to that
   // field, and a confirm dialog that handled it has already cancelled it.
+  // "/" goes to the point search, except where it is a character to type and
+  // while a confirmation waits for its answer.
+  function onSlash(event) {
+    const t = event.target;
+    const box = $("#pointSearch");
+    if (!box || event.defaultPrevented || event.ctrlKey || event.metaKey || event.altKey ||
+        $(".confirm-card") ||
+        (t && (t.isContentEditable || /^(INPUT|SELECT|TEXTAREA)$/.test(t.tagName)))) return;
+    event.preventDefault();
+    box.focus();
+    box.select();
+  }
+
   function onEscape(event) {
     if (event.defaultPrevented) return;
     const shell = $(".shell");
