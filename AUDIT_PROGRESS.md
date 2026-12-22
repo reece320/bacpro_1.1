@@ -889,12 +889,8 @@ skipped.
 
 ## Findings not yet fixed
 
-* Every attempt of a read walks the source ladder: one datagram per source
-  socket (this adapter's socket, the 47808 receiver, one per other
-  adapter). A laptop with Ethernet, Wi-Fi, a VPN and Hyper-V adapters sends
-  6 or more per attempt to a controller that does not answer, and a
-  socket on an unrelated adapter can never get the reply. Settle with the
-  3c `_send_plan` question (Phase 1b).
+* ~~Every attempt of a read walks the source ladder, one datagram per adapter.~~
+  Fixed 22 Dec: adapters that cannot reach the controller are left out.
 * The Modbus RTU sweep costs about 0.35 s per absent unit (247 units: 86 s);
   Phase 4 sweep target is 3 s for TCP.
 * The RTU line finder's pymodbus check is limited to what pymodbus's serial
@@ -914,10 +910,8 @@ skipped.
   for all of it (Phase 4 baseline).
 * Tests that call /api/status on Windows add a real firewall rule for the
   test machine's python.exe.
-* POST /api/bbmd/register accepts a TTL from 1 s; the console and Settings
-  start at 30 s. Renewals are at least 10 s apart, so a TTL under 10 s can
-  lapse on a BBMD with a short grace (bacpypes3 gives 5 s). Only an API
-  caller can set one; noted, not changed.
+* ~~POST /api/bbmd/register accepts a TTL from 1 s.~~ Fixed 22 Dec: 30 s, as
+  Settings has it.
 * A context-tagged primitive inside a constructed value comes back as raw
   octets (its type is not known without the property's definition).
 * BacnetClient(port=0) records port 0 for its receiver in `socks` and
@@ -936,10 +930,13 @@ skipped.
 * ~~The "other" object badge (#6b7d8f) is 4.24:1 against its white 10 px
   text, under WCAG AA's 4.5:1 (Phase 5).~~ Fixed in 8e89817 (#5a6b7d);
   test_ui_sizes checks every badge colour.
-* Windows lets another program bind a specific address on the BACnet port
-  while bacpro's receiver holds the wildcard (no SO_EXCLUSIVEADDRUSE), and
-  take some unicast replies. Consider SO_EXCLUSIVEADDRUSE on Windows; it
-  can only be tested on Windows CI (Phase 6).
+* SO_EXCLUSIVEADDRUSE on Windows: **decided against**, 22 Dec. The owner
+  approved it on a description ("stop another program sharing the port")
+  that left out the cost: with bacpro holding 0.0.0.0:47808 exclusively, a
+  BMS server on the same PC that starts or restarts later cannot open its
+  own BACnet port. Sharing is already handled: the port watch sees the other
+  program and no request leaves from the shared socket
+  (tests/test_shared_receiver.py).
 * The command log shows a write that may have applied as "failed" (BACnet
   and Modbus alike; the error text says it may have applied). An
   "unconfirmed" outcome would be more exact (Phase 5 proposal).

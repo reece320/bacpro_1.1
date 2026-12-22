@@ -4507,7 +4507,9 @@ def api_bbmd_register():
     if not raw:
         return jsonify({"error": "A BBMD address is required"}), 400
     # J.5.2.1: Time-to-Live is an Unsigned16 number of seconds.  [clause not verified]
-    ttl = _int_field(body, "ttl", 300, 1, 65535, "TTL (seconds)")
+    # The shortest one is Settings' own: renewals are at least 10 s apart, so
+    # a shorter registration can lapse before it is renewed.
+    ttl = _int_field(body, "ttl", 300, settings.MIN_TTL, 65535, "TTL (seconds)")
     try:
         target = _bbmd_target(raw)
         result = ip_client.start_foreign_registration(target, ttl)
