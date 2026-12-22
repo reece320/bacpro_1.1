@@ -23,7 +23,7 @@ concurrency:
 jobs:
   test:
     runs-on: ubuntu-latest
-    timeout-minutes: 30
+    timeout-minutes: 45
     env:
       # Fail instead of skip if a reference tool (node/playwright, eslint,
       # tshark, bacpypes3, pymodbus, bacnet-stack bacserv) is missing: a skipped interop or UI
