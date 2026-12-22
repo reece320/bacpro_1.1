@@ -155,12 +155,11 @@ These were not changed, either deliberately or because they need a decision or h
    - BADC/DCBA byte orders, FLOAT64 and INT64
    - scaling and bit extraction
    - XLSX export
-8. **A dead duplicate `client.py` sits at the repo root.** It is unused and not imported, and it still holds the pre-audit transaction code. Remove it to avoid confusion. It was left in place because deleting files is the owner's call.
-9. **Real RS-485 timing** (turnaround, biasing, echo) is untested without hardware.
+8. **Real RS-485 timing** (turnaround, biasing, echo) is untested without hardware.
    * **MS/TP:** the clause 9 state machine is verified on a simulated shared trunk with several masters, adapter echo, Reply Postponed and lost-token recovery. Electrical timing at 76.8k and 115.2k baud still needs a bench test with a real controller.
    * **Modbus RTU:** the frame gap, CRC and framing are automated.
-10. **Simulator invalid-priority error** still uses the old code. This only affects the simulator; the client decodes either code correctly.
-11. **Modbus RTU has no local-echo suppression.** An RS-485 adapter that echoes its own transmission back would make every reply look malformed. Most USB adapters do not echo; a few half-duplex ones do. The MS/TP master does drop its own echo (D-30).
-12. **The BACnet demo simulator never segments and never aborts an oversized reply.** It declares no-segmentation, so the segmentation paths are verified against bacpypes3 instead (D-23).
-13. **Binary Input state texts are not shown.** The drawer reads Active_Text and Inactive_Text together with the priority array, which is fetched only for commandable objects. A BI therefore shows On/Off rather than, say, "Alarm/Normal". This is a display gap only.
-14. **Integer, Positive Integer, Large Analog Value and Lighting Output objects are not commandable from the UI.** The API encodes their writes correctly (D-39), but the console's commandable set is AO, AV, BO, BV, MSO and MSV. Adding the others needs a value editor for each datatype.
+9. **Simulator invalid-priority error** still uses the old code. This only affects the simulator; the client decodes either code correctly.
+10. **Modbus RTU has no local-echo suppression.** An RS-485 adapter that echoes its own transmission back would make every reply look malformed. Most USB adapters do not echo; a few half-duplex ones do. The MS/TP master does drop its own echo (D-30).
+11. **The BACnet demo simulator never segments and never aborts an oversized reply.** It declares no-segmentation, so the segmentation paths are verified against bacpypes3 instead (D-23).
+12. **Binary Input state texts are not shown.** The drawer reads Active_Text and Inactive_Text together with the priority array, which is fetched only for commandable objects. A BI therefore shows On/Off rather than, say, "Alarm/Normal". This is a display gap only.
+13. **Integer, Positive Integer, Large Analog Value and Lighting Output objects are not commandable from the UI.** The API encodes their writes correctly (D-39), but the console's commandable set is AO, AV, BO, BV, MSO and MSV. Adding the others needs a value editor for each datatype.

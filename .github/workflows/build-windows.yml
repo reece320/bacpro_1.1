@@ -1,17 +1,18 @@
-name: Build bacpro for Windows
+name: Windows - test, build and smoke test
 
-# Produces dist/bacpro.exe on a free GitHub-hosted Windows runner.
-# You do NOT need Python on your own machine.
+# On every pull request (and by hand, or on a v* tag) this runs the whole
+# test suite on Windows, then builds dist/bacpro.exe and the installer and
+# starts each one to prove it serves its API.  Any failure fails the job.
 #
-# How to use:
-#   1. Push this repo to GitHub.
-#   2. Actions tab -> "Build bacpro for Windows" -> Run workflow.
-#   3. Download the "bacpro-windows" artifact when it finishes (~3 min).
+# Download the "bacpro-windows" and "bacpro-windows-installer" artifacts
+# from the run.  A tag (git tag v1.0.0 && git push --tags) additionally
+# attaches both to a GitHub Release.
 #
-# Tagging a commit (e.g. git tag v1.0.0 && git push --tags) additionally
-# attaches bacpro.exe to a GitHub Release.
+# Every multi-command PowerShell step checks $LASTEXITCODE itself: GitHub's
+# PowerShell wrapper only looks at the last native command's exit code.
 
 on:
+  pull_request:
   workflow_dispatch:
   push:
     tags:
@@ -20,9 +21,21 @@ on:
 permissions:
   contents: write
 
+concurrency:
+  group: windows-${{ github.ref }}
+  cancel-in-progress: true
+
 jobs:
   build:
     runs-on: windows-latest
+    timeout-minutes: 45
+    env:
+      BACPRO_REQUIRE_E2E: "1"
+      BACPRO_REQUIRE_ORACLES: "1"
+      PYTHONIOENCODING: utf-8
+    defaults:
+      run:
+        shell: bash
 
     steps:
       - name: Check out source
@@ -39,18 +52,25 @@ jobs:
           python -m pip install --upgrade pip
           python -m pip install -r requirements.txt
 
-      - name: Run tests
+      - uses: actions/setup-node@v4
+        with:
+          node-version: "20"
+
+      - name: Install test-only Node tools (Playwright + Chromium, axe-core, ESLint)
         run: |
-          python test_protocol.py
-          python test_mstp.py
-          python test_bbmd.py
-          python test_modbus.py
-          python test_modbus_api.py
-          python test_discovery.py
-          python test_inventory.py
-          python test_routing.py
-          python test_points.py
-          python test_ui.py
+          npm install --no-save playwright axe-core@4.14.1
+          npx playwright install chromium
+          npm install -g eslint@9 globals
+
+      - name: Install tshark (reference decoder)
+        shell: pwsh
+        run: |
+          choco install wireshark -y --no-progress
+          if ($LASTEXITCODE -ne 0) { exit $LASTEXITCODE }
+          "C:\Program Files\Wireshark" | Out-File -FilePath $env:GITHUB_PATH -Append -Encoding utf8
+
+      - name: Run every test (one command; any failure fails the job)
+        run: python run_tests.py
 
       - name: Generate icon
         run: python tools/make_icon.py
@@ -58,37 +78,172 @@ jobs:
       - name: Build executable
         run: pyinstaller bacpro.spec --noconfirm --clean
 
+      # With no certificate in the repository's secrets the real signing steps
+      # only warn, so this keeps the script itself tested: it signs a copy
+      # with a throwaway certificate, then checks that a changed file, half a
+      # configuration and an untrusted certificate are all refused.
+      - name: Prove the signing script (throwaway certificate, on a copy)
+        shell: pwsh
+        run: |
+          $copy = Join-Path $env:RUNNER_TEMP "sign-proof.exe"
+          Copy-Item "dist\bacpro.exe" $copy
+          $cert = New-SelfSignedCertificate -Type CodeSigningCert -Subject "CN=bacpro CI proof, not trusted" -CertStoreLocation Cert:\CurrentUser\My
+          $file = Join-Path $env:RUNNER_TEMP "proof.pfx"
+          $secret = [guid]::NewGuid().ToString()
+          Export-PfxCertificate -Cert $cert -FilePath $file -Password (ConvertTo-SecureString $secret -AsPlainText -Force) | Out-Null
+          Remove-Item "Cert:\CurrentUser\My\$($cert.Thumbprint)"
+          $env:BACPRO_SIGN_PFX_BASE64 = [Convert]::ToBase64String([IO.File]::ReadAllBytes($file))
+          $env:BACPRO_SIGN_PASSWORD = $secret
+          Remove-Item $file
+          & tools\sign_windows.ps1 $copy -Untrusted
+          $got = Get-AuthenticodeSignature $copy
+          if ($got.SignerCertificate.Thumbprint -ne $cert.Thumbprint) { throw "the copy is not signed" }
+          # A signed one-file exe must still find its own archive and start.
+          python tools/smoke_exe.py $copy
+          if ($LASTEXITCODE -ne 0) { throw "the signed copy does not run" }
+          $refused = $false
+          try { & tools\sign_windows.ps1 $copy } catch { $refused = $true }
+          if (-not $refused) { throw "an untrusted certificate was accepted for a real signature" }
+          $env:BACPRO_SIGN_PASSWORD = ""
+          $refused = $false
+          try { & tools\sign_windows.ps1 $copy } catch { $refused = $true }
+          if (-not $refused) { throw "half a configuration was accepted" }
+          Remove-Item $copy
+          Write-Host "The signing script works."
+
+      - name: Sign the executable
+        shell: pwsh
+        env:
+          # Never handed to a pull request: its code could read them.
+          BACPRO_SIGN_PFX_BASE64: ${{ github.event_name != 'pull_request' && secrets.BACPRO_SIGN_PFX_BASE64 || '' }}
+          BACPRO_SIGN_PASSWORD: ${{ github.event_name != 'pull_request' && secrets.BACPRO_SIGN_PASSWORD || '' }}
+        run: tools\sign_windows.ps1 dist\bacpro.exe
+
       - name: Smoke test the executable
         shell: pwsh
         run: |
-          $p = Start-Process -FilePath "dist\bacpro.exe" `
-               -ArgumentList "--no-browser","--port","5099" -PassThru
+          # The firewall rule must name this executable, and a path with a
+          # space is the case that needs quoting right, so run a copy from one.
+          # The hosted runner is elevated; without that the rule cannot be
+          # added and the check below would say nothing.
+          $admin = ([Security.Principal.WindowsPrincipal][Security.Principal.WindowsIdentity]::GetCurrent()).IsInRole([Security.Principal.WindowsBuiltInRole]::Administrator)
+          if (-not $admin) { throw "the runner is not elevated: the firewall rule cannot be checked" }
+          $portable = Join-Path $env:RUNNER_TEMP "bacpro portable"
+          New-Item -ItemType Directory -Force -Path $portable | Out-Null
+          Copy-Item "dist\bacpro.exe" $portable
+          $exe = Join-Path $portable "bacpro.exe"
+          $p = Start-Process -FilePath $exe `
+               -ArgumentList "--headless","--port","5099" -PassThru
           $ok = $false
-          foreach ($i in 1..40) {
+          foreach ($i in 1..60) {
             Start-Sleep -Milliseconds 500
             try {
               $r = Invoke-WebRequest -Uri "http://127.0.0.1:5099/api/status" -UseBasicParsing -TimeoutSec 2
               if ($r.StatusCode -eq 200) { $ok = $true; break }
             } catch { }
           }
-          Stop-Process -Id $p.Id -Force -ErrorAction SilentlyContinue
+          # One-file build: the bootloader runs bacpro in a child process of
+          # the same exe.  Stop the whole tree, as closing the window does.
+          # /api/status asks for the firewall rule, so it exists by now.
+          $rule = netsh advfirewall firewall show rule name="bacpro BACnet/IP" verbose | Out-String
+          taskkill /PID $p.Id /T /F | Out-Null
           if (-not $ok) { throw "bacpro.exe did not serve /api/status" }
-          Write-Host "Smoke test passed."
+          # The exe reads the bundled VERSION file; a build that missed it says 0.0.0.
+          $want = (Get-Content VERSION -Raw).Trim()
+          $got = ($r.Content | ConvertFrom-Json).version
+          if ($got -ne $want) { throw "bacpro.exe reports version '$got', VERSION says '$want'" }
+          # Explorer's Properties > Details come from the exe's version resource.
+          $fv = (Get-Item $exe).VersionInfo
+          if ($fv.ProductVersion -ne $want -or $fv.FileVersion -ne $want) {
+            throw "bacpro.exe file properties say '$($fv.FileVersion)' / '$($fv.ProductVersion)', VERSION says '$want'"
+          }
+          if ($rule -notmatch [regex]::Escape($exe)) { throw "the firewall rule does not name $exe`n$rule" }
+          if ($rule -notmatch "47808") { throw "the firewall rule is not for UDP 47808`n$rule" }
+          Write-Host "Executable smoke test passed (firewall rule names $exe)."
 
-      - name: Build installer (optional)
-        continue-on-error: true
+      - name: Functional smoke test of the executable (demo scan, load, write, relinquish)
+        shell: pwsh
+        run: python tools/smoke_exe.py dist\bacpro.exe
+
+      - name: Build installer
         shell: pwsh
         run: |
           choco install innosetup --no-progress -y
+          if ($LASTEXITCODE -ne 0) { exit $LASTEXITCODE }
           $iscc = "${env:ProgramFiles(x86)}\Inno Setup 6\ISCC.exe"
-          if (-not (Test-Path $iscc)) {
-            $iscc = "${env:ProgramFiles}\Inno Setup 6\ISCC.exe"
+          if (-not (Test-Path $iscc)) { $iscc = "${env:ProgramFiles}\Inno Setup 6\ISCC.exe" }
+          if (-not (Test-Path $iscc)) { throw "Inno Setup compiler not found" }
+          & $iscc "installer\bacpro.iss"
+          if ($LASTEXITCODE -ne 0) { exit $LASTEXITCODE }
+          if (-not (Test-Path "installer\Output\bacpro-setup.exe")) { throw "no installer produced" }
+
+      - name: Sign the installer
+        shell: pwsh
+        env:
+          # Never handed to a pull request: its code could read them.
+          BACPRO_SIGN_PFX_BASE64: ${{ github.event_name != 'pull_request' && secrets.BACPRO_SIGN_PFX_BASE64 || '' }}
+          BACPRO_SIGN_PASSWORD: ${{ github.event_name != 'pull_request' && secrets.BACPRO_SIGN_PASSWORD || '' }}
+        run: tools\sign_windows.ps1 installer\Output\bacpro-setup.exe
+
+      - name: Smoke test the installer (install, start, uninstall)
+        shell: pwsh
+        run: |
+          $dir = Join-Path $env:RUNNER_TEMP "bacpro installed"
+          $setup = Start-Process -FilePath "installer\Output\bacpro-setup.exe" -Wait -PassThru `
+                   -ArgumentList "/VERYSILENT","/SUPPRESSMSGBOXES","/NORESTART","/CURRENTUSER","/DIR=`"$dir`""
+          if ($setup.ExitCode -ne 0) { throw "installer exited with $($setup.ExitCode)" }
+          $exe = Join-Path $dir "bacpro.exe"
+          if (-not (Test-Path $exe)) { throw "installer did not place bacpro.exe in $dir" }
+          # The installer takes its version from the VERSION file at build time.
+          $key = "HKCU:\Software\Microsoft\Windows\CurrentVersion\Uninstall\{8F2A6C41-5B7E-4E2A-9C1D-3B7A0F5E6D21}_is1"
+          $shown = (Get-ItemProperty -Path $key -ErrorAction SilentlyContinue).DisplayVersion
+          $want = (Get-Content VERSION -Raw).Trim()
+          if ($shown -ne $want) { throw "installer registered version '$shown', VERSION says '$want'" }
+          # The installer's rules replace the portable copy's and name the
+          # installed bacpro.exe; the port-wide 1.9 rule must not survive.
+          foreach ($name in "bacpro BACnet/IP", "bacpro BACnet/IP out") {
+            $rule = netsh advfirewall firewall show rule name="$name" verbose | Out-String
+            if ($rule -notmatch [regex]::Escape($exe)) { throw "installer rule '$name' does not name $exe`n$rule" }
+            if ($rule -match [regex]::Escape($env:RUNNER_TEMP + "\bacpro portable")) { throw "installer left the portable copy's rule '$name'`n$rule" }
           }
-          if (Test-Path $iscc) {
-            & $iscc "installer\bacpro.iss"
-          } else {
-            Write-Warning "Inno Setup not found - skipping installer."
+          $p = Start-Process -FilePath $exe -ArgumentList "--headless","--port","5098" -PassThru
+          $ok = $false
+          foreach ($i in 1..60) {
+            Start-Sleep -Milliseconds 500
+            try {
+              $r = Invoke-WebRequest -Uri "http://127.0.0.1:5098/api/status" -UseBasicParsing -TimeoutSec 2
+              if ($r.StatusCode -eq 200) { $ok = $true; break }
+            } catch { }
           }
+          # Stop the whole tree (the one-file bootloader and its child), as
+          # an operator closing bacpro would, and wait until none is left: a
+          # surviving child keeps bacpro.exe mapped and the uninstaller cannot
+          # delete it.
+          taskkill /PID $p.Id /T /F | Out-Null
+          foreach ($i in 1..40) {
+            $left = Get-Process -ErrorAction SilentlyContinue |
+              Where-Object { $_.Path -eq $exe }
+            if (-not $left) { break }
+            Start-Sleep -Milliseconds 250
+          }
+          if ($left) { throw "bacpro.exe still running after taskkill /T" }
+          if (-not $ok) { throw "the installed bacpro.exe did not serve /api/status" }
+          $uninst = Join-Path $dir "unins000.exe"
+          $u = Start-Process -FilePath $uninst -Wait -PassThru -ArgumentList "/VERYSILENT","/SUPPRESSMSGBOXES","/NORESTART"
+          if ($u.ExitCode -ne 0) { throw "uninstaller exited with $($u.ExitCode)" }
+          # The uninstaller finishes from a temporary copy of itself, so give
+          # it time to remove the files rather than check at once.
+          foreach ($i in 1..60) {
+            if (-not (Test-Path $exe)) { break }
+            Start-Sleep -Milliseconds 500
+          }
+          if (Test-Path $exe) { throw "uninstall left bacpro.exe behind" }
+          $rule = netsh advfirewall firewall show rule name="bacpro BACnet/IP" | Out-String
+          if ($rule -match "47808") { throw "uninstall left the firewall rule behind`n$rule" }
+          Write-Host "Installer smoke test passed."
+          # netsh exits 1 for "No rules match" (the expected answer above), and
+          # pwsh would hand that on as the step's result.
+          exit 0
 
       - name: Upload portable exe
         uses: actions/upload-artifact@v4
@@ -102,7 +257,7 @@ jobs:
         with:
           name: bacpro-windows-installer
           path: installer/Output/bacpro-setup.exe
-          if-no-files-found: warn
+          if-no-files-found: error
 
       - name: Attach to release
         if: startsWith(github.ref, 'refs/tags/')

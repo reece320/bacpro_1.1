@@ -1,14 +1,17 @@
-"""BACnet audit tests (ANSI/ASHRAE 135-2020, Annex J).  Loopback only."""
+"""BACnet audit tests (ANSI/ASHRAE 135-2020, Annex J).  Loopback only.
+
+Clause numbers cited in this file have not been checked against the
+standard: clause not verified.
+"""
 import os
 import re
-import socket
 import threading
 import time
 
 import pytest
 
 from bacnet import encoding as enc
-from bacnet.client import BacnetClient, BacnetError
+from bacnet.client import BacnetClient, BacnetError, confirmed_header
 from bacnet.simulator import BacnetSimulator
 
 ROOT = os.path.dirname(os.path.dirname(os.path.abspath(__file__)))
@@ -64,8 +67,9 @@ def test_demo_simulator_loopback_only():
         sim.stop()
 
 
-def test_client_port_fixed_documented(server):
-    """BN-07 -- gap: the client port is fixed at 0xBAC0 (documented, not configurable)."""
+def test_client_port_defaults_to_bac0(server):
+    """BN-07 -- the client port is 0xBAC0 unless the "BACnet/IP UDP port"
+    setting says otherwise (tests/test_bacnet_port.py covers the setting)."""
     assert server.ip_client.port == 47808
 
 
@@ -89,8 +93,14 @@ def test_fd_reregisters_before_expiry(server, bsim, monkeypatch):
     result = server.ip_client.start_foreign_registration(_addr(bsim), ttl=20)
     try:
         assert result["ok"], result
-        time.sleep(10.6)
-        assert len(calls) >= 2, "no re-registration inside TTL/2"
+        # Renewal is due at TTL/2 (10 s).  Wait for it up to 15 s: still well
+        # inside the 20 s TTL, so a pass still proves it re-registers before
+        # the entry expires, without failing on a few hundred ms of CPU load.
+        deadline = calls[0] + 15.0
+        while len(calls) < 2 and time.time() < deadline:
+            time.sleep(0.1)
+        assert len(calls) >= 2, "no re-registration inside the TTL"
+        assert calls[1] - calls[0] >= 9.5, "renewed before TTL/2"
         assert any(e["port"] for e in bsim.fdt_entries())
     finally:
         server.ip_client.stop_foreign_registration()
@@ -107,9 +117,17 @@ def test_invoke_id_wraps_without_collision(server):
                 client._pending[inv] = {"event": threading.Event()}
                 held[inv] = True
     try:
-        seen = [client._next_invoke() for _ in range(600)]
+        # _next_invoke reserves the ID it returns (a transaction owns it until
+        # it ends), so each one is released again, as _transact does.
+        seen = []
+        for _ in range(600):
+            inv = client._next_invoke()
+            seen.append(inv)
+            with client._pending_lock:
+                client._pending.pop(inv, None)
         assert all(1 <= s <= 255 for s in seen)
         assert not set(seen) & set(held)
+        assert len(set(seen)) == 255 - len(held)      # it wrapped, every free ID
     finally:
         with client._pending_lock:
             for inv in held:
@@ -117,9 +135,10 @@ def test_invoke_id_wraps_without_collision(server):
 
 
 def test_no_hidden_write_services():
-    """BS-06/07/09/10 -- only RP (12), RPM (14) and WP (15) are ever requested,
-    and Who-Is (8) is the only unconfirmed service.  No WPM, COV, DCC,
-    ReinitializeDevice or TimeSynchronization path exists to misfire."""
+    """BS-06/07/09/10 -- only RP (12), RPM (14), WP (15) and SubscribeCOV (5,
+    approved by the owner on 22 Dec 2026) are ever requested, and Who-Is (8)
+    is the only unconfirmed service.  No WPM, DCC, ReinitializeDevice or
+    TimeSynchronization path exists to misfire."""
     confirmed, unconfirmed = set(), set()
     for rel in ("bacnet/client.py", "bacnet/mstp.py", "server.py"):
         src = open(os.path.join(ROOT, rel), encoding="utf-8").read()
@@ -134,6 +153,10 @@ def test_no_hidden_write_services():
                 confirmed.add(int(service, 16))
             elif service == "RPM_SERVICE":
                 confirmed.add(0x0E)
+            elif service == "SUBSCRIBE_COV":
+                assert rel == "bacnet/client.py" and calls.count(service) == 1, \
+                    "SubscribeCOV is sent from one place only"
+                confirmed.add(0x05)
             elif service != "service":           # the helper's own parameter
                 confirmed.add(-1)                # unknown: fail loudly
         unconfirmed |= {int(m, 16) for m in re.findall(
@@ -141,7 +164,7 @@ def test_no_hidden_write_services():
     src = open(os.path.join(ROOT, "bacnet/client.py"), encoding="utf-8").read()
     if "def encode_rpm" in src:
         confirmed.add(0x0E)
-    assert confirmed <= {0x0C, 0x0E, 0x0F}, confirmed
+    assert confirmed <= {0x05, 0x0C, 0x0E, 0x0F}, confirmed
     assert unconfirmed <= {0x08}, unconfirmed
 
 
@@ -194,7 +217,12 @@ def test_relinquish_all_spares_higher_priorities(server, api, bsim):
         "priority": 8, "relinquish": True, "relinquish_all": True,
         "device_instance": 1001})
     assert res.status_code == 200, res.get_json()
-    assert _prio(server, bsim, 1, 101) == [1, 5], "higher-priority slots were released"
+    # P1 and P5 are above the operator and stay (D-01).  P16 stays too: it
+    # was written by someone else (here link_write, standing in for the
+    # controller's program), and bacpro releases only its own slots
+    # (claude/safety-review-v1.9).  The selected P8 is released.
+    assert _prio(server, bsim, 1, 101) == [1, 5, 16], "a slot bacpro did not own was released"
+    assert res.get_json()["audit"]["priorities_cleared"] == [8]
 
 
 class NoPriorityArraySim(BacnetSimulator):
@@ -269,10 +297,23 @@ def test_multistate_one_based(server, bsim):
     text = server.link_read(addr, 14, 101, 110)
     assert isinstance(n, int) and n >= 2
     assert server.link_read(addr, 14, 101, 110, index=1) == text[0]
-    for bad in (0, n + 1):
-        with pytest.raises(BacnetError) as err:
-            server.link_write(addr, 14, 101, 85, bad, priority=8, device=1001)
-        assert "value out of range" in _norm(err.value)
+    # State 0 never leaves bacpro: the encoder refuses it before sending.
+    before = len(bsim.write_log)
+    with pytest.raises(ValueError):
+        server.link_write(addr, 14, 101, 85, 0, priority=8, device=1001)
+    assert len(bsim.write_log) == before
+    # The oracle must still refuse it (D-11): send the request by hand.
+    raw = (enc.ctx_objid(0, 14, 101) + enc.ctx_uint(1, 85) + enc.ctx_opening(3)
+           + enc.enc_unsigned(0) + enc.ctx_closing(3) + enc.ctx_uint(4, 8))
+    with pytest.raises(BacnetError) as err:
+        server.ip_client._transact(
+            lambda invoke: confirmed_header(invoke, 0x0F) + raw, addr, 2.0, 0,
+            "raw WriteProperty state 0", device=1001, write=True)
+    assert "value out of range" in _norm(err.value)
+    # Beyond Number_Of_States the device is the one that knows: it refuses.
+    with pytest.raises(BacnetError) as err:
+        server.link_write(addr, 14, 101, 85, n + 1, priority=8, device=1001)
+    assert "value out of range" in _norm(err.value)
     server.link_write(addr, 14, 101, 85, n, priority=8, device=1001)
     assert server.link_read(addr, 14, 101, 85) == n
     server.link_write(addr, 14, 101, 85, None, priority=8, device=1001)

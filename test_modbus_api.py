@@ -155,6 +155,46 @@ def main():
     client.post("/api/modbus/sim/stop")
     check("sim stopped", client.get("/api/modbus/sim/status").get_json()["simulator"] is None)
 
+    print("\nRTU connect")
+    from bacnet import rs485
+    from modbus.slave import ModbusRtuSlave, make_rtu_pair
+    master_serial, slave_serial = make_rtu_pair()
+    master_serial.timeout = 0.02
+    slave = ModbusRtuSlave(slave_serial, units=[1])
+    slave.start()
+    real_open = rs485.open_port
+    rs485.open_port = lambda device, baudrate, **kw: (master_serial, {
+        "device": device, "adapter": "NOVUS USB-i485", "latency_ms": 1, "warnings": []})
+    try:
+        r = client.post("/api/modbus/connect", json={
+            "mode": "rtu", "serial_port": "/dev/ttyRTU9", "baudrate": 19200,
+            "parity": "E", "stopbits": 1, "bytesize": 8, "unit": 1, "timeout": 1})
+        body = r.get_json()
+        check("rtu connect", r.status_code == 200 and body.get("connected"), body)
+        check("rtu target shows the framing", body.get("target") == "/dev/ttyRTU9 @ 19200 8E1",
+              body.get("target"))
+        check("rtu status names the adapter",
+              (body.get("transport") or {}).get("adapter") == "NOVUS USB-i485", body)
+        r = client.post("/api/modbus/read", json={"function": 3, "address": 0, "count": 2})
+        check("rtu read", r.status_code == 200, r.get_json())
+        check("rtu port claimed", rs485.holder("/dev/ttyRTU9") == "Modbus RTU")
+        r = client.post("/api/modbus/detect", json={"serial_port": "/dev/ttyRTU9", "units": "1"})
+        check("line finder refused on the port in use", r.status_code == 409, r.get_json())
+        client.post("/api/modbus/disconnect")
+        check("rtu disconnect releases the port", rs485.holder("/dev/ttyRTU9") is None)
+    finally:
+        rs485.open_port = real_open
+        slave.stop()
+    r = client.post("/api/modbus/connect", json={
+        "mode": "rtu", "serial_port": "/dev/ttyDOESNOTEXIST", "baudrate": 9600})
+    check("missing RTU port gives a clear error", r.status_code == 502
+          and "not found" in r.get_json().get("error", ""), r.get_json())
+    check("failed RTU open leaves no claim", rs485.holder("/dev/ttyDOESNOTEXIST") is None)
+    r = client.post("/api/modbus/connect", json={
+        "mode": "rtu", "serial_port": "/dev/ttyRTU9", "direction": "sideways"})
+    check("unknown direction refused before the port is opened",
+          r.status_code == 400 and "direction" in r.get_json().get("error", ""), r.get_json())
+
     print(f"\n{PASS} passed, {FAIL} failed")
     if FAILURES:
         print("Failures: " + ", ".join(FAILURES))

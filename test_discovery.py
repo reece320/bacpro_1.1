@@ -10,6 +10,9 @@ Covers the Who-Is device-instance-range path end to end:
     range really do narrow the reply set
 
 Run:  PYTHONPATH=. python3 test_discovery.py
+
+Clause numbers cited in this file have not been checked against the
+standard: clause not verified.
 """
 import testenv  # noqa: F401  (first: a private data folder for this run)
 import time
@@ -87,7 +90,7 @@ def test_encoding():
               decoded.deviceInstanceRangeHighLimit == high,
               decoded.deviceInstanceRangeHighLimit)
     except ImportError:
-        print("  SKIP  bacpypes3 not installed (oracle check)")
+        testenv.skip("bacpypes3 not installed (oracle check)")
 
     # A one-octet limit must not grow: 7 -> 0x09 0x07.
     check("single-octet limit", enc.ctx_uint(0, 7).hex() == "0907", enc.ctx_uint(0, 7).hex())
@@ -293,7 +296,11 @@ def test_socket_layout():
         try:
             sent = True
             try:
-                dev.sendto(iam_frame(4242), ("255.255.255.255", receiver["port"]))
+                # The loopback broadcast, not 255.255.255.255: the limited
+                # broadcast put a fake I-Am for device 4242 on the LAN of
+                # whoever ran the suite.  127.255.255.255 is still a
+                # broadcast to the kernel (EACCES without SO_BROADCAST).
+                dev.sendto(iam_frame(4242), ("127.255.255.255", receiver["port"]))
             except OSError as exc:
                 sent = False
                 detail = str(exc)
@@ -560,7 +567,7 @@ def test_real_stack_interop():
         from bacpypes3.local.device import DeviceObject
         from bacpypes3.pdu import IPv4Address
     except Exception as exc:  # pragma: no cover - optional dependency
-        print(f"  SKIP  bacpypes3 not available ({exc})")
+        testenv.skip(f"bacpypes3 not available ({exc})")
         return
 
     port = _free_udp_port()
@@ -667,7 +674,7 @@ def test_rpm_encoding():
         from bacpypes3.basetypes import PropertyReference
         from bacpypes3.primitivedata import ObjectIdentifier
     except Exception as exc:  # pragma: no cover
-        print(f"  SKIP  bacpypes3 not available ({exc})")
+        testenv.skip(f"bacpypes3 not available ({exc})")
         return
 
     spec = ReadAccessSpecification(
@@ -1080,8 +1087,13 @@ def test_discovery_speed_and_completeness():
             if not self.mute:
                 return super()._handle_rpm(apdu, addr, route)
 
-    def fleet(base, count, first, **kw):
-        sims = [OneDevice(base + i, first + i, **kw) for i in range(count)]
+    def fleet(count, first, **kw):
+        # Each simulator binds port 0, so the OS picks a unique port.  Fixed
+        # blocks (48200+) sit in the ephemeral range, where another socket
+        # took 48300 once (friendly-bohr 6741c55 moved them below 32768
+        # instead).  Probed "free" ports are not enough: simulators set
+        # SO_REUSEADDR, so two handed the same port would share it.
+        sims = [OneDevice(0, first + i, **kw) for i in range(count)]
         for sim in sims:
             sim.start()
         return sims
@@ -1099,8 +1111,8 @@ def test_discovery_speed_and_completeness():
 
     old_demo = S.ip_client.demo_target
     S.ip_client.demo_target = False
-    muted = fleet(48200, 40, 300000, mute=True)
-    healthy = fleet(48260, 5, 310000)
+    muted = fleet(40, 300000, mute=True)
+    healthy = fleet(5, 310000)
     time.sleep(0.4)
     try:
         # 40 controllers that answer Who-Is but ignore reads used to deadlock
@@ -1137,8 +1149,8 @@ def test_discovery_speed_and_completeness():
         for sim in muted + healthy:
             sim.stop()
 
-    fast = fleet(48300, 10, 320000)
-    late = fleet(48320, 10, 330000, latency=1.2)
+    fast = fleet(10, 320000)
+    late = fleet(10, 330000, latency=1.2)
     time.sleep(0.4)
     targets = [("127.0.0.1", s.port) for s in fast + late]
     try:
@@ -1154,8 +1166,8 @@ def test_discovery_speed_and_completeness():
         for sim in fast + late:
             sim.stop()
 
-    slow = fleet(48340, 10, 340000, latency=2.0)
-    spread = fleet(48360, 10, 350000, latency=0.3)
+    slow = fleet(10, 340000, latency=2.0)
+    spread = fleet(10, 350000, latency=0.3)
     time.sleep(0.4)
     try:
         # Repeat I-Ams from the retry bursts must not keep resetting the quiet
@@ -1179,18 +1191,25 @@ def test_discovery_speed_and_completeness():
         S.ip_client.demo_target = old_demo
 
     # The I-Am storm of a large site overflows a default receive buffer.
+    # Linux clamps the request to net.core.rmem_max and reports twice the
+    # clamped value.  Where the OS caps it below 1 MiB (208 KiB on a stock
+    # Ubuntu runner) an enlarged buffer therefore reads back as twice the
+    # cap, and one left alone as the default (rmem_default, at most the
+    # cap), so the check still tells them apart instead of being skipped.
     recv = next((e for e in S.ip_client.socks if e.get("role") == "recv"), None)
-    cap = None
-    try:
-        with open("/proc/sys/net/core/rmem_max") as fh:
-            cap = int(fh.read().strip())
-    except (OSError, ValueError):
-        pass
-    if recv is None or (cap is not None and cap < 1024 * 1024):
-        print("  SKIP  receive buffer check (OS caps it below 1 MiB)")
-    else:
+    check("the client has an I-Am receive socket", recv is not None,
+          [e.get("role") for e in S.ip_client.socks])
+    if recv is not None:
+        cap = None
+        try:
+            with open("/proc/sys/net/core/rmem_max") as fh:
+                cap = int(fh.read().strip())
+        except (OSError, ValueError):
+            pass
+        want = 1024 * 1024 if cap is None else min(1024 * 1024, 2 * cap)
         size = recv["sock"].getsockopt(_socket.SOL_SOCKET, _socket.SO_RCVBUF)
-        check("the I-Am receive buffer is enlarged", size >= 1024 * 1024, size)
+        check("the I-Am receive buffer is enlarged", size >= want,
+              f"{size} (want >= {want}; rmem_max {cap})")
 
 
 def main():

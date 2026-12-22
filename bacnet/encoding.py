@@ -1,6 +1,6 @@
 """Minimal BACnet application/context tag encoder + decoder.
 
-Implements just enough of ASHRAE 135 clause 20 to build Who-Is / I-Am,
+Implements just enough of ASHRAE 135 clause 20 to build Who-Is / I-Am,  [clause not verified]
 ReadProperty and WriteProperty requests and to decode the replies.  No
 external dependencies.
 
@@ -14,15 +14,16 @@ Two rules matter and are easy to get wrong:
   caller that does ``data[offset]`` and then ``offset += length`` is only
   correct when ``length == 1``.
 * An *application-tagged* BOOLEAN has no contents octet at all: the value is
-  the tag's length/value/type field (clause 20.2.3), so TRUE is ``0x11`` and
+  the tag's length/value/type field (clause 20.2.3), so TRUE is ``0x11`` and  [clause not verified]
   FALSE is ``0x10``.  ``read_tag`` therefore reports a length of 0 for it and
   ``decode_app`` takes the value from the tag octet.  Reading the next octet
   as the value turned every FALSE into TRUE and shifted the rest of the list.
 * Tag numbers above 14 are carried in an extra octet after the initial one
-  (clause 20.2.1.2); constructed values such as BACnetPropertyStates use them.
+  (clause 20.2.1.2); constructed values such as BACnetPropertyStates use them.  [clause not verified]
 """
 from __future__ import annotations
 
+import re
 import struct
 
 # ---------------------------------------------------------------------------
@@ -64,7 +65,7 @@ def _initial(tag: int, context: bool, lvt: int) -> bytes:
 
 
 def tag_header(tag: int, context: bool, length: int) -> bytes:
-    """Encode a tag header for *length* octets of content (clause 20.2.1)."""
+    """Encode a tag header for *length* octets of content (clause 20.2.1).  [clause not verified]"""
     if length <= 4:
         return _initial(tag, context, length)
     if length <= 253:
@@ -75,7 +76,7 @@ def tag_header(tag: int, context: bool, length: int) -> bytes:
 
 
 def _min_unsigned(value: int) -> bytes:
-    """Minimum-octet big-endian unsigned (clause 20.2.4); never masked."""
+    """Minimum-octet big-endian unsigned (clause 20.2.4); never masked.  [clause not verified]"""
     value = int(value)
     if value < 0:
         raise ValueError("unsigned value cannot be negative")
@@ -90,7 +91,7 @@ def enc_null() -> bytes:
 
 def enc_bool(value: bool) -> bytes:
     """Application-tagged BOOLEAN: the value is the LVT field, no contents
-    octet (clause 20.2.3).  TRUE is ``0x11``, FALSE is ``0x10``."""
+    octet (clause 20.2.3).  TRUE is ``0x11``, FALSE is ``0x10``.  [clause not verified]"""
     return _initial(BOOLEAN, False, 1 if value else 0)
 
 
@@ -105,7 +106,7 @@ def enc_unsigned(value: int) -> bytes:
 
 
 def _min_signed(value: int) -> bytes:
-    """Minimum-octet two's-complement (clause 20.2.5)."""
+    """Minimum-octet two's-complement (clause 20.2.5).  [clause not verified]"""
     value = int(value)
     for size in range(1, 9):
         try:
@@ -247,14 +248,113 @@ def read_tag(data: bytes, offset: int):
     return tag, context, length, offset
 
 
+# Character sets of a CharacterString's first octet.  Numbers as in
+# bacnet-stack (BACNET_CHARACTER_STRING_ENCODING), bacpypes3 and Wireshark's
+# bacapp dissector; 135 clause not verified here.
+CHARSET_UTF8 = 0          # ISO 10646 UTF-8 (formerly ANSI X3.4)
+CHARSET_DBCS = 1          # IBM/Microsoft DBCS: 2-octet code page, then text
+CHARSET_JIS = 2           # JIS X 0208
+CHARSET_UCS4 = 3          # ISO 10646 UCS-4, big-endian
+CHARSET_UCS2 = 4          # ISO 10646 UCS-2, big-endian
+CHARSET_ISO8859_1 = 5     # ISO 8859-1
+
+CHARSET_NAMES = {
+    CHARSET_UTF8: "UTF-8", CHARSET_DBCS: "IBM/Microsoft DBCS",
+    CHARSET_JIS: "JIS X 0208", CHARSET_UCS4: "UCS-4", CHARSET_UCS2: "UCS-2",
+    CHARSET_ISO8859_1: "ISO 8859-1",
+}
+
+
+def _dbcs_text(body: bytes) -> str:
+    if len(body) < 2:
+        return body.decode("ascii", "replace") if body else ""
+    page = int.from_bytes(body[:2], "big")
+    text = body[2:]
+    try:
+        return text.decode(f"cp{page}")
+    except (LookupError, UnicodeDecodeError):
+        pass
+    # An unknown or mis-declared code page: keep the ASCII, mark the rest.
+    # Guessing another code page would show a wrong name that looks right.
+    return text.decode("ascii", "replace")
+
+
+def _jis_text(body: bytes) -> str:
+    if b"\x1b" in body:                      # ISO-2022-JP escape sequences
+        try:
+            return body.decode("iso2022_jp")
+        except UnicodeDecodeError:
+            pass
+    if body and all(0x21 <= b <= 0x7E for b in body) and len(body) % 2 == 0:
+        # Raw JIS X 0208 row/cell pairs: EUC-JP is the same pairs with the
+        # high bit set.
+        try:
+            return bytes(b | 0x80 for b in body).decode("euc_jp")
+        except UnicodeDecodeError:
+            pass
+    for codec in ("euc_jp", "cp932"):        # 8-bit forms seen in the field
+        try:
+            return body.decode(codec)
+        except UnicodeDecodeError:
+            continue
+    return body.decode("ascii", "replace")
+
+
+def decode_character_string(raw: bytes) -> str:
+    """Decode a CharacterString's contents (character-set octet first).
+
+    Never raises: an unknown set, a short UCS-2 or UCS-4 string or an invalid
+    code point decodes with U+FFFD in place of what could not be read, so a
+    name the console cannot read is visibly marked rather than guessed."""
+    if not raw:
+        return ""
+    charset, body = raw[0], bytes(raw[1:])
+    if charset == CHARSET_UCS2:
+        return body.decode("utf_16_be", "replace")
+    if charset == CHARSET_UCS4:
+        return body.decode("utf_32_be", "replace")
+    if charset == CHARSET_ISO8859_1:
+        return body.decode("latin-1")
+    if charset == CHARSET_DBCS:
+        return _dbcs_text(body)
+    if charset == CHARSET_JIS:
+        return _jis_text(body)
+    # UTF-8, and any set this console does not know.  A device that labels
+    # Windows text as UTF-8 is common; Latin-1 shows its accents (bacpypes3
+    # does the same).
+    try:
+        return body.decode("utf-8")
+    except UnicodeDecodeError:
+        if charset == CHARSET_UTF8:
+            return body.decode("latin-1")
+        return body.decode("utf-8", "replace")
+
+
+# Application types whose contents are always this many octets (135 clause
+# 20.2: REAL 4, Double 8, Date 4, Time 4, BACnetObjectIdentifier 4 -- the
+# widths bacpypes3 and Wireshark also enforce; sub-clause numbers not
+# verified here).
+_FIXED_WIDTH = {REAL: 4, DOUBLE: 8, DATE: 4, TIME: 4, OBJECTIDENTIFIER: 4}
+
+
 def decode_app(tag: int, data: bytes, offset: int, length: int):
     """Decode an application-tagged value, return (python_value, new_offset)."""
     if tag == NULL:
         return None, offset
     if tag == BOOLEAN:
-        # No contents octet (clause 20.2.3): the value is the LVT field of the
+        # No contents octet (clause 20.2.3): the value is the LVT field of the  [clause not verified]
         # initial octet, which for tag 1 always sits just before ``offset``.
         return bool(data[offset - 1] & 0x07), offset
+    # Every other type carries *length* contents octets.  A frame cut short
+    # must not decode as a shorter (smaller, wrong) number, and a fixed-width
+    # type whose tag gives another length is not that type: either way the
+    # read fails as malformed rather than showing a value that looks right.
+    if offset + length > len(data):
+        raise ValueError(f"application tag {tag} needs {length} octets, "
+                         f"{max(0, len(data) - offset)} left")
+    width = _FIXED_WIDTH.get(tag)
+    if width is not None and length != width:
+        raise ValueError(f"application tag {tag} must be {width} octets, not {length}")
     if tag == UNSIGNED:
         return int.from_bytes(data[offset:offset + length], "big"), offset + length
     if tag == SIGNED:
@@ -266,14 +366,10 @@ def decode_app(tag: int, data: bytes, offset: int, length: int):
     if tag == OCTETSTRING:
         return data[offset:offset + length], offset + length
     if tag == CHARACTERSTRING:
-        raw = data[offset:offset + length]
-        if not raw:
-            return "", offset + length
-        try:
-            return raw[1:].decode("utf-8"), offset + length
-        except UnicodeDecodeError:
-            return raw[1:].decode("latin-1", "replace"), offset + length
+        return decode_character_string(data[offset:offset + length]), offset + length
     if tag == BITSTRING:
+        if length == 0:                  # no unused-bits octet: not a BitString
+            raise ValueError("BitString without its unused-bits octet")
         unused = data[offset]
         nbytes = max(0, length - 1)
         value = int.from_bytes(data[offset + 1:offset + 1 + nbytes], "big")
@@ -283,7 +379,7 @@ def decode_app(tag: int, data: bytes, offset: int, length: int):
     if tag == ENUMERATED:
         return int.from_bytes(data[offset:offset + length], "big"), offset + length
     if tag == DATE:
-        # X'FF' in any octet means "unspecified" (clause 20.2.12); it is not
+        # X'FF' in any octet means "unspecified" (clause 20.2.12); it is not  [clause not verified]
         # the year 2155 or month 255.
         year, month, day, weekday = data[offset:offset + 4]
         return {"year": None if year == 0xFF else 1900 + year,
@@ -311,7 +407,7 @@ _HINT_DECODERS = {
     "enum": lambda raw: int.from_bytes(raw, "big"),
     "signed": lambda raw: int.from_bytes(raw, "big", signed=True),
     "bool": lambda raw: bool(raw[0]) if raw else False,
-    "string": lambda raw: raw[1:].decode("utf-8", "replace") if raw else "",
+    "string": lambda raw: decode_character_string(raw),
     "objid": lambda raw: {"type": int.from_bytes(raw[:4], "big") >> 22,
                           "instance": int.from_bytes(raw[:4], "big") & 0x3FFFFF},
 }
@@ -337,41 +433,64 @@ def decode_context(tag: int, data: bytes, offset: int, length: int, hint=None):
     return raw
 
 
+def _malformed_is_value_error(decode):
+    """Backstop: a malformed value raises ValueError, never IndexError or
+    struct.error (see bacnet.client for the same wrapper on the parsers)."""
+    import functools
+
+    @functools.wraps(decode)
+    def wrapper(*args, **kwargs):
+        try:
+            return decode(*args, **kwargs)
+        except (IndexError, struct.error) as exc:
+            raise ValueError(f"malformed value: {exc}") from exc
+    return wrapper
+
+
+@_malformed_is_value_error
 def decode_property_value(data: bytes, offset: int, hint=None):
-    """Decode a property value: a single primitive or a constructed list."""
+    """Decode a property value: a single primitive or a constructed list.
+
+    A constructed value may hold constructed values (a BACnetTimeStamp's
+    ``[2] dateTime``, a BACnetARRAY of SEQUENCEs): they are decoded to any
+    depth.  A constructed value with no closing tag -- a truncated frame --
+    raises ValueError rather than coming back as a shorter list that looks
+    complete.
+    """
+    return _decode_value(data, offset, hint)[0]
+
+
+def _decode_value(data: bytes, offset: int, hint=None):
+    """Decode one value at *offset*; return ``(value, next_offset)``."""
     tag, context, length, voff = read_tag(data, offset)
 
     if context and length == 6:                       # opening tag
         items = []
         pos = voff
-        while pos < len(data):
-            t, c, l, p = read_tag(data, pos)
-            if c and l == 7:                          # closing tag
+        while True:
+            if pos >= len(data):
+                raise ValueError("constructed value has no closing tag")
+            _t, c, l, p = read_tag(data, pos)
+            if c and l == 7:                          # its closing tag
+                pos = p
                 break
-            if c and l == 6:
-                sub, pos = decode_property_value(data, pos, hint)
-                items.append(sub)
-                continue
-            if c:
-                items.append(decode_context(t, data, p, l, hint))
-                pos = p + l
-            else:
-                value, pos = decode_app(t, data, p, l)
-                items.append(value)
+            value, pos = _decode_value(data, pos, hint)
+            items.append(value)
         # A single value is wrapped in an opening/closing pair by most stacks
         # (``[3] &Type``); unwrap it so callers see a scalar, not a 1-list.
         if len(items) == 1:
-            return items[0]
-        return items
+            return items[0], pos
+        return items, pos
 
     if context and length == 7:                       # stray closing tag
-        return []
+        return [], voff
 
     if context:
-        return decode_context(tag, data, voff, length, hint)
+        if voff + length > len(data):
+            raise ValueError("context value runs past the end of the data")
+        return decode_context(tag, data, voff, length, hint), voff + length
 
-    value, _ = decode_app(tag, data, voff, length)
-    return value
+    return decode_app(tag, data, voff, length)
 
 
 def decode_write_value(data: bytes, offset: int, obj_type: int):
@@ -434,6 +553,102 @@ def decode_write_value(data: bytes, offset: int, obj_type: int):
     return _coerce(value), nxt
 
 
+BINARY_TRUE = ("1", "true", "on", "active")
+BINARY_FALSE = ("0", "false", "off", "inactive")
+REAL_MAX = 3.4028234663852886e38          # largest finite IEEE-754 single
+
+# What bacpro writes to an Integer Value (45) or Positive Integer Value (48).
+# The application encoding itself has no fixed width, but bacpypes3 0.2.0, a
+# widely used stack, encodes an Integer outside signed 32 bits wrongly (2**40
+# goes out as 0), and many controllers hold these values in 32 bits.  A wider
+# value might not be stored as sent, so it is refused before anything is
+# sent.  Reads of any width are shown as the device sends them.
+INTEGER_WRITE_RANGE = (-2 ** 31, 2 ** 31 - 1)
+UNSIGNED_WRITE_RANGE = (0, 2 ** 32 - 1)
+_WHOLE = re.compile(r"\s*([+-]?\d+)(?:\.0*)?\s*")
+
+
+def whole_number(value):
+    """*value* as an int, or None when it is not a whole number.
+
+    Exact: text is parsed as text, never through a float, so a large count
+    keeps every digit.  "5" and "5.0" are 5; "1.5", "1e3" and True are not
+    whole numbers."""
+    if isinstance(value, bool):
+        return None
+    if isinstance(value, int):
+        return value
+    if isinstance(value, float):
+        return int(value) if value.is_integer() else None
+    if isinstance(value, str):
+        match = _WHOLE.fullmatch(value)
+        return int(match.group(1)) if match else None
+    return None
+
+
+def write_value_problem(obj_type: int, value, state_text=None):
+    """Why *value* must not be written as this object's Present_Value, or None.
+
+    The encoder used to send whatever it was given: NaN or infinity to an
+    analog output, state 0 to a multi-state object, and any unrecognised text
+    ("maybe", "open") to a binary object as Inactive.  A controller may accept
+    any of those and do something nobody intended with it.  ``None`` (a
+    relinquish) is always acceptable.
+    """
+    import math
+    if value is None:
+        return None
+    if obj_type in (0, 1, 2, 24, 54, 46):             # REAL (Double for LAV)
+        if isinstance(value, bool):
+            return "analog values must be a number, not true/false"
+        try:
+            number = float(str(value).strip()) if isinstance(value, str) else float(value)
+        except (TypeError, ValueError):
+            return f"analog values must be a number, got {value!r}"
+        if not math.isfinite(number):
+            return "analog values must be a finite number (no NaN or infinity)"
+        if obj_type != 46 and abs(number) > REAL_MAX:
+            return "value is outside the range of a BACnet REAL"
+        return None
+    if obj_type in (3, 4, 5):                          # ENUMERATED 0/1
+        if isinstance(value, bool):
+            return None
+        if isinstance(value, (int, float)) and value in (0, 1):
+            return None
+        text = str(value).strip().lower()
+        if text in BINARY_TRUE or text in BINARY_FALSE:
+            return None
+        return f"binary values must be active/inactive (1/0), got {value!r}"
+    if obj_type in (13, 14, 19):                       # Unsigned state 1..N
+        if isinstance(value, bool):
+            return "multi-state values are state numbers starting at 1"
+        if isinstance(value, str) and state_text:
+            if value.strip().lower() in (s.strip().lower() for s in state_text):
+                return None
+        try:
+            number = float(str(value).strip()) if isinstance(value, str) else float(value)
+        except (TypeError, ValueError):
+            return f"multi-state values are state numbers starting at 1, got {value!r}"
+        if not math.isfinite(number) or number != int(number) or number < 1:
+            return "multi-state values are state numbers starting at 1"
+        if state_text and number > len(state_text):
+            return f"state {int(number)} is beyond the {len(state_text)} states of this point"
+        return None
+    if obj_type in (45, 48):                           # INTEGER / Unsigned
+        number = whole_number(value)
+        if number is None:
+            return f"integer values must be a whole number, got {value!r}"
+        if obj_type == 48 and number < 0:
+            return "positive integer values cannot be negative"
+        low, high = INTEGER_WRITE_RANGE if obj_type == 45 else UNSIGNED_WRITE_RANGE
+        if not low <= number <= high:
+            name = "Integer Value" if obj_type == 45 else "Positive Integer Value"
+            return (f"{name} writes are limited to {low}..{high} (32 bits): a "
+                    "controller may not hold a wider value as sent")
+        return None
+    return None
+
+
 def encode_write_value(obj_type: int, value, state_text=None) -> bytes:
     """Encode a WriteProperty ``propertyValue``.
 
@@ -442,24 +657,29 @@ def encode_write_value(obj_type: int, value, state_text=None) -> bytes:
     constructed encoding: opening tag 3, the application-tagged value, then
     closing tag 3.  Analog objects carry a REAL, binary objects an ENUMERATED
     0/1, multi-state an UNSIGNED, and ``None`` a NULL (relinquish).
+
+    A value :func:`write_value_problem` refuses raises ValueError before
+    anything is encoded, whichever data link and caller it came from.
     """
+    problem = write_value_problem(obj_type, value, state_text)
+    if problem:
+        raise ValueError(problem)
     if value is None:
         body = enc_null()
     elif obj_type in (0, 1, 2):                      # analog in/out/value
         body = enc_real(float(value))
     elif obj_type in (3, 4, 5):                      # binary in/out/value
         if isinstance(value, str):
-            lowered = value.strip().lower()
-            value = lowered in ("1", "true", "on", "yes", "active")
+            value = value.strip().lower() in BINARY_TRUE
         body = enc_enum(1 if value else 0)
     elif obj_type in (24, 54):                       # pulse converter, lighting output
         body = enc_real(float(value))
     elif obj_type == 45:                             # integer value: INTEGER
-        body = enc_signed(int(value))
+        body = enc_signed(whole_number(value))
     elif obj_type == 46:                             # large analog value: Double
         body = enc_double(float(value))
     elif obj_type == 48:                             # positive integer value
-        body = enc_unsigned(int(value))
+        body = enc_unsigned(whole_number(value))
     elif obj_type == 40:                             # characterstring value
         body = enc_string(str(value))
     elif obj_type in (13, 14, 19):                   # multi-state
@@ -467,7 +687,7 @@ def encode_write_value(obj_type: int, value, state_text=None) -> bytes:
             for index, label in enumerate(state_text, start=1):
                 if label.strip().lower() == value.strip().lower():
                     return ctx_opening(CTX_VALUE) + enc_unsigned(index) + ctx_closing(CTX_VALUE)
-        body = enc_unsigned(int(value))
+        body = enc_unsigned(int(float(value)))
     elif isinstance(value, bool):
         body = enc_enum(1 if value else 0)
     elif isinstance(value, int):

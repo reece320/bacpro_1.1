@@ -35,9 +35,10 @@ below. No point data is read until you open a controller.*
 6. [Modbus master](#6-modbus-master)
 7. [BBMD and foreign device](#7-bbmd-and-foreign-device)
 8. [The interface](#8-the-interface)
-9. [Safety](#9-safety)
-10. [Architecture](#10-architecture)
-11. [Troubleshooting](#11-troubleshooting)
+9. [The command log](#9-the-command-log)
+10. [Safety](#10-safety)
+11. [Architecture](#11-architecture)
+12. [Troubleshooting](#12-troubleshooting)
 
 ---
 
@@ -47,6 +48,7 @@ below. No point data is read until you open a controller.*
 |---|---|
 | [GITHUB.md](GITHUB.md) | Getting `bacpro.exe` from GitHub Actions, click by click |
 | [BUILD.md](BUILD.md) | Every way to build the executable |
+| [CHANGELOG.md](CHANGELOG.md) | What changed in 1.10 |
 | [docs/HISTORY.md](docs/HISTORY.md) | Release notes, 1.2 to 1.9 |
 | [TEST_PLAN.md](TEST_PLAN.md) · [TEST_REPORT.md](TEST_REPORT.md) · [DEFECTS.md](DEFECTS.md) | The December 2026 audit: cases, results and fixes |
 | [PHASE0_INVENTORY.md](PHASE0_INVENTORY.md) | Feature inventory taken for that audit |
@@ -154,6 +156,15 @@ so there are no binary assets to manage in source control.
 by heuristic scanners. Building with `--onedir` (remove `onefile` behaviour in the spec) or
 signing the binary resolves this.
 
+**Code signing:** the Windows build signs `bacpro.exe` and the installer when the
+repository has two Actions secrets: `BACPRO_SIGN_PFX_BASE64` (the certificate's `.pfx`,
+base64) and `BACPRO_SIGN_PASSWORD`. Without them it builds unsigned files and says so in a
+warning. The secrets are not given to pull-request builds. `tools/sign_windows.ps1` does the
+signing and refuses an expired or untrusted certificate, or a signature with no timestamp.
+Many certificate authorities now keep the key on a hardware token or in their cloud and do
+not issue a `.pfx`; such a certificate needs the provider's own signing step in place of the
+script. The uninstaller inside the installer is not signed.
+
 ---
 
 ## 3. Connecting to a building
@@ -166,7 +177,7 @@ signing the binary resolves this.
    network, or give it a single instance (`1001`) or an inclusive range (`1001-1050`,
    `1001..1050` or `1001:1050`). Several selectors can be mixed with commas:
    `1001, 2000-2010, 3003`. bacpro sends one Who-Is per range with the optional
-   *device-instance-range* parameters (ASHRAE 135 clause 16.10.1), so a controller
+   *device-instance-range* parameters (ASHRAE 135, clause not verified), so a controller
    answers only if its instance falls inside the window. This is the fastest way to
    find one known device on a busy network, and it also works over MS/TP, where the
    range is applied to the I-Am replies.
@@ -199,9 +210,23 @@ narrows what is already on screen: type an instance (`1001`), a range (`1001-105
 of a name (`vav`), a vendor, or an address (`192.168.1.10`). The counter switches to
 `shown/total` while a filter is active.
 
-> **UDP port:** bacpro binds to UDP **47808** (the standard BACnet port) for its client
-> socket. If another BACnet tool is already running on your laptop, close it first, or
-> expect discovery to be one-sided.
+> **UDP port:** bacpro binds to UDP **47808** (the standard BACnet port), or the port set
+> in Settings, for its client socket. If another BACnet tool is already running on your
+> laptop, close it first, or expect discovery to be one-sided. bacpro names the program
+> holding the port in the status bar and takes the port back when it is free.
+>
+> A site that runs its BACnet/IP on another port (47809 and up are common) is set under
+> **Settings → Adapters → BACnet/IP UDP port** (1024–65535). bacpro then listens on that
+> port, sends its Who-Is broadcasts to it, and uses it for any address you type without a
+> port (`10.0.0.5` means `10.0.0.5:<that port>`). An address with a port is used as typed.
+> Devices already found keep the address and port they answered from, so a write to one
+> of them goes exactly where it went before the change. A port outside the range is
+> refused and nothing in the form is saved. The demo network uses UDP 47809, so the two
+> cannot share it.
+
+Release notes for 1.2 to 1.9, which used to be here, are in
+[docs/HISTORY.md](docs/HISTORY.md). What changed in 1.10 is in
+[CHANGELOG.md](CHANGELOG.md).
 
 ### Windows Firewall
 
@@ -210,7 +235,10 @@ the machine is on a domain policy, inbound UDP 47808 is dropped silently and the
 is indistinguishable from "there are no devices" — ping still works. bacpro handles this
 at both ends: the installer adds an inbound and outbound rule for UDP 47808 on all
 profiles, and at run time `bacnet/firewall.py` checks for the rule and reports it in
-`/api/status` so the condition is visible instead of mysterious.
+`/api/status` so the condition is visible instead of mysterious. With another
+**BACnet/IP UDP port** set, the check is for that port: the installer's rule covers 47808
+only, so run bacpro once as administrator and it rewrites its own rule to cover both
+47808 and the new port, or add the port in Windows Defender Firewall.
 
 ### Servers and multi-homed hosts
 
@@ -299,7 +327,7 @@ directly.
 ### How bacpro reads a device
 
 A device load is three stages: the object list, the metadata for each object, and the
-live values. Every stage uses **ReadPropertyMultiple** (Clause 15.7) first, because one
+live values. Every stage uses **ReadPropertyMultiple** (clause not verified) first, because one
 request that carries three properties costs the same round trip as one request that
 carries one. On a 3,000-point controller that is the difference between a few hundred
 datagrams and roughly twenty thousand.
@@ -331,13 +359,18 @@ at the bottom of the drawer.
 BACnet resolves a commandable point's Present Value by scanning the 16-slot priority array
 from **priority 1 (highest)** to **16 (lowest)** and taking the first non-NULL slot. If all
 16 slots are NULL, the point falls back to its Relinquish Default. bacpro shows the whole
-array in the drawer, with the active slot highlighted.
+array in the drawer, with the active slot highlighted. Until the array has been read the
+slots show "…" (reading) or "?" (the controller did not answer, with the reason and a
+Retry), never NULL, and the write and relinquish confirmations say the array was not read:
+a higher priority may be holding the point.
 
 | Priority | Typical use |
 |---|---|
 | 1–2 | Life safety / fire override |
 | 3 | Critical interlock |
-| 4–7 | Energy / demand limiting |
+| 4–5 | Energy / demand limiting, critical equipment |
+| 6 | Minimum on/off, kept by the device itself (bacpro refuses it) |
+| 7 | Energy / demand limiting |
 | **8** | **Operator manual command (bacpro default)** |
 | 9–15 | Sequences, schedules, optimisers |
 | 16 | Lowest-priority fallback |
@@ -355,7 +388,7 @@ device stores your value in that priority slot and the point immediately reads b
 **Overridden** in the points table. The write is recorded in the **Command** log with
 timestamp, point, value, priority, and result.
 
-The drawer keeps polling the point every four seconds so the live value, status flags and
+The drawer keeps polling the point at the poll interval (4 s by default) so the live value, status flags and
 priority array stay current — but it never overwrites what you are typing. As soon as you
 edit the **Value** box it is marked as yours, a small *"Holding your entered value"* note
 appears, and only the read-only parts of the drawer refresh. That means you can take your
@@ -382,9 +415,35 @@ value** link discards your pending entry and re-syncs immediately.
 
 | Object type | Writable in bacpro |
 |---|---|
-| AO, AV, BO, BV, MSO, MSV | Yes — commandable |
+| AO, BO, MSO | Yes — commandable (always have a priority array) |
+| AV, BV, MSV with a priority array | Yes — commandable |
+| AV, BV, MSV without a priority array | Yes — **direct write** (see below) |
+| Integer Value (45), Large Analog Value (46), Positive Integer Value (48) | Yes — commandable with a priority array, **direct write** without one |
 | AI, BI, MSI | No — inputs are read-only; the device returns *write access denied* |
 | Device object | Read-only properties only |
+
+A priority array is optional on Analog, Binary and Multi-state Value objects, and on
+Integer, Large Analog and Positive Integer Value objects. Where a
+controller has none, a write ignores the priority, replaces the value outright and stays
+until someone writes another value; there is nothing to relinquish. bacpro reads the
+point's priority array once before the first write. Where there is none, the drawer
+offers a **direct write** with no priority and no Relinquish button, and the confirmation
+says the value cannot be relinquished. The API refuses such a write with HTTP 409
+(`no_priority_array: true`) until it is resent with `confirm_no_priority_array: true`,
+then sends it without a priority; it refuses a relinquish before anything is sent.
+
+**Integer, Positive Integer and Large Analog Values (1.10).** These are walked like the
+other point types and shown exactly: a Positive Integer Value of 9007199254740993 reads as
+that number, not rounded through a float. The drawer gives Integer and Positive Integer
+Values a whole-number editor and Large Analog Values a number editor, with the same
+priority, confirmation and relinquish rules as an Analog Value. A whole number is sent
+exactly as typed. bacpro refuses, before the confirmation and before anything is sent, a
+fraction for an integer, a negative number for a Positive Integer Value, and anything
+outside 32 bits (Integer Value -2147483648 to 2147483647, Positive Integer Value 0 to
+4294967295). The 32-bit limit is deliberate: bacpypes3 0.2.0, a widely used stack, encodes
+an Integer outside signed 32 bits wrongly, so a controller may not hold a wider value as
+sent. Wider values already in a controller are still read and shown. A Large Analog Value
+is written as a Double, so 0.1 arrives as the Double 0.1.
 
 bacpro surfaces the device's own error, decoded with the ASHRAE 135 enumerations — for
 example `write-access-denied (class property, code 40)`, `value-out-of-range`,
@@ -433,9 +492,16 @@ automatically; if yours has a separate RTS toggle, it must be set to auto.
 | Setting | Recommended | Notes |
 |---|---|---|
 | **COM port** | your converter | The dropdown lists every serial port the OS reports |
-| **Baud** | **38400** | Must match the trunk exactly. 9600 and 76800 also common |
-| **MAC address** | **1** | Your station address. Must be unique on the segment. Avoid 0 (often the router/BBMD) and 255 (broadcast) |
-| **Max Master** | **127** | Highest MAC in use on the segment. Lower it (e.g. 32) to speed up token rotation on small trunks |
+| **Baud** | **Auto-detect** | Listens to the trunk and picks its baud; or choose it (9600, 19200, 38400, 76800, 115200). It must match the trunk exactly |
+| **Our MAC** | **auto** | Listens to the trunk and takes the free address the masters will poll soonest; or type 0–127. Must be unique on the segment |
+| **Max Master** | **127** | Highest MAC in use on the segment. Lower it (e.g. 32) to speed up token rotation on small trunks. A value below our MAC is refused |
+| **Direction** | **Automatic** | How the converter switches between sending and receiving. Almost every converter is automatic |
+
+**Test adapter** checks the converter step by step and says which check failed and why:
+which converter it is, its driver, that the port opens, the baud rates and the receive
+latency, then what it hears on the line (valid MS/TP frames and at which speed, bytes that
+do not decode, or silence). On a live trunk it only listens. On a silent line it sends a
+few idle-line octets, which no MS/TP station takes for a frame, to check the echo.
 
 Press **Connect**. The status line shows the token state and frame counters. Then run a
 **Scan** exactly as with IP — Who-Is goes out over MS/TP and every controller answers.
@@ -472,21 +538,39 @@ both ends.
 ### What is online
 
 **Unit scan** walks a range of unit IDs (1–247). Each unit gets one pipelined burst on a
-single TCP connection — Read Device Identification (FC 43/14), holding registers, input
-registers and coils — with the replies matched back by MBAP transaction id. A unit
-therefore costs one round trip rather than four, and a unit that is not there costs one
-timeout rather than four. Results show the unit ID, its vendor, product code and revision
+single TCP connection — the probe register (holding register 0 unless you set another),
+Read Device Identification (FC 43/14), input registers and coils — with the replies
+matched back by MBAP transaction id. A unit therefore costs one round trip rather than
+four, and a unit that is not there costs one timeout rather than four. Results show the unit ID, its vendor, product code and revision
 where the slave supports FC 43/14, the round-trip time, and its status. Exception codes are
 read as meaning, not as failure: `0x0B` *gateway target failed to respond* means the unit
 is absent, `0x0A` *gateway path unavailable* is a gateway fault, and `0x06` *slave busy*
-means the unit exists and should be retried later. All 247 IDs sweep in about two seconds
-at 32-way concurrency. RTU sweeps are sequential, because the bus is.
+means the unit exists and should be retried later.
+
+A TCP sweep holds as many connections as **Settings → Network load** allows: 1 at Gentle
+(the connection bacpro already has, so no other is opened), 4 at Balanced and 8 at Fast.
+Each connection asks one unit at a time. A range that is mostly silent therefore takes
+about the probe timeout per unit, divided by the connections: with the console's 0.3 s,
+all 247 IDs take about 74 s at Gentle, 18 s at Balanced and 9 s at Fast (measured on
+loopback with three units present). A gateway that answers "absent" itself (`0x0B`) is
+much quicker. Many gateways accept only a few connections, and a site BMS may hold one of
+them. A connection the device refuses stops, and its unit is asked on the others. After a
+silent unit a connection is dropped and opened again, so that the next unit does not wait
+behind the silent one's requests; if the device refuses the new one because it has not
+freed the old one yet, the unit is asked again a quarter of a second later. Any unit still
+refused is asked once more at the end on bacpro's own connection, rather than written off
+at the first refusal. (v1.9 opened a new connection for every unit, 32 at once.) RTU
+sweeps are sequential, because the bus is. A unit that is silent is asked once more after the
+first pass, so one lost frame does not hide it; a full 247-unit sweep of a quiet line takes
+about twice as long as one pass, so narrow the range when you know it. A unit whose reply comes back garbled (bad CRC, cut short, or
+another unit's frame) is asked a second time; if it garbles again it is listed as
+**garbled**, which usually means the baud rate or parity is wrong, or the line is noisy.
 
 ### Registers
 
 The viewer reads 1–125 registers or 1–2000 coils at a time from any of the four tables.
-**Every address field in bacpro is the 0-based PDU address** (Modbus Application Protocol
-4.4): Modicon register 40001 is address 0, 40101 is address 100.
+**Every address field in bacpro is the 0-based PDU address** (Modbus Application Protocol,
+clause not verified): Modicon register 40001 is address 0, 40101 is address 100.
 
 | Table | Function | Address range |
 |---|---|---|
@@ -496,16 +580,29 @@ The viewer reads 1–125 registers or 1–2000 coils at a time from any of the f
 | Discrete inputs | 02 | 0–65535 (10001–) |
 
 Each row shows the address, the raw register word(s), hex, and a decoded value. **Format**
-changes the decoding without another read: unsigned/signed 16-bit, unsigned/signed 32-bit,
-32-bit float, hex, binary, ASCII, and both word orders for 32-bit values. 32-bit formats
-consume two registers and the second row is marked as a continuation, so a float spread
-across 40001/40002 reads as one number.
+changes the decoding without another read: unsigned/signed 16-bit, unsigned/signed/float
+32-bit and 64-bit, hex and binary. Every 32- and 64-bit type comes in all four byte orders,
+named by where the value's bytes land: ABCD (natural), CDAB (word swap), BADC (byte swap)
+and DCBA for 32-bit, and ABCDEFGH, GHEFCDAB, BADCFEHG and HGFEDCBA for 64-bit. A 32-bit
+value takes two registers and a 64-bit one four; the rows after the first are marked as a
+continuation, so a float spread across 40001/40002 reads as one number. 64-bit integers are
+sent to the server as typed, so no digits are lost.
+
+**Scale** and **Offset** add a *Scaled* column beside the decoded value: raw × scale +
+offset, worked in decimal so that 219 at scale 0.1 reads 21.9 (not 21.900000000000002).
+They apply to the number formats, not to hex or binary, and a scale of 0 is refused.
+**Bit** (16-bit formats only) adds a column with one bit of each register, 0 or 1; bit 0
+is the least significant bit. Picking a bit is read-only: bacpro does not write single
+bits of a register.
 
 ### Writing
 
 Write a single register (06), a block of registers (16), a single coil (05), or a block of
 coils (15). Values are entered in the same format as the viewer, so typing `21.5` with
-*float* selected writes the correct two words. Every write is echoed in the **Command** log
+*float* selected writes the correct two words. With a **Scale** or **Offset** the value is
+in engineering units and the register gets (value − offset) ÷ scale. For an integer format
+that must come out as a whole number: `21.95` at scale 0.1 is refused, naming the nearest
+values that can be sent (21.9 and 22.0), rather than rounded to one you did not type. Every write is echoed in the **Command** log
 with the target, address, value and result, and Modbus exceptions are surfaced in plain
 English (*illegal data value*, *server device failure*, and so on) rather than as a timeout.
 
@@ -514,9 +611,25 @@ plain message if it does not fit: unit 1–247 (unit 0, broadcast, is refused be
 device can confirm it), address 0–65535 with the whole block inside the address space,
 each value inside its data type (no wrapping: 70000 is not a u16), at most 123 registers or
 1968 coils. Every write asks for confirmation naming the target, unit, address (with its
-Modicon reference) and value; it is sent once and never retried behind your back, and the
+Modicon reference) and value, and showing the function code and the exact registers (in
+hex) or coil states that will go on the wire. If anything changes between the card and the
+send, the server refuses the write and nothing is sent. A write is sent once and never retried behind your back, and the
 slave's echo is checked against the request. Replies are matched to requests by MBAP
 transaction id, and a dropped TCP connection is reopened on the next request.
+
+**When a write fails (1.10)** the message says whether the device may have acted on it:
+
+* *Nothing was written*: the write never reached the wire (no connection, the converter
+  is missing), or the device refused it (illegal function, address or value, busy, or a
+  gateway with no path to the unit).
+* *The device may have applied it. Read the value back before writing again*: the write
+  was sent and no confirming reply came back (timeout, dropped link, an echo that does not
+  match), or the device answered with an exception that can follow an action (device
+  failure, acknowledge, gateway target did not answer). Do not simply write again: read
+  the register first.
+
+Every failed write is in the **Command** log with that outcome, as a failed BACnet write
+is; before 1.10 only successful Modbus writes were logged.
 
 ### Traffic — the raw frames
 
@@ -538,6 +651,8 @@ input registers 0–9 hold `500 + 3n`, coils alternate on/off, a float `21.5` si
 100, and a 32-bit counter `123456` at 110. Point the master at `127.0.0.1:5020` and every
 screen can be exercised — reads, formats, writes, scans — with no hardware and no risk.
 Unknown unit IDs deliberately stay silent, which is what makes the scan meaningful.
+The simulator listens on loopback (127.0.0.1) only: since 1.10 the API refuses any other
+address, so it can never appear on the site network as a device.
 
 ---
 
@@ -576,23 +691,47 @@ watch the BDT/FDT fill in and a Who-Is travel the whole foreign-device path on o
 
 bacpro uses a fixed three-pane console layout:
 
-* **Left icon rail** — Devices, Alarms, Command (audit log), Modbus, Network, Settings.
+* **Left icon rail** — BACnet discovery, Modbus master, Alarms, Command log, Network,
+  Settings.
 * **Station tree** — every discovered device, grouped by transport, with instance numbers.
-* **Alarm banner** — a red strip across the top when any point is in alarm, with a jump link.
 * **Points table** — object badge, instance, name, description, present value, units,
   sparkline trend, and status. Filter chips for All / Analog / Binary / Multistate /
-  Alarms / Overridden / Commandable, plus free-text search.
+  Alarms / Overridden / Commandable, a type list, plus free-text search. A value the last
+  poll did not read is marked as a last value, never shown as live.
 * **Device header** — object count, alarms, faults, and overridden count as stat tiles.
 * **Modbus traffic** — a hex log of every request and response, with timings.
-* **Point drawer** — full point detail, priority array, and command panel.
+* **Point drawer** — full point detail, priority array, and command panel. Until the
+  priority array has been read its slots show as unknown, never as NULL.
+* **Update by change of value (COV)** — in **Settings → Polling**, off by default. BACnet/IP
+  controllers that support it report changes of the points on screen (32 at most) within
+  about a second, and the full poll runs five times less often. Each point takes a place in
+  the controller's own subscription table, which the BMS front end also uses, so bacpro
+  gives them back when the points leave the screen or bacpro closes, and within two minutes
+  if the laptop is simply unplugged. If a controller has no room, bacpro gives back every
+  place it took and goes on polling. A change smaller than the point's COV increment, a
+  point off the screen, or a controller that has gone quiet shows at the next full poll.
+* **Saved point lists** — bacpro keeps each controller's point names on disk, so a
+  controller you have opened before shows its points at once and its values as they
+  arrive. The header says **Saved list · checking names** until every name has been read
+  again in the background; if any point has changed, bacpro corrects the list and says how
+  many. Until then a write first reads that point's name and state labels again, and stops
+  if they differ or cannot be read. A controller whose object count or database revision
+  has changed is read in full. **Refresh** looks at both again.
 * **Status bar** — transport, port, device count, poll state, last update time.
 * **Modbus view** — connection bar, unit scan, register viewer/writer, slave simulator.
 * **Network view** — transport and MS/TP statistics, plus the BBMD / foreign-device card.
-* **Settings view** — which object types are discovered, and the poll interval.
+* **Settings view** — Discovery, Network load, Polling, Writes & overrides, Display,
+  Routing & BBMD, Adapters (including the BACnet/IP UDP port), Cache & export, and which
+  object types are read. If the settings could not be saved, or the settings file could
+  not be read at start, the view says so.
 
-Values are polled every 4 seconds (configurable in Settings) and patched into the table in
-place, so the screen stays live without flicker. **Refresh** re-reads every point value for
-the open device immediately. **CSV** exports the currently filtered table.
+Values are polled every 4 seconds by default (1 to 60 s in Settings; the status bar shows
+the interval in use) and patched into the table in place, so the screen stays live without flicker. **Refresh** re-reads every point value for
+the open device immediately. **CSV** exports the currently filtered table, with each value
+as the table shows it (the Decimal places setting) and a `value_note` column that marks a
+last value: a point the last poll did not read, or every point of a device that is not
+answering. A JSON export carries the same mark as `stale` and `value_note` on each point,
+and `device_answering` for the device.
 
 **Polling never rebuilds the page.** That is a deliberate rule, applied everywhere: the
 point table updates cell by cell, the drawer updates only its read-only parts, the device
@@ -604,15 +743,40 @@ background refresh.
 
 ---
 
-## 9. Safety
+## 9. The command log
+
+The **Command log** (the rail's list icon) is the record of what bacpro changed on site.
+It lists every write and relinquish, Modbus write and connect, settings change and reset,
+cache clear, BBMD registration, MS/TP connect and adapter check, newest first. Each entry
+says when, what, on which device and point, the value and priority where there is one,
+and the outcome. A write whose reply was lost says it may have applied: check the point.
+
+* Each entry is written to `audit.jsonl` in the data folder the moment it happens, so it
+  survives closing bacpro or a crash. The data folder is `%LOCALAPPDATA%\bacpro` on
+  Windows, `~/Library/Application Support/bacpro` on macOS and `~/.local/share/bacpro`
+  on Linux. Past 5 MB the file is rotated, keeping one previous file.
+* **Export CSV** gives the whole log with the same columns. Like every bacpro export it
+  starts with a byte-order mark and cannot run spreadsheet formulas.
+* If the disk refuses an entry (full, or read-only), the write still happens and the entry
+  is kept in memory: the view says how many entries could not be saved and why, they are
+  in the export, and they are lost when bacpro stops. Export the CSV then.
+* If the console cannot fetch the log from bacpro, it says so, with a Retry. It never says
+  "No commands issued yet" unless it has just read an empty log.
+
+---
+
+## 10. Safety
 
 **Read this before pointing bacpro at a live building.**
 
 Writing to a BACnet point changes real equipment. A command to a supply fan, valve, or
 damper affects the physical plant and the people in the building.
 
-* **Use priority 8 for manual commands.** Higher priorities (1–3) are usually reserved for
-  life-safety and critical interlocks; writing there can override protective logic.
+* **Use priority 8 for manual commands.** Priorities 1 and 2 are for life safety: bacpro asks
+  a second time, naming the action, and the server refuses without that second answer.
+  Priority 6 is the device's own minimum on/off slot and is refused. Other high
+  priorities are often used by critical interlocks; writing there can override
+  protective logic.
 * **Always relinquish when you are done.** A forgotten override at priority 8 will hold a
   valve or fan at your value indefinitely, regardless of schedule.
 * **Check the point before you write it.** Writing a setpoint to a valve position, or a
@@ -622,8 +786,22 @@ damper affects the physical plant and the people in the building.
 * **Test on the demo network first.** The built-in simulator (see below) lets you exercise
   every feature with zero risk.
 
-The **Command** log records every write with a timestamp, so there is an audit trail of
-what you changed and when.
+What bacpro does on its own side:
+
+* Every write and relinquish needs a confirmation that names the controller, its address,
+  the object, the point, the value and the priority.
+* A write is sent once, on a route already proven to reach the controller, and is never
+  sent again by another route.
+* Relinquish releases the slot you choose and, with "relinquish all" on, only the lower
+  slots bacpro itself wrote this session: never another system's command at any other
+  slot. The confirmation lists the slots it leaves in place.
+* A value object without a priority array gets a direct write with its own confirmation:
+  the value replaces the current one and cannot be relinquished.
+* Modbus unit 0 (broadcast) is refused, and a failed Modbus write says whether the device
+  may have applied it.
+
+The **Command log** (section 9) records every write with a timestamp, so there is a
+record of what you changed and when.
 
 ### Demo network
 
@@ -634,11 +812,12 @@ fastest way to learn the tool, and it is what the automated tests run against.
 
 ---
 
-## 10. Architecture
+## 11. Architecture
 
 ```
 run.py                  Desktop launcher: local server + app window, single instance
 server.py               Flask API + static hosting
+cov.py                  Change-of-value subscriptions for the points on screen
 settings.py             User settings: discovered object types, poll interval
 bacpro.spec             PyInstaller build definition
 build_windows.bat       One-click Windows build
@@ -664,6 +843,7 @@ static/
   app.js                Vanilla-JS front end (no framework)
 
 tools/make_icon.py      Generates assets/icon.png + icon.ico
+tools/screenshots.py    Retakes the README screenshots on loopback (run it with no route out)
 installer/bacpro.iss    Inno Setup script (optional Windows installer)
 test_protocol.py        31 assertions: IP discover/read/write/relinquish
 test_mstp.py            24 assertions: MS/TP frame codec + loopback discover/read/write
@@ -751,21 +931,35 @@ unaffected; a web page open in the same browser cannot drive a scan or a write.
 
 | Method | Route | Purpose |
 |---|---|---|
+| GET \| POST | `/api/ping` | Heartbeat from the open console; the launcher closes bacpro once no window has called it for a while |
 | GET | `/api/status` | Transport, simulator, MS/TP link state |
 | GET | `/api/modbus/traffic` | Last transactions as raw hex (`limit` 1–200) |
 | POST | `/api/modbus/traffic/clear` | Empty the traffic buffer |
 | GET | `/api/interfaces` | Local IPv4 adapters, netmasks and directed broadcast addresses |
 | GET | `/api/discover` | Who-Is scan (`transport`, `timeout`, `targets`, `instances`, `iface`) |
 | POST | `/api/scan/start` | Two-phase scan job, JSON body (same fields); poll `/api/scan/status?id=` |
-| GET | `/api/device` | Full object inventory for one device |
-| GET | `/api/read` | Read one property |
-| GET | `/api/priority` | Read a point's 16-slot priority array |
-| POST | `/api/write` | WriteProperty with priority / relinquish |
-| GET | `/api/audit` | Command log |
-| GET | `/api/mstp/ports` | Enumerate serial ports |
-| POST | `/api/mstp/connect` | Open the RS-485 link |
+| GET | `/api/scan/status` | Progress, rows and log of a scan job (`id`) |
+| POST | `/api/scan/cancel` | Stop a scan job (`id`); rows already found are kept |
+| POST | `/api/devices/recheck` | Re-read the Device object of the listed controllers (`devices`) without a new Who-Is; reads only |
+| GET | `/api/inventory` | The saved device registry, with each device's address history |
+| GET | `/api/diagnose` | Why a device that answered Who-Is ignores reads (`address`): which routes were tried and what came back |
+| GET | `/api/device` | Full object inventory for one device. `stats.list_state` is `unchecked` while the names come from a list saved by an earlier session; `quick=1` returns such a list before its values (`stats.values_pending`) |
+| POST | `/api/read` | Read one property (`address`, `object_type`, `instance`, `property`, optional `array_index`, `device_instance`) |
+| POST | `/api/cov` | Keep the points on screen (`points`: `[[type, instance], …]`) subscribed and return what changed after `since`; `state` is `off`, `starting`, `on` or `refused` |
+| POST | `/api/point/check` | Read one point's name and state labels again and correct the saved list (nothing is written). Answers `changed`, `was` and `point` |
+| GET | `/api/priority` | Read a point's 16-slot priority array (`commandable: false`, no array, for a value object that has none) |
+| GET | `/api/binary_texts` | Active_Text / Inactive_Text of a binary object (BI, BO, BV) |
+| POST | `/api/write` | WriteProperty with priority / relinquish (409 `no_priority_array` until `confirm_no_priority_array: true` on a value object without a priority array) |
+| GET | `/api/audit` | Command log: the latest 200 entries, newest first; `unsaved` counts entries the disk refused (in memory only, with `disk_error` saying why) |
+| GET | `/api/audit/export` | The whole command log as CSV, oldest first, including entries the disk refused |
+| GET \| POST | `/api/settings` | Read or change the settings (a JSON object of keys; a bad BACnet/IP UDP port refuses the whole form). `save_error` says why the settings in use could not be written to disk (they apply until bacpro stops) |
+| POST | `/api/settings/reset` | Factory defaults for every setting |
+| POST | `/api/cache/clear` | Forget what was learned about devices (`what`: `all`, `memory`, `disk` or `learned`) |
+| GET | `/api/mstp/ports` | Enumerate serial ports, with the converter each one is (`refresh=1` re-reads USB driver problems) |
+| POST | `/api/mstp/connect` | Open the RS-485 link (`port`, `baud` or `auto`, `mac` or `auto`, `max_master`, `max_info_frames`, `direction`, `join_wait`) |
+| POST | `/api/mstp/check` | Test adapter: identify the converter, check its driver and settings, listen to the line (`port`, `baud`, `direction`, `transmit`) |
 | POST | `/api/mstp/disconnect` | Close the link |
-| GET | `/api/mstp/status` | MS/TP statistics |
+| GET | `/api/mstp/status` | MS/TP link state, stations heard and statistics |
 | POST | `/api/simulator/start` \| `/stop` | Demo network control |
 | GET | `/api/bbmd/status` | Foreign-device state + simulator BDT/FDT |
 | POST | `/api/bbmd/register` \| `/unregister` | Register as a foreign device |
@@ -774,17 +968,20 @@ unaffected; a web page open in the same browser cannot drive a scan or a write.
 | GET | `/api/modbus/ports` | Enumerate serial ports |
 | POST | `/api/modbus/connect` \| `/disconnect` | Open / close a Modbus link |
 | GET | `/api/modbus/status` | Connection + simulator state |
-| POST | `/api/modbus/scan` | Scan a range of unit IDs |
-| POST | `/api/modbus/read` | Read registers or coils |
-| POST | `/api/modbus/write` | Write registers or coils |
-| POST | `/api/modbus/sim/start` \| `/stop` \| `/status` \| `/registers` | Built-in slave simulator |
+| POST | `/api/modbus/scan` | Scan a range of unit IDs (TCP: 1, 4 or 8 connections by Network load; the answer says how many) |
+| POST | `/api/modbus/detect` | Find an RTU line's baud rate, parity and stop bits (`serial_port`); listens first and transmits only on a silent line |
+| POST | `/api/modbus/read` | Read registers or coils. Optional `format`, `scale`, `offset` (adds `scaled`) and `bit` 0–15 for 16-bit formats (adds `bits`) |
+| POST | `/api/modbus/write` | Write registers or coils. Optional `scale`/`offset` (value in engineering units, exact inverse or 400); `dry_run: true` returns the function code and registers without sending; `expect` (the registers from the dry run) makes the server refuse with 409 if what it would send differs |
+| POST | `/api/modbus/sim/start` \| `/stop` | Start (loopback only) or stop the built-in slave simulator |
+| GET | `/api/modbus/sim/status` \| `/registers` | Simulator state; its register image (`unit`, `start`, `count`) without a protocol round trip |
 
 ---
 
-## 11. Troubleshooting
+## 12. Troubleshooting
 
 **Nothing found on BACnet/IP**
-Check you are on the right VLAN and that UDP 47808 is not blocked. Try a directed target
+Check you are on the right VLAN and that UDP 47808 (or the port set in Settings) is not
+blocked. Try a directed target
 (the device's IP) instead of broadcast. Confirm the device's BACnet/IP is enabled and its
 Device Instance is non-zero.
 
@@ -799,13 +996,36 @@ status bar reads **Not answering · last values**, the controller has stopped re
 table keeps its last values, and each poll sends one cheap probe until the controller
 answers again.
 
+A point with a grey **LAST** tag beside its value (shown in italics) was not read in the last
+poll. The controller answered the rest of the poll, but this point's request was lost or not
+answered in time. The value shown is the last one read, not a live reading. The status bar
+counts these as **N points not read**, and the point's drawer says the same. The tag clears
+as soon as a poll reads the point again. In `/api/device` such a row carries `"stale": true`.
+
 **Write returns "write access denied"**
 The point is an input (AI/BI/MSI), the device is in a locked/handoff state, or your BACnet
 client is not in the device's write list. Check the object type first.
 
 **Write succeeds but the value doesn't change**
 Something at a higher priority is holding the point. Open the drawer and look at the
-priority array — a slot numbered lower than yours is winning.
+priority array — a slot numbered lower than yours is winning. After a write the result
+says which priority is in control.
+
+**The priority array shows "?"**
+The controller did not answer the Priority_Array read in time, so nobody knows which
+slots are in use: a higher priority may be holding the point. The drawer gives the reason
+and a **Retry**. A write or relinquish is still possible, and its confirmation says the
+array was not read.
+
+**"The settings could not be read" or "The command log could not be read"**
+The console could not reach bacpro's service (it stopped, or the laptop slept). The view
+says so with a **Retry**; nothing is assumed in the meantime.
+
+**"The settings file could not be read"**
+settings.json in the data folder was damaged (a crash part-way through a save, say).
+bacpro started on the defaults and kept the damaged file as `settings.json.unreadable`
+beside it. Check the settings and save them. A damaged inventory.json is kept the same way,
+as `inventory.json.unreadable`.
 
 **MS/TP: connects, then immediately drops**
 Usually a MAC conflict or a baud mismatch. Confirm no other master uses your MAC, and that
@@ -840,6 +1060,10 @@ policy said no; nothing on the client side can override that.
 ---
 
 ## License and attribution
+
+This repository has no LICENSE file: a licence has not been chosen yet. What the Windows
+build bundles, with each component's own licence, is listed in
+[docs/audit/LICENSES.md](docs/audit/LICENSES.md).
 
 bacpro is an independent implementation of the BACnet protocol as defined by ASHRAE
 Standard 135, and of the Modbus application protocol. BACnet is a registered trademark of

@@ -172,10 +172,12 @@ def test_known_vectors_decode(fmt, value, regs):
     assert mc.format_registers(regs, fmt)[0] == pytest.approx(value)
 
 
-def test_byte_order_gap_documented():
-    """MB-11 -- gap: BADC/DCBA, FLOAT64 and INT64 are not offered."""
-    for fmt in ("f32bs", "f64", "i64"):
-        assert fmt not in mc.FORMATS
+def test_byte_orders_and_64_bit_types_are_offered():
+    """MB-11 -- the gap this test used to record (BADC/DCBA, FLOAT64 and
+    INT64 not offered) is closed in v1.10; the values are checked against
+    pymodbus and hand-worked vectors in tests/test_modbus_types.py."""
+    for fmt in ("f32b", "f32r", "u32b", "i32r", "f64", "i64", "u64s", "f64r"):
+        assert fmt in mc.FORMATS
 
 
 # ---------------------------------------------------------------- exceptions
@@ -309,10 +311,18 @@ def test_rtu_crc_rejects_corrupt():
     bad[3] ^= 0x01
     with pytest.raises(mc.ModbusError):
         mc.parse_rtu(bytes(bad))
-    # end to end: the master must not return the corrupt value
-    rx, tx = bytearray(bad), bytearray()
-    master = ModbusMaster(_rtu_transport(FakeSerial(rx, tx)), unit=1, retries=0)
-    with pytest.raises(mc.ModbusError):
+    # end to end: the master must not return the corrupt value.  The reply
+    # is sent when the request is (a frame preloaded before the request was
+    # cleared with the input buffer, so this used to pass on a timeout).
+
+    class Replies(FakeSerial):
+        def write(self, data):
+            self.rx.extend(bad)
+            return len(data)
+
+    master = ModbusMaster(_rtu_transport(Replies(bytearray(), bytearray())),
+                          unit=1, retries=0)
+    with pytest.raises(mc.ModbusError, match="CRC"):
         master.read_holding_registers(0, 1)
 
 
@@ -333,20 +343,37 @@ def test_rtu_frame_gap(baud, minimum):
 
 
 def test_rtu_serial_params(monkeypatch):
-    """MB-20 -- baud, parity, stop bits reach the serial port unchanged."""
+    """MB-20 -- baud, parity, stop bits reach the serial port unchanged.
+
+    The port is configured and then opened (pyserial allows both; this order
+    lets RTS be set before open), so the double records what was set by the
+    time open() is called, whether passed to the constructor or assigned.
+    """
     import serial
     seen = {}
 
     class Dummy:
         def __init__(self, **kw):
-            seen.update(kw)
+            self.__dict__["settings"] = dict(kw)
+
+        def __setattr__(self, name, value):
+            self.settings[name] = value
+
+        def open(self):
+            seen.update(self.settings)
 
         def reset_input_buffer(self):
             pass
 
+        def close(self):
+            pass
+
     monkeypatch.setattr(serial, "Serial", Dummy)
-    RtuTransport("COMX", baudrate=19200, parity="E", stopbits=2, bytesize=8)
-    assert (seen["baudrate"], seen["parity"], seen["stopbits"]) == (19200, "E", 2)
+    t = RtuTransport("COMX", baudrate=19200, parity="E", stopbits=2, bytesize=8)
+    try:
+        assert (seen["baudrate"], seen["parity"], seen["stopbits"]) == (19200, "E", 2)
+    finally:
+        t.close()
 
 
 def test_modbus_autopoll_floor():

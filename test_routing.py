@@ -6,6 +6,9 @@ the NPCI with that device's source network and MAC.  A plain unicast back to
 the router carries no destination network, so the router drops it silently and
 the console reports a timeout.  These tests build exactly that topology and
 assert that bacpro now addresses the reply correctly.
+
+Clause numbers cited in this file have not been checked against the
+standard: clause not verified.
 """
 import testenv  # noqa: F401  (first: a private data folder for this run)
 import socket

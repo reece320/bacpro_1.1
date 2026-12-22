@@ -16,11 +16,46 @@ block_cipher = None
 
 ROOT = os.path.abspath(os.getcwd())
 
+
+def _app_version():
+    """The VERSION file: the one place the version is set (paths.app_version)."""
+    with open(os.path.join(ROOT, "VERSION"), encoding="utf-8") as handle:
+        return handle.read().strip()
+
+
+APP_VERSION = _app_version()
+
+
+def _version_resource():
+    """The Windows version resource, so Explorer (Properties > Details) and
+    the installer show the same version as the console (friendly-bohr
+    bb27292, reading VERSION instead of server.py)."""
+    try:
+        from PyInstaller.utils.win32 import versioninfo as vi
+    except Exception:  # noqa: BLE001 - only used on Windows
+        return None
+    parts = tuple(int(p) for p in (APP_VERSION.split(".") + ["0"] * 4)[:4])
+    strings = [vi.StringStruct(k, v) for k, v in (
+        ("CompanyName", "bacpro"),
+        ("FileDescription", "bacpro BACnet and Modbus commissioning console"),
+        ("FileVersion", APP_VERSION),
+        ("InternalName", "bacpro"),
+        ("OriginalFilename", "bacpro.exe"),
+        ("ProductName", "bacpro"),
+        ("ProductVersion", APP_VERSION),
+    )]
+    return vi.VSVersionInfo(
+        ffi=vi.FixedFileInfo(filevers=parts, prodvers=parts),
+        kids=[vi.StringFileInfo([vi.StringTable("040904B0", strings)]),
+              vi.VarFileInfo([vi.VarStruct("Translation", [0x0409, 1200])])])
+
 # The whole web UI is bundled next to the executable and unpacked at runtime
 # into sys._MEIPASS/static (see server._static_dir()).
 datas = [
     (os.path.join(ROOT, "static"), "static"),
     (os.path.join(ROOT, "assets"), "assets"),
+    # The single source of the version (read by paths.app_version()).
+    (os.path.join(ROOT, "VERSION"), "."),
 ]
 
 hiddenimports = [
@@ -36,6 +71,7 @@ hiddenimports = [
     "serial",
     "serial.tools",
     "serial.tools.list_ports",
+    "serial.rs485",
     "serial.urlhandler",
     "serial.urlhandler.protocol_socket",
     "flask",
@@ -96,4 +132,5 @@ exe = EXE(
     codesign_identity=None,
     entitlements_file=None,
     icon=os.path.join(ROOT, "assets", "icon.ico"),
+    version=_version_resource() if sys.platform == "win32" else None,
 )

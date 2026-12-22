@@ -6,7 +6,6 @@ import re
 import shutil
 import socket
 import subprocess
-import sys
 import tempfile
 import time
 import urllib.request
@@ -115,26 +114,18 @@ def live_app():
                        capture_output=True, timeout=20, cwd=ROOT)
     except Exception:
         _no_browser("playwright (node) not available")
-    port = _free_tcp()
+    from conftest import start_guarded_app, stop_guarded_app
     data = tempfile.mkdtemp(prefix="bacpro-e2e-")
-    env = dict(os.environ, BACPRO_DATA_DIR=data)
-    proc = subprocess.Popen([sys.executable, os.path.join(ROOT, "run.py"), "--headless",
-                             "--keep-alive", "--port", str(port)], cwd=ROOT, env=env,
-                            stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL)
-    base = f"http://127.0.0.1:{port}"
-    for _ in range(100):
-        try:
-            urllib.request.urlopen(base + "/api/status", timeout=0.5)
-            break
-        except Exception:
-            time.sleep(0.2)
+    log = os.path.join(tempfile.mkdtemp(prefix="bacpro-guard-"), "guard.log")
+    # The browser presses Scan: the app broadcasts on every adapter, so it
+    # runs with the network guard inside it (tests/guarded_run.py).
+    proc, base = start_guarded_app(data, log)
     yield base, data
-    proc.terminate()
     try:
-        proc.wait(5)
-    except subprocess.TimeoutExpired:
-        proc.kill()
-    shutil.rmtree(data, ignore_errors=True)
+        stop_guarded_app(proc, log)
+    finally:
+        shutil.rmtree(data, ignore_errors=True)
+        shutil.rmtree(os.path.dirname(log), ignore_errors=True)
 
 
 @pytest.fixture(scope="module")
@@ -146,7 +137,7 @@ def e2e_results(live_app):
                                  headers={"content-type": "application/json"})
     urllib.request.urlopen(req, timeout=5)
     out = subprocess.run(["node", os.path.join(ROOT, "tests/e2e/ui_guards.js"), base,
-                          str(mb_port)], capture_output=True, text=True, timeout=180,
+                          str(mb_port)], capture_output=True, text=True, encoding="utf-8", errors="replace", timeout=180,
                          cwd=ROOT)
     rows = [json.loads(line) for line in out.stdout.splitlines() if line.startswith("{")]
     assert rows, out.stderr[-2000:]
@@ -167,6 +158,13 @@ E2E_IDS = [
     "UI-02 form locked while confirming", "UI-05 double click opens one confirm",
     "UI-06 life-safety second step needs tick", "UI-06 life-safety cancel sends nothing",
     "UI no native dialogs",
+    "LOG export starts with a byte-order mark", "LOG export lists the BACnet write",
+    "LOG export lists the Modbus write with its unit",
+    "MB-SCALE confirm shows the register to be sent",
+    "MB-SCALE scaled write puts the raw register",
+    "MB-SCALE inexact value refused before any card",
+    "MB-SCALE read shows raw and scaled",
+    "MB-NAN float register holding NaN shows NaN",
 ]
 
 
@@ -183,7 +181,7 @@ def test_ui_e2e(e2e_results, check_id):
 def polish_results(live_app):
     base, _ = live_app
     out = subprocess.run(["node", os.path.join(ROOT, "tests/e2e/ui_polish.js"), base],
-                         capture_output=True, text=True, timeout=180, cwd=ROOT)
+                         capture_output=True, text=True, encoding="utf-8", errors="replace", timeout=180, cwd=ROOT)
     rows = [json.loads(line) for line in out.stdout.splitlines() if line.startswith("{")]
     assert rows, out.stderr[-2000:]
     return rows

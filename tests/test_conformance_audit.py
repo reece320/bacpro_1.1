@@ -6,6 +6,9 @@ interop cases run against bacpypes3, an independent BACnet stack, because the
 earlier suite only ever spoke to bacpro's own simulator -- and where both
 sides shared a mistake (application-tagged BOOLEAN, the segmented-ACK header)
 the suite agreed with itself.
+
+Clause numbers cited in this file have not been checked against the
+standard: clause not verified.
 """
 import asyncio
 import socket
@@ -14,6 +17,7 @@ import threading
 import time
 
 import pytest
+import testenv
 
 from bacnet import encoding as enc
 from bacnet import client as bc
@@ -34,7 +38,7 @@ B3_AVS = 3000
 
 @pytest.fixture(scope="module")
 def b3dev():
-    b3 = pytest.importorskip("bacpypes3")  # noqa: F841
+    b3 = testenv.pytest_importorskip("bacpypes3")  # noqa: F841
     from bacpypes3.app import Application, NormalLinkLayer_ipv4
     from bacpypes3.local.analog import AnalogValueObject
     from bacpypes3.local.binary import BinaryValueObject
@@ -461,6 +465,11 @@ def test_error_pdu_ends_the_transaction():
     time.sleep(0.2)
     try:
         addr = ("127.0.0.1", sim.port)
+        # The first request to a controller bacpro has not located is
+        # preceded by a read of its own Device object (the 1.10 identity
+        # rule).  Locate it first so only the requests under test are counted.
+        c.read_property(addr, 8, 1001, 77, device=1001)
+        sim.counts.clear()
         plan, _ = c._send_plan(addr, 1001)
         assert len(plan) >= 2, plan
         with pytest.raises(BacnetError):

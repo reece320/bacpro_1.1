@@ -1,8 +1,11 @@
 name: Tests
 
-# Runs the legacy self-checks and the pytest audit suite (BACnet, Modbus,
+# Runs every legacy self-check script and the pytest suite (BACnet, Modbus,
 # UI e2e in headless Chromium, robustness) on every pull request and on
-# pushes to main. Everything runs against loopback simulators only.
+# pushes to main.  Windows runs the same suite in build-windows.yml, then
+# builds and smoke-tests the executable and installer.  Everything runs
+# against loopback simulators; testenv's network guard drops anything else,
+# in the test process and in the app the browser tests start.
 
 on:
   pull_request:
@@ -20,11 +23,16 @@ concurrency:
 jobs:
   test:
     runs-on: ubuntu-latest
-    timeout-minutes: 20
+    timeout-minutes: 45
     env:
-      # Fail instead of skip if node/playwright is missing, so the UI
-      # write-confirmation checks cannot be silently skipped in CI.
+      # Fail instead of skip if a reference tool (node/playwright, eslint,
+      # tshark, bacpypes3, pymodbus, bacnet-stack bacserv) is missing: a skipped interop or UI
+      # safety check proves nothing.
       BACPRO_REQUIRE_E2E: "1"
+      BACPRO_REQUIRE_ORACLES: "1"
+    defaults:
+      run:
+        shell: bash
     steps:
       - uses: actions/checkout@v4
 
@@ -36,16 +44,30 @@ jobs:
       - name: Install Python dependencies
         run: |
           python -m pip install --upgrade pip
-          pip install -r requirements.txt
+          python -m pip install -r requirements.txt
 
       - uses: actions/setup-node@v4
         with:
           node-version: "20"
 
-      - name: Install Playwright + Chromium (UI e2e)
+      - name: Install test-only Node tools (Playwright + Chromium, axe-core, ESLint)
         run: |
-          npm install --no-save playwright
+          npm install --no-save playwright axe-core@4.14.1
           npx playwright install --with-deps chromium
+          npm install -g eslint@9 globals
 
-      - name: Run all tests
+      - name: Install tshark (reference decoder)
+        run: |
+          sudo apt-get update
+          sudo DEBIAN_FRONTEND=noninteractive apt-get install -y tshark
+
+      - name: Build bacnet-stack's MS/TP server (independent MS/TP stack, pinned commit)
+        run: |
+          git clone --filter=blob:none https://github.com/bacnet-stack/bacnet-stack.git "$RUNNER_TEMP/bacnet-stack"
+          git -C "$RUNNER_TEMP/bacnet-stack" checkout --detach d079897df44b75c0ebaf34a74ef4604547be3902
+          make -C "$RUNNER_TEMP/bacnet-stack" BACDL=mstp server
+          test -x "$RUNNER_TEMP/bacnet-stack/bin/bacserv"
+          echo "BACPRO_BACSERV_MSTP=$RUNNER_TEMP/bacnet-stack/bin/bacserv" >> "$GITHUB_ENV"
+
+      - name: Run every test (one command; any failure fails the job)
         run: python run_tests.py

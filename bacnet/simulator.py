@@ -63,6 +63,16 @@ from .constants import ANALOG_TYPES, VALUE_TYPES  # noqa: F401  (re-exported)
 
 
 
+def _scalar_kind(obj_type: int) -> str:
+    """The application datatype of an object's Present_Value: REAL for analog,
+    ENUMERATED for binary (BACnetBinaryPV), Unsigned for multi-state."""
+    if obj_type in (0, 1, 2):
+        return "real"
+    if obj_type in (13, 14, 19):
+        return "unsigned"
+    return "enum"
+
+
 def _point(obj_type: int, instance: int, name: str, description: str,
            pv, units: Optional[int] = None, jitter: float = 0.0,
            states: Optional[list] = None, flags: Optional[list] = None,
@@ -379,7 +389,12 @@ class BacnetSimulator:
         if self._running:
             return
         self.sock = socket.socket(socket.AF_INET, socket.SOCK_DGRAM)
-        self.sock.setsockopt(socket.SOL_SOCKET, socket.SO_REUSEADDR, 1)
+        if self.port:
+            # A fixed port keeps SO_REUSEADDR, as before.  Port 0 must not:
+            # on UDP the flag lets the OS choose a port another SO_REUSEADDR
+            # socket already holds, and each unicast then reaches only one
+            # of the two (tests/test_simulator_ports.py).
+            self.sock.setsockopt(socket.SOL_SOCKET, socket.SO_REUSEADDR, 1)
         self.sock.setsockopt(socket.SOL_SOCKET, socket.SO_BROADCAST, 1)
         self.sock.bind((self.host, self.port))
         self.port = self.sock.getsockname()[1]
@@ -424,7 +439,11 @@ class BacnetSimulator:
         """
         pending: list = []
         seq = 0
-        while self._running and self.sock:
+        # This thread's own socket.  stop() sets self.sock to None from
+        # another thread; reading self.sock between the check and the call
+        # killed the thread with an AttributeError instead of ending it.
+        sock = self.sock
+        while self._running and sock is not None and self.sock is sock:
             now = time.monotonic()
             while pending and pending[0][0] <= now:
                 _, _, data, addr = heapq.heappop(pending)
@@ -436,8 +455,8 @@ class BacnetSimulator:
             if pending:
                 wait = max(0.001, min(0.25, pending[0][0] - time.monotonic()))
             try:
-                self.sock.settimeout(wait)
-                data, addr = self.sock.recvfrom(65535)
+                sock.settimeout(wait)
+                data, addr = sock.recvfrom(65535)
             except socket.timeout:
                 continue
             except OSError:
@@ -618,7 +637,7 @@ class BacnetSimulator:
     def _handle_who_is(self, apdu: bytes, addr, route=None):
         # Optional device-instance-range: [0] low limit, [1] high limit, both
         # context-tagged UNSIGNED with the minimum number of octets (clause
-        # 16.10.1). Absent parameters mean "every device".
+        # 16.10.1, not verified). Absent parameters mean "every device".
         low = high = None
         offset = 2
         try:
@@ -641,7 +660,7 @@ class BacnetSimulator:
                 continue
             if not self._owns(device, route):
                 continue
-            # Standard I-Am (ASHRAE 135 clause 16.9.2 / 21).  I-Am-Request is a
+            # Standard I-Am (ASHRAE 135 clause 16.9.2 / 21).  I-Am-Request is a  [clause not verified]
             # SEQUENCE of untagged fields, so every one is *application*
             # tagged: ObjectIdentifier, Unsigned max-APDU in octets (1476, not
             # the 4-bit size code 5), ENUMERATED segmentation and Unsigned
@@ -691,6 +710,11 @@ class BacnetSimulator:
                              error_class=error_class, code=code)
             return
 
+        # ReadProperty-ACK: propertyValue [3] is constructed, so every value,
+        # a single REAL as much as a list, sits between opening and closing
+        # tag 3.  The simulator used to wrap only lists; bacpypes3 refused
+        # every scalar reply (invalid-tag) while bacpro's own lenient decoder
+        # accepted it, so bacpro-vs-simulator tests never noticed.
         body = self._encode_value(value, kind)
         out = (
             bytes([0x30, invoke, 0x0C])
@@ -699,7 +723,7 @@ class BacnetSimulator:
         )
         if index is not None:
             out += enc.ctx_uint(2, index)
-        out += body
+        out += enc.ctx_opening(3) + body + enc.ctx_closing(3)
         self._send(out, addr, owner)
 
     def _target_device(self, route):
@@ -724,20 +748,72 @@ class BacnetSimulator:
                     return device
         return None
 
+    def _local_devices(self) -> list:
+        """The devices a request without DNET/DADR can reach.
+
+        A router does not deliver a local request onto its downstream
+        networks, so a plain unicast never sees a routed controller's objects
+        -- only the devices at this IP itself.  (This model used to search
+        every device, so a request aimed at a routed controller without its
+        route was answered from that controller, and the danger of the real
+        thing -- the router's own device answering instead -- was invisible.)
+        """
+        return [d for d in self.devices.values() if not d.get("net")]
+
+    def _point_index(self, points: list) -> dict:
+        """(type, instance) -> point for one device's point list
+        (friendly-bohr 248c89b).
+
+        A linear scan per property made reading a 20,000-point controller
+        quadratic: the time went into the simulator, not bacpro.  Point
+        lists are only appended to or replaced whole, so the index is
+        rebuilt when the list object or its length changes.  The first of
+        two points with one identifier wins, as with the scan.
+        """
+        cache = self.__dict__.setdefault("_indexes", {})
+        entry = cache.get(id(points))
+        if entry is None or entry[1] is not points or entry[0] != len(points):
+            index = {}
+            for point in points:
+                index.setdefault((point["type"], point["instance"]), point)
+            entry = cache[id(points)] = (len(points), points, index)
+        return entry[2]
+
+    def _find_point(self, devices, obj_type: int, obj_instance: int):
+        """(point, device) for the first device holding the object, else (None, None)."""
+        for candidate_device in devices:
+            point = self._point_index(candidate_device["points"]).get((obj_type, obj_instance))
+            if point is not None:
+                return point, candidate_device
+        return None, None
+
+    def _object_list(self, device: dict) -> list:
+        """The Device's Object_List, built once per point list: reading a
+        20,000-entry list element by element rebuilt it 20,000 times."""
+        points = device["points"]
+        inst = device["instance"]
+        cache = self.__dict__.setdefault("_object_lists", {})
+        entry = cache.get((id(points), inst))
+        if entry is None or entry[1] is not points or entry[0] != len(points):
+            items = [(8, inst)] + [(p["type"], p["instance"]) for p in points]
+            entry = cache[(id(points), inst)] = (len(points), points, items)
+        return entry[2]
+
     def _lookup(self, obj_type: int, obj_instance: int, prop_id: int, index,
                 device=None):
         """Resolve one property to ``(value, kind)``; ``(None, None)`` if unknown."""
         if obj_type != 8:
-            candidates = ([device] if device is not None else list(self.devices.values()))
-            for candidate_device in candidates:
-                for candidate in candidate_device["points"]:
-                    if candidate["type"] == obj_type and candidate["instance"] == obj_instance:
-                        return self._point_property(candidate, prop_id, index)
+            candidates = ([device] if device is not None else self._local_devices())
+            point, _ = self._find_point(candidates, obj_type, obj_instance)
+            if point is not None:
+                return self._point_property(point, prop_id, index)
             return None, None
         if device is not None:
             found = device if device["instance"] == obj_instance else None
         else:
             found = self.devices.get(obj_instance)
+            if found is not None and found.get("net"):
+                found = None
         if found is None:
             return None, None
         return self._device_property(found, prop_id, index)
@@ -746,13 +822,12 @@ class BacnetSimulator:
         if obj_type == 8:
             if device is not None:
                 return device["instance"] == obj_instance
-            return obj_instance in self.devices
-        candidates = [device] if device is not None else list(self.devices.values())
-        return any(p["type"] == obj_type and p["instance"] == obj_instance
-                   for d in candidates for p in d["points"])
+            return any(d["instance"] == obj_instance for d in self._local_devices())
+        candidates = [device] if device is not None else self._local_devices()
+        return self._find_point(candidates, obj_type, obj_instance)[0] is not None
 
     def _missing(self, obj_type: int, obj_instance: int, device=None) -> tuple:
-        """(error-class, error-code) for a failed lookup, per 135 15.5.1.3.1:
+        """(error-class, error-code) for a failed lookup, per 135 15.5.1.3.1 (clause not verified):
         object/unknown-object when the object is absent, else
         property/unknown-property."""
         if self._object_exists(obj_type, obj_instance, device):
@@ -807,6 +882,18 @@ class BacnetSimulator:
             # A routed request that names no reachable device is dropped, just
             # as a real router would.  A local request is unscoped (owner None).
             return
+        if getattr(self, "drop_rpm", False):
+            # Some devices (Carel pCOWeb) neither answer nor reject RPM.
+            return
+        if getattr(self, "rpm_error_if_missing", False):
+            # A device may answer a whole RPM with an Error-PDU when an object
+            # in it does not exist, instead of an access error for that object
+            # inside the ACK.  (Off by default; tests turn it on.)
+            for otype, oinst, _props in specs:
+                if not self._object_exists(otype, oinst, owner):
+                    self._send_error(invoke, otype, oinst, 0, addr,
+                                     error_class=1, code=31, service=0x0E)  # object, unknown-object
+                    return
         if self.refuse_rpm:
             self._send_reject(invoke, 0x0E, addr, reason=9,   # unrecognized-service
                               device=owner)
@@ -886,9 +973,9 @@ class BacnetSimulator:
         if prop == P_SEGMENTATION:
             return 3, "enum"
         if prop == P_DATABASE_REVISION:
-            return 1, "unsigned"
+            return device.get("database_revision", 1), "unsigned"
         if prop == P_OBJECT_LIST:
-            items = [(8, inst)] + [(p["type"], p["instance"]) for p in device["points"]]
+            items = self._object_list(device)
             if index is None:
                 if self.refuse_whole_array:
                     return None, None
@@ -938,7 +1025,7 @@ class BacnetSimulator:
             if active is not None:
                 if obj_type in (0, 1, 2):
                     return round(float(active), 2), "real"
-                return int(active), "enum"
+                return int(active), _scalar_kind(obj_type)
             if obj_type in (0, 1, 2):
                 base = float(point["pv"])
                 jitter = float(point["jitter"])
@@ -947,17 +1034,15 @@ class BacnetSimulator:
                 if point.get("units") == 98:  # percent: keep within 0-100
                     value = max(0.0, min(100.0, value))
                 return round(value, 2), "real"
-            if obj_type == 19:
-                return int(point["pv"]), "unsigned"
-            return int(point["pv"]), "enum"
+            return int(point["pv"]), _scalar_kind(obj_type)
         if prop == P_PRIORITY_ARRAY and obj_type in COMMANDABLE:
             prio = point.get("prio") or [None] * 16
             if index is None:
-                return list(prio), "prio_list"
+                return list(prio), "prio_list:" + _scalar_kind(obj_type)
             if index == 0:
                 return len(prio), "unsigned"
             if 1 <= index <= len(prio):
-                return prio[index - 1], "prio_value"
+                return prio[index - 1], "prio_value:" + _scalar_kind(obj_type)
             return None, None
         if prop in (P_ACTIVE_TEXT, P_INACTIVE_TEXT) and point.get("texts"):
             return point["texts"][0 if prop == P_ACTIVE_TEXT else 1], "string"
@@ -976,6 +1061,8 @@ class BacnetSimulator:
     # ------------------------------------------------------------------
     @staticmethod
     def _encode_value(value, kind: str) -> bytes:
+        """The bare application-tagged value(s).  The caller wraps them:
+        [3] in a ReadProperty-ACK, [4] in a ReadPropertyMultiple-ACK result."""
         if kind == "string":
             return enc.enc_string(value)
         if kind == "real":
@@ -991,27 +1078,19 @@ class BacnetSimulator:
         if kind == "bits":
             return enc.enc_bitstring(value)
         if kind == "objid_list":
-            out = b"\x3e"  # opening tag 3
-            for item in value:
-                out += enc.enc_objid(item[0], item[1])
-            return out + b"\x3f"
-        if kind == "prio_list":
-            out = b"\x3e"
-            for item in value:
-                if item is None:
-                    out += enc.enc_null()
-                else:
-                    out += enc.enc_real(float(item)) if isinstance(item, float) else enc.enc_unsigned(int(item))
-            return out + b"\x3f"
-        if kind == "prio_value":
+            return b"".join(enc.enc_objid(item[0], item[1]) for item in value)
+        if kind.startswith("prio_list:"):
+            # Each slot in the datatype of the object's Present_Value.
+            scalar = kind.split(":", 1)[1]
+            return b"".join(enc.enc_null() if item is None
+                            else BacnetSimulator._encode_value(item, scalar)
+                            for item in value)
+        if kind.startswith("prio_value:"):
             if value is None:
                 return enc.enc_null()
-            return enc.enc_real(float(value)) if isinstance(value, float) else enc.enc_unsigned(int(value))
+            return BacnetSimulator._encode_value(value, kind.split(":", 1)[1])
         if kind == "string_list":
-            out = b"\x3e"
-            for item in value:
-                out += enc.enc_string(item)
-            return out + b"\x3f"
+            return b"".join(enc.enc_string(item) for item in value)
         return enc.enc_null()
 
     def _send(self, apdu: bytes, addr, device=None):
@@ -1040,7 +1119,7 @@ class BacnetSimulator:
 
     def _send_reject(self, invoke: int, service: int, addr, reason: int = 0,
                      device=None):
-        """Reject-PDU (clause 20.1.5): pdu type 6, original invoke id, reason.
+        """Reject-PDU (clause 20.1.5): pdu type 6, original invoke id, reason.  [clause not verified]
 
         There is no service octet in a Reject (``service`` is accepted only so
         existing callers keep working).  A routed device's reply carries its
@@ -1051,7 +1130,7 @@ class BacnetSimulator:
     def _send_error(self, invoke: int, obj_type: int, obj_instance: int,
                     prop: int, addr, error_class: int = 2, code: int = 32,
                     service: int = 0x0C):
-        # 135 20.1.7 / 21: an Error-PDU for ReadProperty or WriteProperty
+        # 135 20.1.7 / 21 (clauses not verified): an Error-PDU for ReadProperty or WriteProperty
         # carries just BACnet-Error -- error-class and error-code, both
         # application-tagged ENUMERATED.
         apdu = (
@@ -1096,19 +1175,9 @@ class BacnetSimulator:
         device = self._target_device(route)
         if device is None and not self._routed(route):
             # Local write: the object identifier selects the device.
-            for candidate_device in self.devices.values():
-                for candidate in candidate_device["points"]:
-                    if (candidate["type"] == obj_type
-                            and candidate["instance"] == obj_instance):
-                        point, device = candidate, candidate_device
-                        break
-                if point is not None:
-                    break
+            point, device = self._find_point(self._local_devices(), obj_type, obj_instance)
         elif device is not None:
-            for candidate in device["points"]:
-                if candidate["type"] == obj_type and candidate["instance"] == obj_instance:
-                    point = candidate
-                    break
+            point, _ = self._find_point([device], obj_type, obj_instance)
 
         if point is None or device is None:
             # object / unknown-object
@@ -1132,7 +1201,8 @@ class BacnetSimulator:
 
         if (value is not None and obj_type in (13, 14, 19) and point.get("states")
                 and not 1 <= int(value) <= len(point["states"])):
-            # Multi-state values are 1..Number_Of_States (135 12.18-12.20).
+            # Multi-state values are 1..Number_Of_States (135 12.18-12.20, clauses not
+            # verified).
             self._send_error(invoke, obj_type, obj_instance, prop_id, addr,
                              error_class=2, code=37, service=0x0F)
             self._log_write(device, point, value, priority, "denied")

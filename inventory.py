@@ -19,6 +19,7 @@ site.  Writes are throttled and atomic; nothing here holds a lock across I/O.
 from __future__ import annotations
 
 import json
+import logging
 import os
 import threading
 import time
@@ -36,7 +37,16 @@ class RttModel:
     Until there are three samples it returns a conservative 1.5 s: guessing low
     on an unknown device produces false negatives, which are far worse than a
     slow first read.
+
+    Each timed-out request doubles the timeout (``missed``), up to that same
+    1.5 s or the learned value if it is higher, until a reply is timed again.
+    A controller trained down to the floor that then slowed down (a busy
+    controller, a congested VPN) otherwise never got a wait as long as its
+    reply: nothing was ever heard from it, and every poll showed it as not
+    answering while it answered every request.
     """
+
+    UNKNOWN = 1.5
 
     def __init__(self, floor: float = 0.25, ceiling: float = 5.0, factor: float = 3.0):
         self.samples: deque = deque(maxlen=20)
@@ -44,12 +54,18 @@ class RttModel:
         self.ceiling = ceiling
         self.factor = factor
         self.last = None
+        self.backoff = 1.0
 
     def record(self, seconds: float) -> None:
         if seconds is None or seconds < 0:
             return
         self.samples.append(float(seconds))
         self.last = float(seconds)
+        self.backoff = 1.0
+
+    def missed(self) -> None:
+        """A request to this device timed out (see the class note)."""
+        self.backoff = min(self.backoff * 2.0, 64.0)
 
     def p95(self) -> Optional[float]:
         if not self.samples:
@@ -60,13 +76,17 @@ class RttModel:
 
     def timeout(self) -> float:
         if len(self.samples) < 3:
-            return 1.5
-        return min(self.ceiling, max(self.floor, self.p95() * self.factor))
+            return self.UNKNOWN
+        base = min(self.ceiling, max(self.floor, self.p95() * self.factor))
+        if self.backoff > 1.0:
+            return min(max(base, self.UNKNOWN), base * self.backoff)
+        return base
 
     def as_dict(self) -> dict:
         return {
             "samples": [round(value, 4) for value in self.samples],
             "timeout": round(self.timeout(), 3),
+            "backoff": self.backoff,
             "p95": round(self.p95(), 4) if self.samples else None,
         }
 
@@ -86,6 +106,15 @@ def rtt(key: str) -> RttModel:
 
 def record_rtt(key: str, seconds: float) -> None:
     rtt(key).record(seconds)
+
+
+def note_timeout(key: str) -> None:
+    """A request to *key* timed out: back its timeout off (RttModel.missed).
+    A device with no model yet already gets the conservative default."""
+    with _RTT_GUARD:
+        model = _RTT.get(key)
+    if model is not None:
+        model.missed()
 
 
 def timeout_for(key: str, fallback: float = 1.5) -> float:
@@ -154,6 +183,7 @@ def breaker_reset(key: str) -> None:
 # ---------------------------------------------------------------------------
 IDENTITY: dict[int, dict] = {}
 _ID_GUARD = threading.Lock()
+_SAVE_LOCK = threading.Lock()      # one writer of the inventory file at a time
 _STORE_PATH: Optional[str] = None
 _DIRTY = False
 _LAST_SAVE = 0.0
@@ -274,10 +304,21 @@ def load() -> None:
     try:
         with open(_STORE_PATH, "r", encoding="utf-8") as handle:
             payload = json.load(handle)
-    except Exception:  # noqa: BLE001 - a corrupt cache must never stop startup
-        return
-    devices = payload.get("devices") if isinstance(payload, dict) else None
-    if not isinstance(devices, list):
+        devices = payload.get("devices", []) if isinstance(payload, dict) else None
+        if not isinstance(devices, list):
+            raise ValueError("it is not an inventory (no list of devices)")
+    except Exception as exc:  # noqa: BLE001 - a corrupt cache must never stop startup
+        # Keep it aside: the next save would otherwise write over every
+        # device's learned addresses and routes without a trace.
+        kept = _STORE_PATH + ".unreadable"
+        try:
+            os.replace(_STORE_PATH, kept)
+            where = f"kept as {os.path.basename(kept)}"
+        except OSError as move_exc:
+            where = f"and could not be moved aside ({move_exc})"
+        logging.getLogger(__name__).warning(
+            "%s could not be read (%s); starting with no saved devices, %s",
+            _STORE_PATH, exc, where)
         return
     with _ID_GUARD:
         for record in devices:
@@ -298,19 +339,30 @@ def save(force: bool = False) -> None:
     now = time.time()
     if not force and (not _DIRTY or now - _LAST_SAVE < SAVE_INTERVAL):
         return
-    with _ID_GUARD:
-        if not _DIRTY and not force:
-            return
-        payload = {"version": 1, "saved_at": now,
-                   "devices": [json.loads(json.dumps(record))
-                               for record in IDENTITY.values()]}
-        _DIRTY = False
-        _LAST_SAVE = now
-    tmp = _STORE_PATH + ".tmp"
-    try:
-        os.makedirs(os.path.dirname(_STORE_PATH), exist_ok=True)
-        with open(tmp, "w", encoding="utf-8") as handle:
-            json.dump(payload, handle, indent=1)
-        os.replace(tmp, _STORE_PATH)
-    except Exception:  # noqa: BLE001 - never let a disk problem break a scan
-        pass
+    # One writer at a time.  Two saves sharing the .tmp file (a scan finishing
+    # while a recheck completes) interleaved their text, and os.replace put the
+    # mix over the saved inventory (vigilant-pasteur da67320).  The snapshot is
+    # taken inside the same lock, so a later save always writes a newer
+    # snapshot: taken outside it, an older snapshot could be written last.
+    with _SAVE_LOCK:
+        with _ID_GUARD:
+            if not _DIRTY and not force:
+                return
+            payload = {"version": 1, "saved_at": now,
+                       "devices": [json.loads(json.dumps(record))
+                                   for record in IDENTITY.values()]}
+            _DIRTY = False
+            _LAST_SAVE = now
+        tmp = _STORE_PATH + ".tmp"
+        try:
+            os.makedirs(os.path.dirname(_STORE_PATH), exist_ok=True)
+            with open(tmp, "w", encoding="utf-8") as handle:
+                json.dump(payload, handle, indent=1)
+            os.replace(tmp, _STORE_PATH)
+        except Exception as exc:  # noqa: BLE001 - never let a disk problem break a scan
+            # Not saved: keep the changes marked so the next save writes them,
+            # and say why in the log: a read-only or full data folder is
+            # otherwise invisible (friendly-bohr bb27292).
+            with _ID_GUARD:
+                _DIRTY = True
+            logging.getLogger(__name__).warning("could not save %s: %s", _STORE_PATH, exc)

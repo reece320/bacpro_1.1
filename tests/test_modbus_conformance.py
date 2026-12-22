@@ -153,13 +153,17 @@ def test_scan_retries_units_whose_connection_was_refused():
 
 
 def test_simulator_takes_a_burst_of_connections():
-    """listen(8) dropped SYNs during a 32-wide scan: live units read absent."""
+    """listen(8) dropped SYNs during a 32-wide scan: live units read absent.
+
+    The burst is asked for: the sweep's own width now comes from "Network
+    load" (1, 4 or 8 connections), and this test is about the simulator
+    taking 32 connections at once, which another master may still open."""
     sim = _tcp_slave(units=list(range(1, 248, 10)))
     master = ModbusMaster(TcpTransport("127.0.0.1", sim.port, timeout=0.4), unit=1,
                           retries=0)
     try:
         started = time.monotonic()
-        results = master.scan(timeout=0.4)
+        results = master.scan(timeout=0.4, workers=32)
         assert sorted(r["unit"] for r in results if r["online"]) == sorted(sim.units)
         assert time.monotonic() - started < 5
     finally:
@@ -214,15 +218,23 @@ def test_rtu_connect_through_the_api(api, monkeypatch):
     opened = []
 
     class Dummy:
+        # Configured, then opened (so RTS can be set before open): record
+        # the settings in force when open() is called.
         def __init__(self, **kw):
-            self.kw, self.closed = kw, False
+            self.__dict__.update(settings=dict(kw), kw=None, closed=False)
             opened.append(self)
+
+        def __setattr__(self, name, value):
+            self.settings[name] = value
+
+        def open(self):
+            self.__dict__["kw"] = dict(self.settings)
 
         def reset_input_buffer(self):
             pass
 
         def close(self):
-            self.closed = True
+            self.__dict__["closed"] = True
 
     monkeypatch.setattr(serial, "Serial", Dummy)
     res = api.post("/api/modbus/connect", json={
@@ -276,6 +288,28 @@ def test_device_identification_follows_more_follows():
     finally:
         master.close()
         sim.stop()
+
+
+class FirstIdReplyOnlySlave(StreamingIdSlave):
+    """Sets More Follows, then never answers the request for the rest."""
+
+    def handle_pdu(self, unit, pdu):
+        if pdu[:2] == bytes([0x2B, 0x0E]) and pdu[3] != 0:
+            time.sleep(1.0)
+            return None
+        return super().handle_pdu(unit, pdu)
+
+
+def test_a_scan_keeps_the_first_objects_when_the_rest_never_come():
+    sim = _tcp_slave(FirstIdReplyOnlySlave, units=[1])
+    master = ModbusMaster(TcpTransport("127.0.0.1", sim.port, timeout=1.0), unit=1)
+    try:
+        (result,) = master.scan(units=[1], timeout=0.3)
+    finally:
+        master.close()
+        sim.stop()
+    assert result["online"] and result["status"] == "online", result
+    assert result["identification"] == {"VendorName": "Acme", "ProductCode": "AC-9"}, result
 
 
 def test_reply_with_bad_mbap_header_drops_the_connection():

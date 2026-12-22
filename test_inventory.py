@@ -14,7 +14,6 @@ from __future__ import annotations
 
 import testenv  # noqa: F401  (first: a private data folder for this run)
 import os
-import sys
 import tempfile
 import time
 
@@ -50,7 +49,6 @@ def test_data_folder_is_private():
     import run
     import server
     import settings
-    import testenv
 
     folder = os.path.realpath(testenv.DATA_DIR)
     temp = os.path.realpath(tempfile.gettempdir())

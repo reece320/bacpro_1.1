@@ -3,7 +3,6 @@ import os
 import random
 import re
 import socket
-import struct
 import subprocess
 import sys
 import tempfile
@@ -16,6 +15,7 @@ import pytest
 from bacnet import encoding as enc
 from bacnet.client import parse_complex_ack, parse_iam, parse_rpm_ack
 from modbus import codec as mc
+import testenv  # noqa: E402  (already imported first by conftest)
 
 ROOT = os.path.dirname(os.path.dirname(os.path.abspath(__file__)))
 SEED = 1357
@@ -197,6 +197,18 @@ SECRET_RE = re.compile(r"(password|passwd|secret|api[_-]?key|token)\s*[:=]\s*['\
                        re.I)
 
 
+# Matches of SECRET_RE that are not credentials: the names of MS/TP frame
+# types and master-node states in bacnet/mstp.py ("Token", "use-token", ...).
+# Listed one by one, so any other match -- a real token anywhere -- still fails.
+NOT_SECRETS = {
+    ("mstp.py", 'TOKEN: "Token'),
+    ("mstp.py", 'TOKEN = "use-token'),
+    ("mstp.py", 'TOKEN = "done-with-token'),
+    ("mstp.py", 'TOKEN = "pass-token'),
+    ("mstp.py", 'TOKEN = "no-token'),
+}
+
+
 def test_no_hardcoded_credentials():
     """RS-07."""
     hits = []
@@ -206,7 +218,8 @@ def test_no_hardcoded_credentials():
         for name in files:
             if name.endswith((".py", ".js", ".html", ".json", ".spec", ".iss", ".yml")):
                 text = open(os.path.join(base, name), encoding="utf-8", errors="ignore").read()
-                hits += [(name, m.group(0)) for m in SECRET_RE.finditer(text)]
+                hits += [(name, m.group(0)) for m in SECRET_RE.finditer(text)
+                         if (name, m.group(0)) not in NOT_SECRETS]
     assert not hits, hits
 
 
@@ -238,9 +251,11 @@ def test_log_has_no_secrets():
     port = port_sock.getsockname()[1]
     port_sock.close()
     data = tempfile.mkdtemp(prefix="bacpro-log-")
-    env = dict(os.environ, BACPRO_DATA_DIR=data, XDG_DATA_HOME=data)
-    proc = subprocess.Popen([sys.executable, os.path.join(ROOT, "run.py"), "--headless",
-                             "--keep-alive", "--verbose", "--port", str(port)],
+    guard_log = os.path.join(tempfile.mkdtemp(prefix="bacpro-guard-"), "guard.log")
+    env = dict(os.environ, BACPRO_DATA_DIR=data, XDG_DATA_HOME=data,
+               BACPRO_GUARD_LOG=guard_log)
+    proc = subprocess.Popen([sys.executable, os.path.join(ROOT, "tests", "guarded_run.py"),
+                             "--headless", "--keep-alive", "--verbose", "--port", str(port)],
                             cwd=ROOT, env=env, stdout=subprocess.DEVNULL,
                             stderr=subprocess.DEVNULL)
     try:
@@ -258,6 +273,8 @@ def test_log_has_no_secrets():
     finally:
         proc.terminate()
         proc.wait(5)
+    assert os.path.exists(guard_log), "bacpro ran without the network guard"
+    assert not testenv.forbidden(testenv.read_guard_log(guard_log))
     logs = []
     for base_dir, _d, files in os.walk(data):
         for f in files:

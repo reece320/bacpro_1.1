@@ -1,7 +1,17 @@
 # bacpro release notes, 1.2 to 1.9
 
-These notes were in the README until December 2026. They are kept as they were
-written at the time of each release and were not checked again.
+These notes were in the README until 1.10. They are kept as they were
+written at the time of each release and were not checked again. Two
+things have changed since:
+
+* Where a note says UDP 47808, read "the BACnet/IP port set in Settings
+  (47808 unless changed)". The port can be set since 1.10.
+* Clause and annex numbers in these notes were not checked against the
+  standard; treat each as "clause not verified". The current,
+  rule-by-rule record of what was tested, and how, is
+  [CONFORMANCE.md](../CONFORMANCE.md).
+
+What changed in 1.10 is in [CHANGELOG.md](../CHANGELOG.md).
 
 ---
 
@@ -285,8 +295,8 @@ is in [DEFECTS.md](../DEFECTS.md) and [TEST_REPORT.md](../TEST_REPORT.md).
   unspecified dates are correct. Large object lists and wide reads arrive segmented instead
   of aborting. An Error reply ends the request.
 * **MS/TP works with standard devices.** The frame format matches Annex G, and the master
-  follows the clause 9 state machine: it never creates a second token, it hands the token
-  on after 300 ms, and it handles Reply Postponed. Reads, RPMs and writes from the console
+  follows the clause 9 state machine: it never creates a second token, it gives up on a missing reply
+  after about 270 ms (the limit is 255–300 ms) and passes the token on, and it handles Reply Postponed. Reads, RPMs and writes from the console
   work over MS/TP.
 * **Modbus:**
   * RTU connect and Read Device Identification work.
@@ -505,6 +515,8 @@ controller with its address or network number — plus one line of context. Open
 and the full list comes straight back. You keep a fast way to jump between controllers without
 the panel fighting the map for attention.
 
+![an undescribed analogue value shown honestly](screenshot-obscure.png)
+
 ### The discovered-devices summary, and a console that reads at a glance (1.7.0)
 
 A scan used to drop you straight into whichever controller answered first. That is the wrong
@@ -625,7 +637,7 @@ behaviour rather than decoration:
 | Routing & BBMD | BBMD address, foreign-device TTL, auto-registration, hidden networks |
 | Adapters | Preferred network card, extra directed broadcast addresses |
 | Cache & export | Cache lifetime in hours, CSV or JSON export, three cache-clearing buttons |
-| Object types | The nine point types plus the ten optional non-point types |
+| Object types | The point types (the nine standard ones, and since 1.10 Integer, Positive Integer and Large Analog Value) plus the ten optional non-point types |
 
 Every key is clamped on the server (`settings.SPEC` holds a cleaner and a default for each),
 so an old file or a hand-edited one still loads. Clearing the cache drops the in-memory
@@ -768,7 +780,9 @@ records `(device, type)` in `NO_VALUE_TYPES` and stops asking. A controller that
 with the map pays for the discovery once, not on every poll.
 
 **Settings.** A new Settings view in the rail lets the operator choose which object types
-are discovered at all. The nine point types are on by default; Calendar, File, Program,
+are discovered at all. The point types are on by default (since 1.10 that includes Integer,
+Positive Integer and Large Analog Value; a settings file still holding the old default list
+gains them, any other list is left as the operator chose it); Calendar, File, Program,
 Trend Log, Event Log, Notification Class, Event Enrollment, Schedule and Network Port are
 off. Turning a type off means the walk never asks for it, which is the single biggest lever
 on load time for a controller like this one. The choice is saved to `settings.json` in the

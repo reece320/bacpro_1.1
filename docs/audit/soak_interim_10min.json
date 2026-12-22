@@ -1,0 +1,174 @@
+{
+ "hours": 0.167,
+ "partial": true,
+ "latency_ms": 40,
+ "loss_pct": 2.0,
+ "started": "2026-12-21 10:34:03",
+ "checks": {
+  "no 5xx or failed request": {
+   "ok": true,
+   "detail": "0 errors"
+  },
+  "every large poll returned 3000 points": {
+   "ok": true,
+   "detail": "0 short polls"
+  },
+  "memory growth after the first hour < 10 % or 20 MB": {
+   "ok": true,
+   "detail": "70.9 MB at 1 h -> 70.9 MB at end (peak 70.9 MB)"
+  },
+  "threads stay within a band of 8": {
+   "ok": true,
+   "detail": "43..43"
+  },
+  "fds stay within a band of 8": {
+   "ok": true,
+   "detail": "10..10"
+  },
+  "large-poll p95 in the last hour within 50 % of the first": {
+   "ok": true,
+   "detail": "3.650 s -> 3.650 s"
+  }
+ },
+ "requests": {
+  "scan": {
+   "count": 2,
+   "status": {
+    "200": 2
+   },
+   "median_s": 0.579,
+   "p95_s": 0.586
+  },
+  "open_large": {
+   "count": 1,
+   "status": {
+    "200": 1
+   },
+   "median_s": 5.612,
+   "p95_s": 5.612
+  },
+  "modbus_connect": {
+   "count": 1,
+   "status": {
+    "200": 1
+   },
+   "median_s": 0.005,
+   "p95_s": 0.005
+  },
+  "modbus_read": {
+   "count": 300,
+   "status": {
+    "200": 300
+   },
+   "median_s": 0.044,
+   "p95_s": 0.051
+  },
+  "poll_large": {
+   "count": 193,
+   "status": {
+    "200": 193
+   },
+   "median_s": 0.917,
+   "p95_s": 3.65
+  },
+  "write": {
+   "count": 2,
+   "status": {
+    "200": 2
+   },
+   "median_s": 0.115,
+   "p95_s": 0.142
+  },
+  "poll_small": {
+   "count": 200,
+   "status": {
+    "200": 200
+   },
+   "median_s": 0.087,
+   "p95_s": 0.527
+  },
+  "relinquish": {
+   "count": 2,
+   "status": {
+    "200": 2
+   },
+   "median_s": 0.345,
+   "p95_s": 0.605
+  }
+ },
+ "samples": [
+  {
+   "t": 1797849243.8321762,
+   "rss": 51273728,
+   "threads": 43,
+   "fds": 9
+  },
+  {
+   "t": 1797849243.8350909,
+   "rss": 51273728,
+   "threads": 43,
+   "fds": 10
+  },
+  {
+   "t": 1797849303.8352811,
+   "rss": 60882944,
+   "threads": 43,
+   "fds": 10
+  },
+  {
+   "t": 1797849363.8355289,
+   "rss": 65236992,
+   "threads": 42,
+   "fds": 9
+  },
+  {
+   "t": 1797849423.8357413,
+   "rss": 65409024,
+   "threads": 42,
+   "fds": 9
+  },
+  {
+   "t": 1797849483.8361187,
+   "rss": 65519616,
+   "threads": 43,
+   "fds": 10
+  },
+  {
+   "t": 1797849543.836276,
+   "rss": 74043392,
+   "threads": 43,
+   "fds": 10
+  },
+  {
+   "t": 1797849603.8365533,
+   "rss": 74117120,
+   "threads": 42,
+   "fds": 9
+  },
+  {
+   "t": 1797849663.8367856,
+   "rss": 74215424,
+   "threads": 42,
+   "fds": 9
+  },
+  {
+   "t": 1797849723.8369033,
+   "rss": 74272768,
+   "threads": 43,
+   "fds": 10
+  },
+  {
+   "t": 1797849783.8372319,
+   "rss": 74305536,
+   "threads": 42,
+   "fds": 9
+  },
+  {
+   "t": 1797849843.8373668,
+   "rss": 74313728,
+   "threads": 43,
+   "fds": 10
+  }
+ ],
+ "ok": true
+}

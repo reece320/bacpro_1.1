@@ -1,3 +1,13 @@
+# Python
 __pycache__/
 *.py[cod]
+.pytest_cache/
+
+# Build output (build_windows.bat, build_linux.sh, PyInstaller, Inno Setup)
+.venv/
+build/
+dist/
+installer/Output/
+
+# Node tooling for the browser tests
 node_modules/

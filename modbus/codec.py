@@ -7,7 +7,9 @@ the Modbus over Serial Line Specification v1.02.
 """
 from __future__ import annotations
 
+import math
 import struct
+from decimal import Decimal, InvalidOperation, localcontext
 
 # ---------------------------------------------------------------------------
 # Function codes
@@ -46,6 +48,15 @@ EXCEPTION_CODES = {
     0x0B: "gateway target failed to respond",
 }
 
+# Exception codes that mean the device, or the gateway in front of it, did
+# not act on the request: illegal function, data address or data value,
+# device busy, gateway path unavailable.  Any other code may follow an action
+# taken: 0x04 a failure while acting, 0x05 accepted and still being carried
+# out, 0x0B a gateway passed the request on and its target did not answer,
+# and codes this table does not know.  Meanings as in the Modbus Application
+# Protocol's exception code table; clause not verified.
+NOT_ACTED_CODES = frozenset({0x01, 0x02, 0x03, 0x06, 0x0A})
+
 MAX_READ_REGISTERS = 125
 MAX_READ_BITS = 2000
 MAX_WRITE_REGISTERS = 123
@@ -58,6 +69,10 @@ class ModbusError(Exception):
     def __init__(self, message: str, exception_code: int | None = None):
         super().__init__(message)
         self.exception_code = exception_code
+
+
+class LinkLostError(ModbusError):
+    """The serial converter failed (unplugged, driver fault): not worth a retry."""
 
 
 class ModbusException(ModbusError):
@@ -332,30 +347,84 @@ def parse_device_id_response(pdu: bytes) -> dict:
 # ---------------------------------------------------------------------------
 # Register data formats
 # ---------------------------------------------------------------------------
-FORMATS = (
-    "u16", "i16", "u32", "i32", "f32", "f32s",
-    "u32s", "i32s", "hex", "bin",
-)
+# Multi-register formats are <kind><bits><order>: kind u (unsigned), i
+# (signed) or f (IEEE-754 float); bits 32 or 64; order "" for the value's
+# bytes in natural order (ABCD, ABCDEFGH), "s" for the registers in reverse
+# order (word swap: CDAB, GHEFCDAB), "b" for the bytes swapped inside each
+# register (BADC, BADCFEHG) and "r" for both (DCBA, HGFEDCBA).  The names
+# that existed before v1.10 keep their meaning.
+_KINDS = {"u": "Unsigned", "i": "Signed", "f": "Float"}
+_ORDERS = {"": ("ABCD", "ABCDEFGH"), "s": ("CDAB", "GHEFCDAB"),
+           "b": ("BADC", "BADCFEHG"), "r": ("DCBA", "HGFEDCBA")}
+_WIDE = tuple(f"{kind}{bits}{order}" for bits in (32, 64) for order in ("", "s", "b", "r")
+              for kind in ("u", "i", "f"))
+
+FORMATS = ("u16", "i16", "hex", "bin") + _WIDE
 
 FORMAT_LABELS = {
     "u16": "Unsigned 16",
     "i16": "Signed 16",
-    "u32": "Unsigned 32",
-    "i32": "Signed 32",
-    "f32": "Float 32 (ABCD)",
-    "f32s": "Float 32 (CDAB)",
-    "u32s": "Unsigned 32 (CDAB)",
-    "i32s": "Signed 32 (CDAB)",
     "hex": "Hex",
     "bin": "Binary",
 }
+for _fmt in _WIDE:
+    _bits = 32 if "32" in _fmt else 64
+    _order = _fmt[len(_fmt[0]) + 2:]
+    FORMAT_LABELS[_fmt] = (f"{_KINDS[_fmt[0]]} {_bits} "
+                           f"({_ORDERS[_order][0 if _bits == 32 else 1]})")
+# The pre-v1.10 labels, unchanged ("Unsigned 32" was always ABCD).
+FORMAT_LABELS.update({"u32": "Unsigned 32", "i32": "Signed 32"})
+
+
+def format_width(fmt: str) -> int:
+    """Registers one value of *fmt* takes: 1, 2 or 4."""
+    if fmt not in FORMATS:
+        raise ValueError(f"unknown format {fmt!r}")
+    if fmt in ("u16", "i16", "hex", "bin"):
+        return 1
+    return 2 if "32" in fmt else 4
+
+
+def _wide_spec(fmt: str):
+    """(struct code, word reverse?, byte swap?) for a multi-register format."""
+    kind, bits, order = fmt[0], (32 if "32" in fmt else 64), fmt[3:]
+    code = {("u", 32): ">I", ("i", 32): ">i", ("f", 32): ">f",
+            ("u", 64): ">Q", ("i", 64): ">q", ("f", 64): ">d"}[(kind, bits)]
+    return code, order in ("s", "r"), order in ("b", "r")
+
+
+def _swap_bytes(data: bytes) -> bytes:
+    out = bytearray(data)
+    out[0::2], out[1::2] = data[1::2], data[0::2]
+    return bytes(out)
+
+
+def _registers_to_bytes(registers, fmt: str) -> bytes:
+    """The value's bytes in natural (big-endian) order from its registers."""
+    _code, reverse, swap = _wide_spec(fmt)
+    words = list(registers)[::-1] if reverse else list(registers)
+    data = struct.pack(f">{len(words)}H", *words)
+    return _swap_bytes(data) if swap else data
+
+
+def _bytes_to_registers(data: bytes, fmt: str) -> list[int]:
+    _code, reverse, swap = _wide_spec(fmt)
+    if swap:
+        data = _swap_bytes(data)
+    words = list(struct.unpack(f">{len(data) // 2}H", data))
+    return words[::-1] if reverse else words
 
 
 def format_registers(registers, fmt: str = "u16"):
     """Render a list of 16-bit registers in *fmt*.
 
     Returns a list of values; 32-bit formats consume two registers at a time.
+    Raises ValueError for a format it does not know: a misspelt one used to
+    fall through to the signed 32-bit word-swapped branch and show a number
+    the device never held.
     """
+    if fmt not in FORMATS:
+        raise ValueError(f"unknown format {fmt!r}")
     registers = [int(r) & 0xFFFF for r in registers]
     if fmt in ("u16", "i16", "hex", "bin"):
         out = []
@@ -370,29 +439,27 @@ def format_registers(registers, fmt: str = "u16"):
                 out.append(f"{r:016b}")
         return out
 
+    width = format_width(fmt)
+    code = _wide_spec(fmt)[0]
     out = []
-    for i in range(0, len(registers) - 1, 2):
-        hi, lo = registers[i], registers[i + 1]
-        if fmt in ("f32", "u32", "i32"):
-            raw = struct.pack(">HH", hi, lo)
-        else:  # word-swapped
-            raw = struct.pack(">HH", lo, hi)
-        if fmt in ("f32", "f32s"):
-            out.append(struct.unpack(">f", raw)[0])
-        elif fmt in ("u32", "u32s"):
-            out.append(struct.unpack(">I", raw)[0])
-        else:
-            out.append(struct.unpack(">i", raw)[0])
+    for i in range(0, len(registers) - width + 1, width):
+        raw = _registers_to_bytes(registers[i:i + width], fmt)
+        out.append(struct.unpack(code, raw)[0])
     return out
 
 
 RANGES = {
     "u16": (0, 0xFFFF), "hex": (0, 0xFFFF), "bin": (0, 0xFFFF),
     "i16": (-0x8000, 0x7FFF),
-    "u32": (0, 0xFFFFFFFF), "u32s": (0, 0xFFFFFFFF),
-    "i32": (-0x80000000, 0x7FFFFFFF), "i32s": (-0x80000000, 0x7FFFFFFF),
 }
+for _fmt in _WIDE:
+    if _fmt[0] == "u":
+        RANGES[_fmt] = (0, (1 << (32 if "32" in _fmt else 64)) - 1)
+    elif _fmt[0] == "i":
+        _half = 1 << (31 if "32" in _fmt else 63)
+        RANGES[_fmt] = (-_half, _half - 1)
 F32_MAX = 3.4028234663852886e38
+F64_MAX = 1.7976931348623157e308
 
 
 def parse_value(value, fmt: str = "u16"):
@@ -406,10 +473,11 @@ def parse_value(value, fmt: str = "u16"):
         raise ValueError(f"unknown format {fmt}")
     if isinstance(value, bool):
         raise ValueError("a register value cannot be true/false")
-    if fmt in ("f32", "f32s"):
+    if fmt[0] == "f":
         number = float(value)
-        if number != number or abs(number) > F32_MAX:
-            raise ValueError(f"{value!r} does not fit a 32-bit float")
+        limit = F32_MAX if "32" in fmt else F64_MAX
+        if number != number or abs(number) > limit:
+            raise ValueError(f"{value!r} does not fit a {32 if '32' in fmt else 64}-bit float")
         return number
     if isinstance(value, str):
         text = value.strip()
@@ -429,26 +497,158 @@ def parse_value(value, fmt: str = "u16"):
     return number
 
 
-def encode_registers(value, fmt: str = "u16") -> list[int]:
+def value_text(value, fmt: str = "u16") -> str:
+    """The text the register viewer shows for one decoded value.
+
+    NaN and the infinities are named ("NaN", "+Inf", "-Inf"): they are not
+    JSON, and sent as numbers they arrived as null and showed as nothing.  A
+    32-bit float is written with the fewest digits that name it exactly, so
+    0x42F6E979 reads 123.456 rather than 123.45600128173828.
+    """
+    if isinstance(value, str):
+        return value
+    if isinstance(value, float):
+        if math.isnan(value):
+            return "NaN"
+        if math.isinf(value):
+            return "+Inf" if value > 0 else "-Inf"
+        if fmt.startswith("f32"):
+            for digits in range(1, 10):
+                text = f"{value:.{digits}g}"
+                try:
+                    same = struct.unpack(">f", struct.pack(">f", float(text)))[0] == value
+                except OverflowError:       # rounded past the largest float32
+                    continue
+                if same:
+                    return _plain(text)
+        return repr(value)
+    return str(value)
+
+
+def _plain(text: str) -> str:
+    """'1e+02' -> '100', '1.5e-05' kept: only drop an exponent that hides digits."""
+    if "e" in text:
+        number = float(text)
+        if 1e-4 <= abs(number) < 1e16:
+            return repr(number) if number != int(number) else str(int(number))
+    return text
+
+
+# ------------------------------------------------------------- scaling ----
+# Engineering value = raw x scale + offset.  Worked in decimal so that 219 at
+# scale 0.1 reads 21.9, not 21.900000000000002, and so that a write can be
+# checked for an exact inverse before anything is sent.
+
+def _decimal(value, what: str) -> Decimal:
+    if isinstance(value, bool):
+        raise ValueError(f"{what} cannot be true/false")
+    try:
+        number = Decimal(str(value).strip())
+    except (InvalidOperation, ValueError):
+        raise ValueError(f"{what} {value!r} is not a number") from None
+    if not number.is_finite():
+        raise ValueError(f"{what} {value!r} must be a finite number")
+    return number
+
+
+def check_scaling(fmt: str, scale=1, offset=0) -> tuple[Decimal, Decimal]:
+    """Return (scale, offset) as decimals, or raise ValueError.
+
+    A zero scale has no inverse, and hex and binary show the raw register, so
+    only the identity (1, 0) is accepted for them.
+    """
+    if fmt not in FORMATS:
+        raise ValueError(f"unknown format {fmt!r}")
+    s = _decimal(scale, "scale")
+    o = _decimal(offset, "offset")
+    if s == 0:
+        raise ValueError("scale cannot be zero")
+    if fmt in ("hex", "bin") and (s != 1 or o != 0):
+        raise ValueError("hex and binary show the raw register: scaling does not apply")
+    return s, o
+
+
+def is_identity(scale, offset) -> bool:
+    return Decimal(str(scale)) == 1 and Decimal(str(offset)) == 0
+
+
+def decimal_text(number: Decimal) -> str:
+    """'0.1', '-40', '10': never an exponent the operator did not type."""
+    return format(number, "f")
+
+
+def scale_value(raw, scale=1, offset=0):
+    """raw x scale + offset.
+
+    An integer stays an integer when scale and offset are whole numbers;
+    otherwise the result is the float nearest the exact decimal answer.
+    NaN and infinities pass through unchanged.
+    """
+    s = _decimal(scale, "scale")
+    o = _decimal(offset, "offset")
+    if isinstance(raw, float):
+        if not math.isfinite(raw):
+            return raw
+        exact = Decimal(repr(raw))
+    else:
+        exact = Decimal(int(raw))
+    with localcontext() as ctx:
+        ctx.prec = 60
+        result = exact * s + o
+    if not isinstance(raw, float) and s == s.to_integral_value() and o == o.to_integral_value():
+        return int(result)
+    return float(result)
+
+
+def unscale_value(value, fmt: str, scale=1, offset=0):
+    """The raw number to send so that the device reads back *value*.
+
+    For integer formats the inverse must be exact: a value between two steps
+    is refused, naming the two nearest values that can be sent, rather than
+    rounded to one the operator did not type.  The result is range-checked
+    like any other write.
+    """
+    s, o = check_scaling(fmt, scale, offset)
+    if s == 1 and o == 0:
+        return parse_value(value, fmt)
+    number = _decimal(value, "value")
+    with localcontext() as ctx:
+        ctx.prec = 60
+        raw = (number - o) / s
+        if fmt[0] == "f":
+            return parse_value(float(raw), fmt)
+        whole = raw.to_integral_value()
+        if raw != whole:
+            low = raw.to_integral_value(rounding="ROUND_FLOOR")
+            high = low + 1
+            near = sorted((low * s + o, high * s + o))
+            raise ValueError(
+                f"{value} is not a whole number of steps of {decimal_text(s)}"
+                + (f" from {decimal_text(o)}" if o else "")
+                + f": the nearest values that can be sent are {decimal_text(near[0])}"
+                f" and {decimal_text(near[1])}")
+    return parse_value(int(whole), fmt)
+
+
+def extract_bits(registers, bit) -> list[bool]:
+    """Bit *bit* of each 16-bit register; bit 0 is the least significant."""
+    if isinstance(bit, bool) or not isinstance(bit, int) or not 0 <= bit <= 15:
+        raise ValueError(f"bit must be 0-15, not {bit!r}")
+    return [bool((int(r) >> bit) & 1) for r in registers]
+
+
+def encode_registers(value, fmt: str = "u16", scale=1, offset=0) -> list[int]:
     """Turn one Python value into the 16-bit registers needed to hold it.
 
+    *value* is in engineering units when a scale or offset is given.
     Raises ValueError when the value does not fit the format.
     """
-    number = parse_value(value, fmt)
+    number = unscale_value(value, fmt, scale, offset)
     if fmt in ("u16", "hex", "bin"):
         return [number]
     if fmt == "i16":
         return [struct.unpack(">H", struct.pack(">h", number))[0]]
-    if fmt in ("f32", "f32s"):
-        raw = struct.pack(">f", number)
-    elif fmt in ("u32", "u32s"):
-        raw = struct.pack(">I", number)
-    else:
-        raw = struct.pack(">i", number)
-    hi, lo = struct.unpack(">HH", raw)
-    if fmt.endswith("s"):
-        return [lo, hi]
-    return [hi, lo]
+    return _bytes_to_registers(struct.pack(_wide_spec(fmt)[0], number), fmt)
 
 
 def registers_to_int(registers) -> int:

@@ -67,9 +67,14 @@ def test_all_nine_types():
                   isinstance(obj["present_value"], (int, float)), obj["present_value"])
         for obj_type in (3, 4, 5):
             obj = by_type[obj_type][0]
+            # On/Off, followed by the device's own text for that state when
+            # it has one ("On (Start)", Phase 5 item 7), and nothing else.
+            word = "On" if obj["present_value"] else "Off"
+            text = (obj.get("binary_text") or {}).get(
+                "active" if obj["present_value"] else "inactive")
             check(f"{server.OBJECT_SHORT[obj_type]} decodes to On/Off",
-                  obj["present_value_display"] in ("On", "Off"),
-                  obj["present_value_display"])
+                  obj["present_value_display"] == (f"{word} ({text})" if text else word),
+                  f'{obj["present_value_display"]} {obj.get("binary_text")}')
         for obj_type in (13, 14, 19):
             obj = by_type[obj_type][0]
             check(f"{server.OBJECT_SHORT[obj_type]} has state text",
@@ -496,7 +501,7 @@ def test_refresh_is_scoped_to_the_selected_type():
 
         server.read_live_batch = spy
         try:
-            data = server.load_device(addr := ("127.0.0.1", 47863), 5005,
+            data = server.load_device(("127.0.0.1", 47863), 5005,
                                       refresh=True, only_types=[0])
         finally:
             server.read_live_batch = real
@@ -517,8 +522,14 @@ def test_refresh_is_scoped_to_the_selected_type():
 
 
 def test_relinquish_clears_every_priority():
-    """Relinquish must release the point at every priority, not just one."""
-    print("== relinquish clears every priority ==")
+    """Relinquish releases every slot *bacpro* wrote -- and never anyone else's.
+
+    The priority array is shared with fire/smoke control (P1-P2), demand
+    limiting and the controller's own program (P16).  Clearing those would
+    cancel commands bacpro does not own.  (claude/safety-review-v1.9; this
+    replaces main's version, which expected the program's P16 to be cleared.)
+    """
+    print("== relinquish releases only bacpro's own priorities ==")
     sim = BacnetSimulator(port=47864)
     sim.start()
     time.sleep(0.3)
@@ -526,31 +537,64 @@ def test_relinquish_clears_every_priority():
     addr = ("127.0.0.1", 47864)
     try:
         _load(47864, 1001)
-        # Two operators (and the control program) hold the same point.
-        server.link_write(addr, 2, 101, 85, 11.0, priority=8)
+        server.WRITTEN.clear()
+        client = server.app.test_client()
+        # Other systems hold the point: a life-safety command and the program.
+        server.link_write(addr, 2, 101, 85, 99.0, priority=2)
         server.link_write(addr, 2, 101, 85, 22.0, priority=16)
+        # The operator overrides at P8 and P10 through the console.
+        for prio, val in ((8, 11.0), (10, 12.0)):
+            res = client.post("/api/write", json={
+                "address": "127.0.0.1:47864", "object_type": 2, "instance": 101,
+                "value": val, "priority": prio, "device_instance": 1001})
+            check(f"operator write at P{prio} accepted", res.status_code == 200,
+                  res.get_json())
         arr = server.link_read(addr, 2, 101, 87)
         occupied = [i + 1 for i, v in enumerate(arr[:16]) if v is not None]
-        check("two priorities are occupied before relinquish",
-              occupied == [8, 16], occupied)
-        check("present-value follows the highest priority",
-              server.link_read(addr, 2, 101, 85) == 11.0)
+        check("four priorities are occupied before relinquish",
+              occupied == [2, 8, 10, 16], occupied)
 
-        client = server.app.test_client()
         res = client.post("/api/write", json={
             "address": "127.0.0.1:47864", "object_type": 2, "instance": 101,
-            "relinquish": True, "relinquish_all": True, "device_instance": 1001,
+            "relinquish": True, "relinquish_all": True, "priority": 8,
+            "device_instance": 1001,
         })
         body = res.get_json()
-        check("the relinquish succeeded", res.status_code == 200,
-              res.status_code)
-        check("it reports both priorities cleared",
-              sorted(body["audit"].get("priorities_cleared") or []) == [8, 16],
+        check("the relinquish succeeded", res.status_code == 200, body)
+        check("it clears exactly bacpro's slots (P8, P10)",
+              sorted(body["audit"].get("priorities_cleared") or []) == [8, 10],
               body["audit"].get("priorities_cleared"))
         arr = server.link_read(addr, 2, 101, 87)
         left = [i + 1 for i, v in enumerate(arr[:16]) if v is not None]
-        check("no priority is left holding the point", left == [], left)
+        check("life-safety P2 and program P16 are untouched", left == [2, 16], left)
+
+        # 400, not the branch's 502: nothing reached the device, the request
+        # itself is incomplete.
+        res = client.post("/api/write", json={
+            "address": "127.0.0.1:47864", "object_type": 2, "instance": 101,
+            "relinquish": True, "relinquish_all": True, "device_instance": 1001})
+        check("relinquish with nothing owned and no priority is refused",
+              res.status_code == 400 and "Choose the priority" in res.get_json()["error"],
+              res.get_json())
+
+        def refused(payload, words):
+            payload = dict({"address": "127.0.0.1:47864", "object_type": 2,
+                            "instance": 101, "device_instance": 1001}, **payload)
+            r = client.post("/api/write", json=payload)
+            return r.status_code == 400 and words in r.get_json().get("error", "")
+        check("priority 6 is refused", refused({"value": 5, "priority": 6}, "reserved"))
+        check("NaN is refused", refused({"value": "nan", "priority": 8}, "finite"))
+        check("infinity is refused", refused({"value": "inf", "priority": 8}, "finite"))
+        check("multi-state 0 is refused",
+              refused({"object_type": 14, "value": 0, "priority": 8}, "starting at 1"))
+        check("binary garbage is refused",
+              refused({"object_type": 5, "value": "maybe", "priority": 8}, "binary"))
     finally:
+        for slot in (2, 16):
+            try:
+                server.link_write(addr, 2, 101, 85, None, priority=slot)
+            except Exception:  # noqa: BLE001
+                pass
         sim.stop()
 
 
@@ -892,6 +936,176 @@ def test_batch_size_follows_the_devices_max_apdu():
     _forget_devices()
 
 
+def _ignores_rpm_sim(port):
+    sim = BacnetSimulator(port=port)
+    sim.drop_rpm = True
+    sim.start()
+    time.sleep(0.3)
+    return sim
+
+
+def test_device_that_ignores_rpm():
+    print("== a device that silently ignores ReadPropertyMultiple (pCOWeb) ==")
+    # From vigilant-pasteur 12ef110: one silent RPM, then one plain
+    # ReadProperty; an answer means "drops RPM", silence means offline.
+    sim = _ignores_rpm_sim(47876)
+    server.ip_client.demo_target = False
+    addr = ("127.0.0.1", 47876)
+    try:
+        found = server.ip_client.who_is(targets=[addr], timeout=1.0, unicast_only=True)
+        iam = next((d for d in found if d["device_instance"] == 1001), None)
+        check("it answers Who-Is", iam is not None)
+        if iam is None:
+            return
+        started = time.time()
+        summary = server.read_device_summary(addr, iam)
+        took = time.time() - started
+        check("its device summary reads", summary["status"] == "identified",
+              summary.get("detail"))
+        check("well inside the scan's time limit", took < 6.0, f"{took:.1f}s")
+        check("its name is the device's own", summary.get("name") == "AHU-1",
+              summary.get("name"))
+        server.CACHE.clear()
+        started = time.time()
+        data = server.load_device(addr, 1001, refresh=True)
+        took = time.time() - started
+        points = [o for o in data["objects"] if o["type"] != 8]
+        check("its points load", len(points) > 0, len(points))
+        check("with live values",
+              any(o.get("present_value") is not None for o in points))
+        check("the point load is quick", took < 15.0, f"{took:.1f}s")
+    finally:
+        server.CACHE.clear()
+        server.RPM_UNSUPPORTED.clear()
+        sim.stop()
+
+
+def test_ignores_rpm_opened_without_scan():
+    print("== the same device opened from the inventory, before any scan ==")
+    sim = _ignores_rpm_sim(47877)
+    addr = ("127.0.0.1", 47877)
+    try:
+        server.CACHE.clear()
+        started = time.time()
+        data = server.load_device(addr, 1001, refresh=True)
+        took = time.time() - started
+        points = [o for o in data["objects"] if o["type"] != 8]
+        check("points load without a scan", len(points) > 0, len(points))
+        check("quickly", took < 15.0, f"{took:.1f}s")
+    finally:
+        server.CACHE.clear()
+        server.RPM_UNSUPPORTED.clear()
+        sim.stop()
+
+
+def test_one_lost_rpm_does_not_demote():
+    print("== one lost ReadPropertyMultiple reply does not demote an RPM device ==")
+    # vigilant-pasteur d702117 (H1).  One usable route only: the situation on
+    # a PC that shares UDP 47808 with a BMS server, where a single loss used
+    # to be enough.
+    sim = BacnetSimulator(port=47878)
+    sim.start()
+    time.sleep(0.3)
+    client = server.ip_client
+    real_plan = client._send_plan
+    client._send_plan = lambda a, d=None, every_source=False: (
+        real_plan(a, d, every_source)[0][:1], False)
+    handler = sim._handle_rpm
+    state = {"lost": 0}
+
+    def lose_one(apdu, addr, route=None):
+        if state["lost"] == 0:
+            state["lost"] += 1
+            return
+        return handler(apdu, addr, route)
+    sim._handle_rpm = lose_one
+    addr = ("127.0.0.1", 47878)
+    try:
+        client.who_is(targets=[addr], timeout=1.0, unicast_only=True)
+        values = server.read_props(addr, 8, 1001, [77, 70], device=1001)
+        check("the read still completes", values.get(77) == "AHU-1", values)
+        check("one reply really was lost", state["lost"] == 1, state)
+        key = server._dev_key(addr, 1001)
+        check("RPM stays enabled after one lost reply",
+              key not in server.RPM_UNSUPPORTED)
+    finally:
+        client._send_plan = real_plan
+        server.RPM_UNSUPPORTED.clear()
+        server.RPM_STRIKES.clear()
+        sim.stop()
+
+
+def test_retry_unreadable_endpoint():
+    print("== Retry unreadable (/api/devices/recheck) ==")
+    # vigilant-pasteur 12256f8: re-read only the controllers that missed the
+    # scan's summary, instead of a whole new Who-Is sweep.
+    sim = BacnetSimulator(port=47880)
+    sim.start()
+    time.sleep(0.3)
+    server.ip_client.demo_target = False
+    client = server.app.test_client()
+    try:
+        params = server._scan_params({"targets": "127.0.0.1:47880", "timeout": 1})
+        params["report_missing"] = False
+        job = server.start_scan(params)
+        deadline = time.time() + 30
+        while job["finished"] is None and time.time() < deadline:
+            time.sleep(0.05)
+        row = next(r for r in job["rows"].values() if r["instance"] == 2002)
+        # Pretend the scan had missed it, as a busy trunk would.
+        row.update(status="unreadable", detail="missed", name="Device-2002")
+        server._recount(job)
+        res = client.post("/api/devices/recheck",
+                          json={"devices": [server.json_safe(row)]})
+        data = res.get_json() or {}
+        check("recheck answers", res.status_code == 200, res.status_code)
+        if res.status_code != 200:
+            return
+        check("the controller is read again",
+              data["recovered"] == 1 and data["devices"][0]["status"] == "identified",
+              data)
+        check("its real name comes back",
+              data["devices"][0]["name"] == "VAV-2-14", data["devices"][0]["name"])
+        check("the scan's row is updated too", row["status"] == "identified",
+              row["status"])
+        check("the scan's counts follow", job["counts"]["unreadable"] == 0,
+              job["counts"])
+        bad = client.post("/api/devices/recheck", json={})
+        check("an empty request is rejected", bad.status_code == 400, bad.status_code)
+        junk = client.post("/api/devices/recheck",
+                           json={"devices": [{"instance": "x"}, "nope", None]})
+        check("rows it cannot read are skipped, not a crash",
+              junk.status_code == 200 and (junk.get_json() or {}).get("asked") == 0,
+              (junk.status_code, junk.get_json()))
+    finally:
+        sim.stop()
+
+
+def test_unreadable_explanations():
+    print("== unreadable explanations ==")
+    # vigilant-pasteur 12ef110 / 66ae41c: on a PC where a BMS server shares
+    # UDP 47808, say so -- but offline first, the far more common cause.
+    real = getattr(server, "_port_sharers", None)
+    addr = ("192.0.2.77", 47808)
+    try:
+        server._port_sharers = lambda: [{"name": "WebCTRL.exe", "pid": 1}]
+        text = server._unreachable_detail(addr, 4242)
+        check("with a BMS server on this PC, 'offline' is named first",
+              "offline" in text and text.index("offline") < text.index("47808"), text)
+        check("and the BMS server is named", "WebCTRL.exe" in text, text)
+        server._port_sharers = lambda: []
+        text = server._unreachable_detail(addr, 4242)
+        check("without one, the port explanation is not given",
+              "WebCTRL" not in text and "owns" not in text, text)
+    except Exception as exc:  # noqa: BLE001
+        check("explanations can be built", False, repr(exc))
+    finally:
+        if real is None:
+            server.__dict__.pop("_port_sharers", None)
+        else:
+            server._port_sharers = real
+
+
 def main():
     test_all_nine_types()
     test_writes_to_every_commandable_type()
@@ -914,6 +1128,11 @@ def main():
     test_an_offline_device_costs_one_timeout()
     test_width_limited_device_keeps_rpm()
     test_batch_size_follows_the_devices_max_apdu()
+    test_device_that_ignores_rpm()
+    test_ignores_rpm_opened_without_scan()
+    test_one_lost_rpm_does_not_demote()
+    test_retry_unreadable_endpoint()
+    test_unreadable_explanations()
     print(f"\n{PASS} passed, {FAIL} failed")
     return 1 if FAIL else 0
 
