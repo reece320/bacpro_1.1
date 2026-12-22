@@ -204,6 +204,18 @@ def directed_broadcasts(adapters: Optional[list[dict]] = None) -> list[str]:
     return seen
 
 
+def attached_networks() -> list:
+    """The IPv4 networks this PC is directly on."""
+    out = []
+    for adapter in list_adapters():
+        try:
+            out.append(ipaddress.ip_network(
+                f"{adapter['ip']}/{adapter['prefix']}", strict=False))
+        except (KeyError, TypeError, ValueError):
+            continue
+    return out
+
+
 def find_adapter(ip: Optional[str]) -> Optional[dict]:
     if not ip:
         return None

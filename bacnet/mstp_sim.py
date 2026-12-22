@@ -21,7 +21,7 @@ from .mstp import (
     FRAME_TOKEN, MstpTransport, apdu_to_npdu, build_frame, npdu_to_apdu,
     parse_frame,
 )
-from .simulator import BacnetSimulator, _build_devices
+from .simulator import BacnetSimulator, _build_devices, _build_routed_devices
 
 
 class _Trunk:
@@ -240,6 +240,118 @@ class MstpSlaveSim(BacnetSimulator):
         elif pdu_type == 0x00 and len(apdu) >= 4 and apdu[3] == 0x0E:
             self.requests += 1
             self._handle_rpm(apdu, None)
+
+
+class MstpRouterSim(MstpSlaveSim):
+    """A BACnet router on the trunk, with three controllers on network *net*.
+
+    Requests carrying their DNET/DADR are answered ``delay`` seconds later, when
+    the router next holds the token, with the device's SNET/SADR.
+    ``says_postponed=False`` models a router that does not send Reply Postponed.
+    """
+
+    def __init__(self, serial_port, mac: int = 2, master_mac: int = 1,
+                 net: int = 100, delay: float = 0.0, says_postponed: bool = True,
+                 **kwargs):
+        super().__init__(serial_port, mac=mac, master_mac=master_mac, **kwargs)
+        self.devices = {**self.devices, **_build_routed_devices(net)}
+        self.delay = delay
+        self.says_postponed = says_postponed
+        self._from = None
+
+    def _handle_frame(self, frame_type, dest, src, data):
+        if (frame_type not in (FRAME_DATA_EXPECTING_REPLY,
+                               FRAME_DATA_NOT_EXPECTING_REPLY)
+                or dest not in (self.mac, BROADCAST_MAC)):
+            super()._handle_frame(frame_type, dest, src, data)
+            return
+        from .client import BacnetClient
+        info = BacnetClient._parse_npdu_full(data)
+        if not info or not info["apdu"]:
+            return
+        if info["dnet"] is None:
+            super()._handle_frame(frame_type, dest, src, data)
+            return
+        if frame_type == FRAME_DATA_EXPECTING_REPLY and self.says_postponed:
+            self._write(FRAME_REPLY_POSTPONED, src)
+        self._from = src if dest == self.mac else BROADCAST_MAC
+        try:
+            BacnetSimulator._dispatch_npdu(self, data, None)
+        finally:
+            self._from = None
+
+    def _send(self, apdu: bytes, addr=None, device=None):
+        if self._from is None:
+            super()._send(apdu, addr, device)
+            return
+        net, mac = (device or {}).get("net"), (device or {}).get("mac")
+        npdu = (bytes([0x01, 0x08, net >> 8, net & 0xFF, len(mac)]) + mac + apdu
+                if net else b"\x01\x00" + apdu)
+        self._outbox.append((self._from, npdu, time.monotonic() + self.delay))
+
+    def _use_token(self, from_mac: int):
+        if self._outbox and len(self._outbox[0]) == 3:
+            dest, npdu, ready = self._outbox[0]
+            if time.monotonic() >= ready:
+                self._outbox.pop(0)
+                self._write(FRAME_DATA_NOT_EXPECTING_REPLY, dest, npdu)
+            self._write(FRAME_TOKEN, self.next_station
+                        if self.next_station is not None else from_mac)
+            return
+        super()._use_token(from_mac)
+
+
+class MstpSegmentingSim(MstpSlaveSim):
+    """Sends a long ComplexACK in segments (clause 5.4.5), ``window`` at a time.
+
+    ``lose`` is a set of segment numbers whose first transmission is dropped."""
+
+    max_apdu = 65535                # build the whole reply; _send cuts it up
+    segment_size = 470
+
+    def __init__(self, *args, window: int = 4, lose=(), **kwargs):
+        super().__init__(*args, **kwargs)
+        self.window = window
+        self.lose = set(lose)
+        self.segments_sent = 0
+        self.acks = []
+        self._out = None
+
+    def _send(self, apdu: bytes, addr=None, device=None):
+        if apdu[0] & 0xF0 != 0x30 or len(apdu) <= 480 or self._reply_to is None:
+            super()._send(apdu, addr, device)
+            return
+        if not self._accepts_segments:
+            super()._send(bytes([0x71, apdu[1], 4]), addr, device)
+            return
+        body = apdu[3:]
+        self._out = {"invoke": apdu[1], "service": apdu[2], "dest": self._reply_to,
+                     "parts": [body[i:i + self.segment_size]
+                               for i in range(0, len(body), self.segment_size)]}
+        self._write(FRAME_DATA_NOT_EXPECTING_REPLY, self._reply_to,
+                    apdu_to_npdu(self._part(0)))
+
+    def _part(self, number: int) -> bytes:
+        parts = self._out["parts"]
+        more = number < len(parts) - 1
+        self.segments_sent += 1
+        return bytes([0x3C if more else 0x38, self._out["invoke"], number & 0xFF,
+                      self.window, self._out["service"]]) + parts[number]
+
+    def _dispatch(self, apdu: bytes):
+        if apdu[0] & 0xF0 == 0x00:
+            self._accepts_segments = bool(apdu[0] & 0x02)
+        if apdu[0] & 0xF0 == 0x40 and self._out:
+            self.acks.append((bool(apdu[0] & 0x02), apdu[2]))
+            first = apdu[2] + 1
+            for number in range(first, min(first + self.window,
+                                           len(self._out["parts"]))):
+                if number in self.lose:
+                    self.lose.discard(number)
+                    continue
+                self._outbox.append((self._out["dest"], self._part(number)))
+            return
+        super()._dispatch(apdu)
 
 
 def build_loopback(mac: int = 1, slave_mac: int = 2, max_master: int = 127):

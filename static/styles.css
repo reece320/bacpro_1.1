@@ -1199,3 +1199,7 @@ body.dense .table-wrap td { padding-top: 2px; padding-bottom: 2px; }
 @media (prefers-reduced-motion: reduce) {
   .sidebar, .shell.sb-mobile-open .sidebar { transition: none; }
 }
+
+/* a checkbox with its label on one line (sidebar) */
+.check-row { display: flex; align-items: center; gap: 8px; margin-top: 8px; font-size: 12px; cursor: pointer; }
+.check-row input { margin: 0; flex: none; }

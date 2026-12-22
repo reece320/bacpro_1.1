@@ -197,7 +197,8 @@ def test_scan_engine():
     original_summary = server.read_device_summary
 
     def fake_who_is(targets=None, ranges=None, timeout=3, broadcasts=None,
-                    networks=None, global_broadcast=True, unicast_only=False):
+                    networks=None, global_broadcast=True, unicast_only=False,
+                    **_quiet):
         return [dict(iam) for iam in fake_iams]
 
     # Phase 2 runs on a background thread; hold it until the phase-1 rows

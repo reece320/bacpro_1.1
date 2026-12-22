@@ -257,6 +257,43 @@ def update_details(instance: int, name: Optional[str], model: Optional[str],
             _DIRTY = True
 
 
+def _pace_owner(key: str) -> Optional[int]:
+    """The instance in a device key, ``"<kind>:<addr>/<instance>"``."""
+    try:
+        return int(key.rsplit("/", 1)[1])
+    except (IndexError, ValueError):
+        return None
+
+
+def pace_for(key: str) -> Optional[float]:
+    """Requests in flight this device settled at last time, at this address."""
+    with _ID_GUARD:
+        saved = (IDENTITY.get(_pace_owner(key)) or {}).get("pace")
+    if isinstance(saved, dict) and saved.get("key") == key:
+        try:
+            return float(saved["limit"])
+        except (KeyError, TypeError, ValueError):
+            pass
+    return None
+
+
+def remember_pace(key: str, limit: float) -> None:
+    global _DIRTY
+    with _ID_GUARD:
+        record = IDENTITY.get(_pace_owner(key))
+        if record is not None:
+            record["pace"] = {"key": key, "limit": round(limit, 1)}
+            _DIRTY = True
+
+
+def forget_paces() -> None:
+    global _DIRTY
+    with _ID_GUARD:
+        for record in IDENTITY.values():
+            if record.pop("pace", None):
+                _DIRTY = True
+
+
 def forget(instance: int) -> None:
     global _DIRTY
     with _ID_GUARD:

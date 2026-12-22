@@ -37,6 +37,7 @@
     poll_pause_hidden: true,
     disc_timeout: 3,
     disc_global: true,
+    disc_quiet: true,
     disc_networks: "",
     disc_reverify: false,
     disc_report_missing: true,
@@ -266,10 +267,13 @@
         baud: Number($("#baudSelect").value),
         mac: Number($("#macInput").value),
         max_master: Number($("#maxMasterInput").value),
+        listen_only: $("#listenOnlyInput").checked,
       });
       renderMstpStatus(data);
-      toast(`MS/TP master online on ${port}`, "info");
-      setConnPill("ok", "MS/TP online");
+      const listening = !!(data.status && data.status.listen_only);
+      toast(listening ? `Listening on ${port}. Nothing is transmitted.`
+        : `MS/TP master online on ${port}`, "info");
+      setConnPill("ok", listening ? "MS/TP listening" : "MS/TP online");
     } catch (err) {
       $("#mstpStatus").innerHTML = `<span class="bad">${esc(err.message)}</span>`;
       toast(err.message, "error");
@@ -293,12 +297,28 @@
     refreshStatus();
   }
 
+  function mstpHeardText(heard) {
+    return heard.map((h) => `${h.mac}` +
+      (h.instance !== null && h.instance !== undefined ? ` (device ${h.instance})` : "") +
+      (h.master ? "" : " slave")).join(", ");
+  }
+
   function renderMstpStatus(data) {
     const st = (data && data.status) || {};
     const rows = [
       `<span class="ok">Connected</span> · ${esc((data && data.port) || $("#serialPort").value)}`,
-      `MAC ${esc(st.mac)} · ${esc((data && data.baud) || $("#baudSelect").value)} baud · max ${esc(st.max_master)}`,
+      st.listen_only
+        ? `Listening only · ${esc((data && data.baud) || $("#baudSelect").value)} baud`
+        : `MAC ${esc(st.mac)} · ${esc((data && data.baud) || $("#baudSelect").value)} baud · max ${esc(st.max_master)}`,
     ];
+    if (st.listen_only) {
+      const heard = st.heard || [];
+      rows.push(`${heard.length} on the trunk` + (heard.length ? `: ${esc(mstpHeardText(heard))}` : ""));
+      if (heard.length && st.free_mac !== null && st.free_mac !== undefined) {
+        rows.push(`MAC ${esc(st.free_mac)} looks free`);
+      }
+    }
+    if (st.advice) rows.push(`<span class="bad">${esc(st.advice)}</span>`);
     if (st.stats) {
       const s = st.stats;
       rows.push(
@@ -367,7 +387,7 @@
    */
   const SCAN_POLL_MS = 800;
 
-  function scanParams() {
+  function scanParams(deep) {
     const instances = $("#instanceInput") ? $("#instanceInput").value.trim() : "";
     state.instanceQuery = instances;
     const networks = $("#networksInput") ? $("#networksInput").value.trim() : "";
@@ -384,6 +404,7 @@
       // a router.  It costs one extra datagram and is off only when the
       // operator has explicitly trimmed the panel.
       global: cfg("disc_global") === false ? "0" : "1",
+      quiet: deep || cfg("disc_quiet") === false ? "0" : "1",
       iface: state.iface || cfg("adapt_iface") || "",
     };
   }
@@ -498,6 +519,8 @@
     const btn = $("#scanBtn");
     if (!btn) return;
     btn.disabled = busy;
+    $("#deepScanBtn").disabled = busy;
+    $("#mstpScanBtn").disabled = busy;
     btn.innerHTML = busy
       ? '<span class="spinner"></span> Scanning'
       : icon("radar") + " Scan";
@@ -652,7 +675,7 @@
     }
   }
 
-  async function discover() {
+  async function discover(deep) {
     // Enter in the Device ID / Device IP boxes bypasses the disabled button;
     // a second scan mid-flight would clear the first one's I-Am list.
     const scanBtn = $("#scanBtn");
@@ -669,7 +692,7 @@
     if (state.scanTimer) clearInterval(state.scanTimer);
     state.scanTimer = null;
     try {
-      const params = scanParams();
+      const params = scanParams(deep);
       const payload = await api("/api/scan/start", {
         method: "POST",
         headers: { "Content-Type": "application/json" },
@@ -831,7 +854,8 @@
       card.type = "button";
       const sub =
         device.transport === "mstp"
-          ? `MS/TP MAC ${device.mac}`
+          ? `MS/TP MAC ${device.mac}` +
+            (device.via_router ? ` \u00b7 net ${device.network} MAC ${device.remote_mac || "\u2014"}` : "")
           : `${device.address}:${device.port}`;
       // The dot is layered status, not a binary found/not-found: green means
       // identified, amber means still reading, red means the device answered
@@ -1361,7 +1385,11 @@ async function loadDevice(refresh) {
       });
     });
     if (mstp.length) {
-      segs.push({ kind: "mstp", key: "mstp", parents: mstp, children: [] });
+      segs.push({
+        kind: "mstp", key: "mstp",
+        parents: mstp.filter((d) => !d.via_router),
+        children: mstp.filter((d) => d.via_router),
+      });
     }
     // Segments with the most downstream devices first, then plain IP.
     segs.sort((a, b) => (b.children.length - a.children.length) || a.key.localeCompare(b.key));
@@ -1370,7 +1398,7 @@ async function loadDevice(refresh) {
 
   function archNode(device, role) {
     const tone = STATUS_TONE[device.status] || "ok";
-    const sub = device.transport === "mstp"
+    const sub = device.transport === "mstp" && !device.via_router
       ? `MAC ${esc(device.mac)}`
       : device.via_router
         ? `net ${esc(device.network)} \u00b7 MAC ${esc(device.remote_mac || "\u2014")}`
@@ -1416,7 +1444,7 @@ async function loadDevice(refresh) {
         body +=
           `<div class="arch-net"><span class="arch-line"></span>` +
           `<span class="arch-net-label">Network ${esc(net)}</span>` +
-          `<span class="arch-net-kind">${seg.kind === "mstp" ? "MS/TP" : "ARCNET / MS-TP"}</span>` +
+          `<span class="arch-net-kind">${seg.kind === "mstp" ? "Behind router" : "ARCNET / MS-TP"}</span>` +
           `<span class="arch-net-count">${list.length}</span></div>`;
         list.forEach((d) => { body += archNode(d, "child"); });
       });
@@ -2927,7 +2955,8 @@ async function loadDevice(refresh) {
     const transportRows =
       state.transport === "mstp"
         ? [
-            ["Mode", "MS/TP master"],
+            ["Mode", st.mstp && st.mstp.status && st.mstp.status.listen_only
+              ? "MS/TP listen only" : "MS/TP master"],
             ["Serial port", (st.mstp && st.mstp.port) || "—"],
             ["Baud", (st.mstp && st.mstp.baud) || "—"],
             ["Our MAC", (st.mstp && st.mstp.mac) || "—"],
@@ -2959,8 +2988,9 @@ async function loadDevice(refresh) {
       ["CRC errors", stats.crc_errors],
       ["Timeouts", stats.timeouts],
       ["Polls", stats.polls],
-      ["Routed frames ignored", stats.routed_ignored],
-      ["MACs heard", (mstpStatus.heard || []).map((h) => h.mac).join(", ") || null],
+      ["Reply segments", stats.segments],
+      ["Token round trip", mstpStatus.token_loop_ms ? `${mstpStatus.token_loop_ms} ms` : null],
+      ["On the trunk", mstpHeardText(mstpStatus.heard || []) || null],
       ["Next station", mstpStatus.next_station],
       ["Token state", mstpStatus.sole_master ? "Sole master" : mstpStatus.state],
     ];
@@ -3942,6 +3972,8 @@ async function loadDevice(refresh) {
         { key: "disc_timeout", label: "Who-Is wait", type: "number",
           min: 1, max: 30, step: 0.5, unit: "s",
           hint: "3 s suits most sites." },
+        { key: "disc_quiet", label: "Quiet scan", type: "toggle",
+          hint: "Asks each network once per round instead of up to eight times. The Deep button next to Scan does a full scan once." },
         { key: "disc_global", label: "Global broadcast", type: "toggle",
           hint: "Reaches routers downstream." },
         { key: "disc_networks", label: "Routed networks", type: "text",
@@ -4650,9 +4682,13 @@ async function loadDevice(refresh) {
       const data = await api("/api/status");
       state.status = data;
       const mstp = data.mstp || {};
+      // Nothing can be scanned while only listening.
+      $("#mstpScanBtn").hidden = !mstp.connected
+        || !!(mstp.status && mstp.status.listen_only);
       if (mstp.connected) {
         renderMstpStatus({ status: mstp.status || {} });
-        setConnPill("ok", "MS/TP online");
+        setConnPill("ok", mstp.status && mstp.status.listen_only
+          ? "MS/TP listening" : "MS/TP online");
       } else if (state.transport === "mstp") {
         $("#mstpStatus").innerHTML = mstp.error
           ? `<span class="bad">${esc(mstp.error)}</span>`
@@ -4690,7 +4726,9 @@ async function loadDevice(refresh) {
     $$("#transportTabs button").forEach((btn) =>
       btn.addEventListener("click", () => setTransport(btn.dataset.transport))
     );
-    $("#scanBtn").addEventListener("click", discover);
+    $("#scanBtn").addEventListener("click", () => discover());
+    $("#mstpScanBtn").addEventListener("click", () => discover());
+    $("#deepScanBtn").addEventListener("click", () => discover(true));
     const targetsInput = $("#targetsInput");
     if (targetsInput) {
       targetsInput.addEventListener("input", updateTargetsNote);

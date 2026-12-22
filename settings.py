@@ -136,6 +136,7 @@ SPEC = {
     "disc_timeout": (lambda v: _as_float(v, DEFAULT_TIMEOUT, MIN_TIMEOUT, MAX_TIMEOUT),
                      DEFAULT_TIMEOUT),
     "disc_global": (lambda v: _as_bool(v, True), True),
+    "disc_quiet": (lambda v: _as_bool(v, True), True),
     "disc_networks": (lambda v: _as_text(v, "", 200), ""),
     "disc_reverify": (lambda v: _as_bool(v, False), False),
     "disc_report_missing": (lambda v: _as_bool(v, True), True),

@@ -7,6 +7,7 @@ pool without racing on recvfrom().
 from __future__ import annotations
 
 import functools
+import ipaddress
 import logging
 import os
 import queue
@@ -72,9 +73,9 @@ CONFIRMED_REQUEST = 0x02     # PDU type 0, SA = 1
 MAX_SEGS_MAX_APDU = (0b110 << 4) | 0b0101
 
 
-# MS/TP: no segmented replies (the MS/TP client does not reassemble), and
-# max-APDU code 3 = 480 octets, the most a 501-octet MS/TP frame can carry.
-MSTP_SEGS_APDU = 0b0011
+# MS/TP: the same 64 segments, and max-APDU code 3 = 480 octets, the most a
+# 501-octet MS/TP frame can carry.
+MSTP_SEGS_APDU = (0b110 << 4) | 0b0011
 
 
 def confirmed_header(invoke: int, service: int,
@@ -449,6 +450,8 @@ class BacnetClient:
         # {"sent", "failed", "error"} for the most recent Who-Is, so a caller
         # can report datagrams the OS refused instead of reporting "no devices".
         self.last_who_is: Optional[dict] = None
+        # Network number -> (host, port) of the router that says it serves it.
+        self.routers: dict[int, tuple] = {}
         # What we learned about how to *reach* a device, keyed on the address it
         # answered from.  A device behind a BACnet router answers Who-Is with a
         # source-network/source-address in the NPCI; a plain unicast back to the
@@ -832,7 +835,26 @@ class BacnetClient:
         if function in (BVLC_UNICAST, BVLC_BROADCAST, BVLC_DISTRIBUTE_BROADCAST):
             self._process_npdu(payload, addr, local_port=local_port)
 
+    def _network_message(self, npdu: bytes, addr) -> None:
+        """I-Am-Router-To-Network (clause 6.4.2): which networks a router serves."""
+        offset = 2
+        for bit in (0x20, 0x08):                          # DNET.., SNET..
+            if npdu[1] & bit:
+                if len(npdu) < offset + 3:
+                    return
+                offset += 3 + npdu[offset + 2]
+        if npdu[1] & 0x20:
+            offset += 1                                   # hop count
+        if len(npdu) <= offset or npdu[offset] != 0x01:
+            return
+        for at in range(offset + 1, len(npdu) - 1, 2):
+            self.routers[(npdu[at] << 8) | npdu[at + 1]] = (addr[0], int(addr[1]))
+
     def _process_npdu(self, npdu: bytes, addr, via=None, local_port=None):
+        if len(npdu) >= 3 and npdu[0] == 0x01 and npdu[1] & 0x80:
+            if via is None:
+                self._network_message(npdu, addr)
+            return
         info = self._parse_npdu_full(npdu)
         if not info:
             return
@@ -1671,8 +1693,14 @@ class BacnetClient:
                networks: Optional[Iterable[int]] = None,
                global_broadcast: bool = True,
                unicast_only: bool = False,
-               distribute: Optional[bool] = None) -> list[dict]:
+               distribute: Optional[bool] = None,
+               quiet: bool = False,
+               expected: Optional[Iterable[int]] = None) -> list[dict]:
         """Send Who-Is and collect I-Am replies.
+
+        ``quiet`` asks each adapter once per round instead of up to eight times
+        (see ``_quiet_who_is``).  ``expected`` are the device instances seen on
+        earlier scans, used by a quiet scan to notice who is missing.
 
         ``unicast_only`` sends the Who-Is to ``targets`` and nowhere else: no
         limited or directed broadcasts, no demo loopback.  That is the "scan
@@ -1804,6 +1832,12 @@ class BacnetClient:
             for _sock, dest in list(plan):
                 if (receiver_entry["sock"], dest) not in plan:
                     plan.append((receiver_entry["sock"], dest))
+
+        if quiet and not unicast_only:
+            return self._quiet_who_is(
+                apdus, senders, receiver_entry, plan, npdus, extra, explicit,
+                timeout, remote_nets, global_broadcast, bool(distribute),
+                request_ranges, set(expected or ()))
 
         with self._iam_lock:
             self._iams.clear()
@@ -1946,6 +1980,224 @@ class BacnetClient:
             key = (record["device_instance"], record["address"], record["port"])
             unique.setdefault(key, record)
         return list(unique.values())
+
+    def _quiet_who_is(self, apdus, senders, receiver, full_plan, full_npdus,
+                      extra, explicit, timeout, networks, global_broadcast,
+                      distribute, ranges, expected) -> list[dict]:
+        """A broadcast scan without the duplicates.
+
+        The full scan sends each Who-Is through two sockets, to two broadcast
+        addresses, with and without a network number.  All eight copies reach
+        the same devices, and most answer every one: a storm that costs replies
+        on a big site and swamps slow trunks behind routers.  Here each round
+        asks once, and the rounds differ, so nothing depends on one form:
+
+        * odd rounds: a global broadcast (DNET 0xFFFF) to each subnet's directed
+          address, from the receiving socket;
+        * even rounds: a plain local broadcast to 255.255.255.255 from each
+          adapter's own socket, for devices that ignore a network number, plus
+          a remote broadcast for each network known to be behind a router.
+
+        There are at least three rounds.  How many more is judged from the
+        devices already found: if they skip rounds, replies are being lost, and
+        others may have been missed every time.  Rounds go on until that is
+        unlikely, and if six do not get there, one full round follows.  Routers are
+        asked for their networks, but only as extra information: many do not
+        answer.  If two rounds find nothing at all, the full scan takes over,
+        and devices known from before that are still missing are asked for by
+        number, which nobody else answers.
+        """
+        stats = {"sent": 0, "failed": 0, "error": None, "quiet": True, "rounds": 0,
+                 "full": False, "recovered": []}
+        self.last_who_is = stats
+        self.routers = {}
+        with self._iam_lock:
+            self._iams.clear()
+        foreign = getattr(self, "_foreign", None) if distribute else None
+        # The receiver's port is where broadcast replies arrive.
+        home = receiver["sock"] if receiver else senders[0]["sock"]
+        directed = [dest for dest in extra] or [("255.255.255.255", DEFAULT_PORT)]
+        for entry in senders:
+            own = (entry.get("broadcast"), DEFAULT_PORT)
+            if own[0] and own not in directed:
+                directed.append(own)
+        everyone = dict(dnet=0xFFFF, dadr=b"") if global_broadcast else {}
+        attached = netinfo.attached_networks()
+
+        def near(host) -> bool:
+            try:
+                ip = ipaddress.ip_address(host)
+            except ValueError:
+                return False
+            return any(ip in net for net in attached)
+
+        def send(sock, dest, npdu, broadcast=True):
+            stats["sent"] += 1
+            try:
+                sock.sendto(self._bvlc(BVLC_BROADCAST if broadcast else BVLC_UNICAST,
+                                       npdu), dest)
+            except OSError as exc:
+                stats["failed"] += 1
+                stats["error"] = f"{dest[0]}:{dest[1]}: {exc}"
+            if stats["sent"] % 256 == 0:
+                time.sleep(0.002)
+
+        def distributed(npdu):
+            if foreign:
+                stats["sent"] += 1
+                try:
+                    self.distribute_broadcast(foreign["bbmd"], npdu)
+                except OSError:
+                    pass
+
+        found: dict = {}             # (instance, address, port) -> record
+        answered: set = set()        # (address, port)
+        state = {"processed": 0, "last_new": time.time(), "round": 0}
+        replies: set = set()         # (key, round) for every round it answered
+
+        def unseen() -> float:
+            """Devices probably missed so far.  With a chance p of missing one
+            round, N * p^rounds have missed them all."""
+            asked = len(found) * state["round"]
+            if not asked:
+                return 0.0
+            return len(found) * (1.0 - len(replies) / asked) ** state["round"]
+
+        def collect():
+            with self._iam_lock:
+                fresh = self._iams[state["processed"]:]
+                state["processed"] = len(self._iams)
+            for record in fresh:
+                key = (record["device_instance"], record["address"], record["port"])
+                answered.add(key[1:])
+                replies.add((key, state["round"]))
+                if key not in found:
+                    found[key] = record
+                    state["last_new"] = time.time()
+
+        def full():
+            stats["full"] = True
+            for npdu in full_npdus:
+                distributed(npdu)
+                for sock, dest in full_plan:
+                    send(sock, dest, npdu,
+                         dest[0] == "255.255.255.255" or dest[0].endswith(".255"))
+
+        def one_round(number: int):
+            odd = number % 2 == 1
+            shape = everyone if odd else {}
+            if number == 1 and global_broadcast:
+                # Who-Is-Router-To-Network, no network named: every router.
+                query = b"\x01\x80\x00"
+                distributed(query)
+                for dest in directed:
+                    send(home, dest, query)
+            for apdu in apdus:
+                npdu = self._npdu(apdu, **shape)
+                distributed(npdu)
+                if odd:
+                    for dest in directed:
+                        send(home, dest, npdu)
+                else:
+                    for entry in senders:
+                        send(entry["sock"], ("255.255.255.255", DEFAULT_PORT), npdu)
+                for dest in explicit:
+                    # A known address on an attached subnet has just heard the
+                    # broadcast: ask it by name only if it did not answer.
+                    if dest in answered or (number == 1 and near(dest[0])):
+                        continue
+                    send(home, tuple(dest), npdu, broadcast=False)
+                if odd:
+                    if number == 1:
+                        for net in networks:
+                            for dest in directed:
+                                send(home, dest, self._npdu(apdu, dnet=net, dadr=b""))
+                    continue
+                # Behind routers: ask through the router itself where it is known.
+                routes = {net: None for net in networks}
+                if global_broadcast:
+                    routes.update(self.routers)
+                    for record in list(found.values()):
+                        if record.get("snet") is not None:
+                            routes[record["snet"]] = (record["address"], record["port"])
+                for net, router in list(routes.items())[:64]:
+                    remote = self._npdu(apdu, dnet=net, dadr=b"")
+                    if router:
+                        send(home, router, remote, broadcast=False)
+                    else:
+                        for dest in directed:
+                            send(home, dest, remote)
+
+        start = time.time()
+        gap = max(0.4, timeout / 5.0)
+        settle = min(4.0, max(0.35, timeout / 2.0))
+        deadline = start + timeout
+        latest = start + 2 * timeout
+        rounds = 0
+        last_round = 0.0
+        while True:
+            collect()
+            now = time.time()
+            news = bool(found) and (state["last_new"] > last_round
+                                    or unseen() > 0.05)
+            if now - last_round >= gap and (
+                    rounds < 3 or (rounds < 6 and (news or not found))):
+                if now >= deadline - 0.15 and not (news and now < latest):
+                    break
+                rounds += 1
+                state["round"] = rounds
+                last_round = now
+                if rounds > 2 and not found:
+                    full()
+                else:
+                    one_round(rounds)
+                deadline = max(deadline, min(latest, now + settle)) if found else deadline
+            elif (found and rounds >= 3 and (not news or rounds >= 6)
+                  and now - state["last_new"] >= settle
+                  and now - last_round >= min(0.5, settle)):
+                break
+            elif now >= deadline:
+                break
+            time.sleep(0.02)
+
+        if found and (state["last_new"] > last_round or unseen() > 0.05):
+            full()
+            until = time.time() + settle
+            while time.time() < until:
+                time.sleep(0.02)
+                collect()
+
+        # Who should be here and is not?  A different site has none of them, and
+        # then there is nobody to chase.
+        missing = sorted(i for i in expected - {key[0] for key in found}
+                         if not ranges or any(lo <= i <= hi for lo, hi in ranges))
+        if found and missing and len(missing) <= max(8, len(found) // 2):
+            before = set(found)
+            for number in missing[:16]:
+                apdu = bytes([0x10, 0x08]) + enc.ctx_uint(0, number) + enc.ctx_uint(1, number)
+                npdu = self._npdu(apdu, **everyone)
+                distributed(npdu)
+                for dest in directed:
+                    send(home, dest, npdu)
+                for entry in senders:
+                    send(entry["sock"], ("255.255.255.255", DEFAULT_PORT),
+                         self._npdu(apdu))
+            until = time.time() + min(1.0, settle)
+            while time.time() < until and any(
+                    n not in {key[0] for key in found} for n in missing[:16]):
+                time.sleep(0.02)
+                collect()
+            stats["recovered"] = sorted({key[0] for key in found} - {k[0] for k in before})
+
+        collect()
+        stats["rounds"] = rounds
+        log.info("Quiet Who-Is: %d device(s), %d round(s), %d datagrams%s",
+                 len(found), rounds, stats["sent"],
+                 ", full scan used" if stats["full"] else "")
+        if stats["failed"]:
+            log.warning("Who-Is: %d of %d datagrams could not be sent (last: %s)",
+                        stats["failed"], stats["sent"], stats["error"])
+        return list(found.values())
 
     # ------------------------------------------------------------------
     # ReadProperty

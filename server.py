@@ -192,7 +192,7 @@ BATCH_POOL = ThreadPoolExecutor(max_workers=32, thread_name_prefix="batch")
 READ_POOL = ThreadPoolExecutor(max_workers=32, thread_name_prefix="read")
 
 DEVICE_CONCURRENCY = 8
-SINGLE_READ_HELPERS = 7          # threads that help one batch of single reads
+SINGLE_READ_HELPERS = 15         # threads that help one batch of single reads
 _DEVICE_SEMS: dict[str, threading.Semaphore] = {}
 _DEVICE_SEMS_GUARD = threading.Lock()
 
@@ -224,9 +224,22 @@ def _pacer(key: str) -> Pacer:
         if pacer is None:
             # MS/TP carries one request per token: a second one waiting for the
             # token keeps the bus busy, more would only sit in our own queue.
-            pacer = Pacer(ceiling=2) if key.startswith("mstp:") else Pacer()
+            if key.startswith("mstp:"):
+                pacer = Pacer(ceiling=2)
+            else:
+                # A little under the limit it settled at last time.
+                known = inv.pace_for(key)
+                pacer = Pacer(start=max(2, int(known * 0.75))) if known else Pacer()
             _PACERS[key] = pacer
         return pacer
+
+
+def _remember_pace(key: str) -> None:
+    """After a full walk: keep the limit for the next session."""
+    pacer = _pacer(key)
+    if pacer.settled and not key.startswith("mstp:"):
+        inv.remember_pace(key, pacer.limit)
+        inv.save()
 
 
 def _paced(key: str, kind: str, call):
@@ -614,6 +627,9 @@ def _apdu_batch_size(address, props, cap: int = 64, device=None) -> int:
             pass
     if max_apdu is None:
         max_apdu = 480 if kind == "mstp" else 1476
+    if kind == "mstp":
+        # A device beyond a router may take more, but it has to cross this trunk.
+        max_apdu = min(max_apdu, 480)
 
     # A device that takes only a few properties per object gets its request in
     # passes; size each pass from its widest (most expensive) properties.
@@ -674,15 +690,24 @@ def scan_uses_mstp(transport: str) -> bool:
     return transport == "mstp" or (transport == "auto" and mstp_connected())
 
 
-def mstp_who_is(timeout: float) -> list:
+def _refuse_when_listening() -> None:
+    if mstp_connected() and getattr(MSTP["transport"], "listen_only", False):
+        raise RuntimeError("MS/TP is in listen-only mode, which never transmits. "
+                           "Reconnect without it to scan or read.")
+
+
+def mstp_who_is(timeout: float, networks=None, global_broadcast: bool = True) -> list:
     """Who-Is on the trunk, then ask the masters that stayed quiet directly.
 
     A master that passes the token is certainly there, whether or not it
     answers Who-Is (one that is busy, or has I-Am switched off, does not).
     """
+    _refuse_when_listening()
     transport = MSTP["transport"]
-    found = transport.who_is(timeout=timeout)
-    answered = {iam.get("mac") for iam in found}
+    found = transport.who_is(timeout=timeout, networks=networks,
+                             global_broadcast=global_broadcast)
+    # A router whose devices answered may still not have answered for itself.
+    answered = {iam.get("mac") for iam in found if iam.get("snet") is None}
     quiet = [node["mac"] for node in transport.heard()
              if node["master"] and node["mac"] not in answered
              and node["mac"] != transport.mac]
@@ -2314,6 +2339,7 @@ def load_device(address, inst: int, refresh: bool = False,
                     if meta is None:
                         meta = _walk_device(address, kind, addr, inst)
                         _save_device_cache(key, meta, inst)
+                        _remember_pace(key)
                         walked_now = True
                 except DeviceSilent as exc:
                     # Nothing is cached: an object list with holes in it would
@@ -2473,6 +2499,31 @@ def _scan_log(job: dict, kind: str, message: str, **extra):
     del job["log"][:-400]
 
 
+def _expected_ip_devices() -> list:
+    """Instances last seen on BACnet/IP."""
+    out = []
+    for instance in inv.known_instances():
+        bindings = inv.describe(instance).get("bindings") or []
+        if bindings and bindings[-1].get("transport", "ip") == "ip":
+            out.append(instance)
+    return out
+
+
+def _log_quiet(job: dict) -> None:
+    """Say how a quiet scan went, in particular when it needed the full one."""
+    stats = getattr(ip_client, "last_who_is", None)
+    if not stats or not stats.get("quiet"):
+        return
+    _scan_log(job, "phase", f"Quiet scan: {stats['sent']} datagrams in "
+                            f"{stats['rounds']} rounds")
+    if stats["full"]:
+        _scan_log(job, "phase", "Too little answered, or replies were being "
+                                "lost, so the full scan was used as well")
+    if stats["recovered"]:
+        _scan_log(job, "phase", "Known devices found by asking again: "
+                  + ", ".join(str(i) for i in stats["recovered"]))
+
+
 def _log_unsent(job: dict) -> None:
     """Put datagrams the OS refused in the scan log, rather than let a refused
     send read as "no device there"."""
@@ -2550,7 +2601,8 @@ def _presence(job: dict, params: dict) -> None:
     if scan_uses_mstp(transport):
         if not mstp_connected():
             raise RuntimeError("MS/TP is not connected")
-        found = mstp_who_is(timeout)
+        found = mstp_who_is(timeout, networks=params.get("networks"),
+                            global_broadcast=params.get("global", True))
         used = "mstp"
         if ranges:
             found = [iam for iam in found
@@ -2576,6 +2628,8 @@ def _presence(job: dict, params: dict) -> None:
                 explicit.append(item)
         routed = dict(networks=params.get("networks") or None,
                       global_broadcast=params.get("global", True))
+        if params.get("quiet") and not by_ip:
+            routed.update(quiet=True, expected=_expected_ip_devices())
         ip_client.last_who_is = None
         found = ip_client.who_is(targets=explicit or None, ranges=ranges,
                                  timeout=timeout, broadcasts=params["broadcasts"] or None,
@@ -2588,6 +2642,7 @@ def _presence(job: dict, params: dict) -> None:
                       + (f" (capped at {MAX_TARGET_HOSTS:,})"
                          if len(targets) >= MAX_TARGET_HOSTS else ""))
         _log_unsent(job)
+        _log_quiet(job)
         foreign = ip_client.foreign_status()
         if by_ip and not found and foreign:
             # Registered with a BBMD: behind NAT or a VPN it can be the only way
@@ -2619,6 +2674,16 @@ def _presence(job: dict, params: dict) -> None:
         row = _row_from_iam(iam, used)
         existing = job["rows"].get(row["key"])
         if existing:
+            if (existing["network"], existing["remote_mac"]) != (
+                    row["network"], row["remote_mac"]) and used == "mstp":
+                # Same router, same instance, different device: reads and writes
+                # could reach either one.
+                existing["status"] = "conflict"
+                existing["detail"] = (
+                    f"Two devices reached through {row['address']} both use "
+                    f"instance {row['instance']}. One of them is misconfigured.")
+                _scan_log(job, "conflict", existing["detail"],
+                          instance=row["instance"])
             continue
         # Same instance from a second address is a duplicate identity -- a real
         # commissioning fault, and never something to overwrite silently.
@@ -2905,6 +2970,7 @@ def _scan_params(source) -> dict:
         "broadcasts": broadcasts,
         "networks": parse_networks(raw_networks),
         "global": _flag("global", "disc_global"),
+        "quiet": _flag("quiet", "disc_quiet"),
         "reverify": _flag("reverify", "disc_reverify"),
         "report_missing": _flag("missing", "disc_report_missing"),
         "previous": set(inv.known_instances()),
@@ -3104,7 +3170,10 @@ def api_discover():
         if not mstp_connected():
             return jsonify({"error": "MS/TP is not connected"}), 400
         try:
-            found = mstp_who_is(timeout)
+            found = mstp_who_is(
+                timeout, networks=parse_networks(saved.get("disc_networks") or
+                                                 saved.get("route_networks") or ""),
+                global_broadcast=_flag("global", "disc_global"))
         except Exception as exc:  # noqa: BLE001
             return jsonify({"error": str(exc)}), 502
         # MS/TP Who-Is is a plain broadcast, so a device-instance range is
@@ -3136,6 +3205,8 @@ def api_discover():
                             or saved.get("route_networks") or "")
         routed = dict(networks=parse_networks(raw_networks),
                       global_broadcast=_flag("global", "disc_global"))
+        if not by_ip and _flag("quiet", "disc_quiet"):
+            routed.update(quiet=True, expected=_expected_ip_devices())
         try:
             found = ip_client.who_is(targets=targets, ranges=ranges, timeout=timeout,
                                      broadcasts=extra or None, unicast_only=by_ip,
@@ -3241,6 +3312,8 @@ def api_device():
         except ValueError:
             only_types = None
     try:
+        if kind == "mstp":
+            _refuse_when_listening()
         payload = load_device(address, instance, refresh=refresh,
                               only_types=only_types)
     except Exception as exc:  # noqa: BLE001
@@ -3250,6 +3323,13 @@ def api_device():
         iam = {"device_instance": instance, "address": address[0] if kind == "ip" else "",
                "port": address[1] if kind == "ip" else 0, "vendor_id": None,
                "mac": address if kind == "mstp" else None}
+        if kind == "mstp" and mstp_connected():
+            try:
+                route = MSTP["transport"].route_to(address, instance)
+            except (KeyError, AttributeError):
+                route = None
+            if route:
+                iam["snet"], iam["sadr"] = route
         payload["device"] = read_device_summary(address, iam)
     payload["loaded_at"] = time.strftime("%H:%M:%S")
     return jsonify(payload)
@@ -3325,6 +3405,7 @@ def api_cache_clear():
         MERGED_UNSUPPORTED.clear()
         with _PACERS_GUARD:
             _PACERS.clear()
+        inv.forget_paces()
     if what in ("all", "disk"):
         folder = os.path.join(_data_dir(), "devices")
         try:
@@ -3762,6 +3843,7 @@ def api_mstp_connect():
     baud = _int_field(body, "baud", 38400, 1200, 115200, "baud rate")
     mac = _int_field(body, "mac", 1, 0, 255, "MAC address")
     max_master = _int_field(body, "max_master", 127, 1, 127, "max master")
+    listen_only = str(body.get("listen_only", "")).lower() in ("1", "true", "yes", "on")
 
     if not port:
         return jsonify({"error": "serial port is required"}), 400
@@ -3787,7 +3869,8 @@ def api_mstp_connect():
         MSTP["error"] = f"Could not open {port}: {exc}"
         return jsonify({"error": MSTP["error"]}), 502
 
-    transport = MstpTransport(serial_port, mac=mac, max_master=max_master)
+    transport = MstpTransport(serial_port, mac=mac, max_master=max_master,
+                              listen_only=listen_only)
     transport.start()
     MSTP.update({
         "transport": transport,

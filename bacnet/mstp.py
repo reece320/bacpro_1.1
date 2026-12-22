@@ -13,6 +13,7 @@ from __future__ import annotations
 
 import threading
 import time
+from collections import deque
 from typing import Optional
 
 # Frame types
@@ -43,6 +44,10 @@ N_POLL = 50                  # token passes between maintenance Poll-For-Master
 N_RETRY_TOKEN = 1
 N_MIN_OCTETS = 4             # octets that prove another node is transmitting
 N_MAX_INFO_FRAMES = 1
+T_SEGMENT = 2.0              # clause 5.4.4: at least this long between segments
+MAX_SEGMENTS = 64            # what MSTP_SEGS_APDU advertises
+SEGMENT_WINDOW = 16          # largest actual-window-size granted
+GLOBAL_NETWORK = 0xFFFF
 
 # Kept for callers that imported the old names.
 T_POLL_TIMEOUT = T_USAGE_TIMEOUT
@@ -183,11 +188,33 @@ def npdu_to_apdu(npdu: bytes) -> Optional[bytes]:
     return npdu[offset:] if offset < len(npdu) else None
 
 
-def apdu_to_npdu(apdu: bytes, expecting_reply: bool = False) -> bytes:
-    """NPCI for a local MS/TP APDU.  A confirmed request sets the
+def apdu_to_npdu(apdu: bytes, expecting_reply: bool = False,
+                 route: Optional[tuple] = None) -> bytes:
+    """NPCI for an MS/TP APDU.  A confirmed request sets the
     data-expecting-reply bit (clause 6.2.2), which is what entitles the
-    responder to answer inside Treply_delay or send Reply Postponed."""
-    return bytes([0x01, 0x04 if expecting_reply else 0x00]) + apdu
+    responder to answer inside Treply_delay or send Reply Postponed.
+
+    ``route`` is ``(network, mac)`` for a device beyond a router on this trunk;
+    an empty mac is a broadcast on that network."""
+    control = 0x04 if expecting_reply else 0x00
+    if route is None:
+        return bytes([0x01, control]) + apdu
+    net, mac = route
+    return (bytes([0x01, control | 0x20, net >> 8, net & 0xFF, len(mac)])
+            + bytes(mac) + b"\xff" + apdu)
+
+
+def npdu_source(npdu: bytes) -> Optional[tuple]:
+    """``(network, mac)`` of a device beyond a router, ``None`` for a local one."""
+    if len(npdu) < 2 or not npdu[1] & 0x08:
+        return None
+    offset = 2
+    if npdu[1] & 0x20:
+        offset += 3 + npdu[4]
+    if len(npdu) < offset + 3 or len(npdu) < offset + 3 + npdu[offset + 2]:
+        return None
+    return ((npdu[offset] << 8) | npdu[offset + 1],
+            bytes(npdu[offset + 3:offset + 3 + npdu[offset + 2]]))
 
 
 # ---------------------------------------------------------------------------
@@ -212,11 +239,17 @@ class MstpTransport:
       Not Expecting Reply frame when the responder holds the token.
     * Only frames addressed to this node (or broadcast) are taken, and a reply
       must come from the node the request went to.
+
+    With ``listen_only`` the node never transmits: it does not claim or accept
+    the token and does not answer a poll, so it cannot disturb a live trunk.  It
+    still decodes everything it hears.
     """
 
     def __init__(self, serial_port, mac: int = 1, max_master: int = 127,
-                 device_instance: int = 999999, name: str = "bacpro"):
+                 device_instance: int = 999999, name: str = "bacpro",
+                 listen_only: bool = False):
         self.serial = serial_port
+        self.listen_only = listen_only
         self.mac = mac
         self.max_master = max(1, min(max_master, 127))
         self.device_instance = device_instance
@@ -256,13 +289,22 @@ class MstpTransport:
         # Every MAC heard on the wire -> when, and whether it passes the token.
         # A device can be alive on the trunk and still not answer Who-Is.
         self._heard: dict[int, dict] = {}
+        # (mac, device instance) -> (network, mac) beyond a router, or None for
+        # a device on this trunk.  Learned from every I-Am.
+        self._routes: dict[tuple, Optional[tuple]] = {}
+        # Time between two tokens to the same node: how long the trunk takes to
+        # go round.
+        self._loop_mac: Optional[int] = None
+        self._loop_at = 0.0
+        self._loops: deque = deque(maxlen=20)
+        self._started_at = time.monotonic()
 
         self.state = "idle"
         self.stats = {
             "tokens": 0, "frames_sent": 0, "frames_received": 0,
             "crc_errors": 0, "timeouts": 0, "polls": 0,
             "postponed": 0, "tokens_generated": 0, "frames_not_for_us": 0,
-            "routed_ignored": 0,
+            "segments": 0,
         }
 
     # -- lifecycle ---------------------------------------------------------
@@ -270,7 +312,7 @@ class MstpTransport:
         if self._running:
             return
         self._running = True
-        self._rx_at = time.monotonic()
+        self._rx_at = self._started_at = time.monotonic()
         self._thread = threading.Thread(target=self._run, daemon=True)
         self._thread.start()
 
@@ -333,9 +375,11 @@ class MstpTransport:
             if frame_type in ("bad-crc", "bad-length"):
                 self.stats["crc_errors"] += 1
                 continue
-            if src == self.mac:
+            if src == self.mac and not self.listen_only:
                 continue        # our own frame echoed back by the adapter
             self.stats["frames_received"] += 1
+            if frame_type == FRAME_TOKEN:
+                self._time_token(dest)
             if src != BROADCAST_MAC:
                 self._heard[src] = {
                     "at": time.monotonic(),
@@ -354,7 +398,19 @@ class MstpTransport:
                 return frame
             time.sleep(0.001)
 
+    def _time_token(self, dest: int):
+        now = time.monotonic()
+        if dest == self._loop_mac:
+            self._loops.append(now - self._loop_at)
+        elif self._loop_mac is not None and now - self._loop_at < 10.0:
+            return
+        else:
+            self._loops.clear()          # that node left the trunk: watch another
+        self._loop_mac, self._loop_at = dest, now
+
     def _send(self, frame_type: int, dest: int, data: bytes = b""):
+        if self.listen_only:
+            raise MstpError("listen-only: nothing is transmitted")
         frame = build_frame(frame_type, dest, self.mac, data)
         gap = self._turnaround - (time.monotonic() - self._rx_at)
         if gap > 0:
@@ -378,6 +434,13 @@ class MstpTransport:
                 frame, self._pending = self._pending, None
                 if frame is None:
                     frame = self._next_frame()
+                if self.listen_only:
+                    self.state = "listening"
+                    if frame is None:
+                        time.sleep(0.001)
+                    else:
+                        self._overhear(frame)
+                    continue
                 if frame is not None:
                     self._idle_frame(frame)
                 elif self._silence() >= T_NO_TOKEN:
@@ -388,6 +451,14 @@ class MstpTransport:
             except Exception:  # noqa: BLE001 - never let the bus thread die
                 self.state = "error"
                 time.sleep(0.05)
+
+    def _overhear(self, frame):
+        """Listen-only: note any I-Am that goes past, and nothing else."""
+        frame_type, _dest, src, data = frame
+        if frame_type in (FRAME_DATA_EXPECTING_REPLY, FRAME_DATA_NOT_EXPECTING_REPLY):
+            apdu = npdu_to_apdu(data)
+            if apdu and len(apdu) >= 2 and apdu[:2] == b"\x10\x00":
+                self._record_iam(apdu, src, npdu_source(data))
 
     def _idle_frame(self, frame):
         """IDLE state: react to one frame (clause 9.5.6.2)."""
@@ -413,13 +484,8 @@ class MstpTransport:
         apdu = npdu_to_apdu(data)
         if not apdu:
             return False
-        if data[1] & 0x08:
-            # Source specifier: this came through a router from another
-            # network, and ``src`` is the router's MAC, not the device's.  This
-            # client cannot address a routed device, and listing it under the
-            # router's MAC would read the router's points as the device's.
-            self.stats["routed_ignored"] += 1
-            return False
+        # Set when this came through a router: ``src`` is then the router's MAC.
+        source = npdu_source(data)
         pdu_type = apdu[0] & 0xF0
         if (frame_type == FRAME_DATA_EXPECTING_REPLY and dest == self.mac
                 and pdu_type == 0x00 and len(apdu) >= 4):
@@ -427,9 +493,9 @@ class MstpTransport:
             # with Reject unrecognized-service rather than leave the requester
             # waiting out its timeout.
             self._send(FRAME_DATA_NOT_EXPECTING_REPLY, src,
-                       apdu_to_npdu(bytes([0x60, apdu[2], 9])))
+                       apdu_to_npdu(bytes([0x60, apdu[2], 9]), route=source))
             return False
-        return self._handle_apdu(apdu, src, dest)
+        return self._handle_apdu(apdu, src, dest, source)
 
     # -- token holder: USE_TOKEN .. PASS_TOKEN ------------------------------
     def _hold_token(self, state: str):
@@ -466,7 +532,8 @@ class MstpTransport:
                       else FRAME_DATA_NOT_EXPECTING_REPLY)
         try:
             self._send(frame_type, request["dest"],
-                       apdu_to_npdu(request["apdu"], expecting))
+                       apdu_to_npdu(request["apdu"], expecting,
+                                    request.get("route")))
         except MstpError as exc:
             self._fail(request, exc)
             return "done"
@@ -485,6 +552,12 @@ class MstpTransport:
             frame = self._next_frame()
             if frame is None:
                 if self._silence() >= T_REPLY_TIMEOUT:
+                    if request.get("route"):
+                        # The device is on another network: the router still has
+                        # to ask it.  Not every router says Reply Postponed, so
+                        # let the request run to its own timeout.
+                        self._frame_count = self._max_info_frames
+                        return "done"
                     self.stats["timeouts"] += 1
                     self._fail(request, MstpTimeout(
                         f"no MS/TP reply from MAC {request['dest']} within "
@@ -665,11 +738,12 @@ class MstpTransport:
             time.sleep(0.001)
 
     # -- APDU layer ----------------------------------------------------------
-    def _handle_apdu(self, apdu: bytes, src: int, dest: int = None) -> bool:
+    def _handle_apdu(self, apdu: bytes, src: int, dest: int = None,
+                     source: Optional[tuple] = None) -> bool:
         pdu_type = apdu[0] & 0xF0
 
         if pdu_type == 0x10 and len(apdu) >= 2 and apdu[1] == 0x00:
-            self._record_iam(apdu, src)
+            self._record_iam(apdu, src, source)
             return False
 
         if pdu_type in (0x20, 0x30, 0x50, 0x60, 0x70) and len(apdu) >= 2:
@@ -679,7 +753,12 @@ class MstpTransport:
             with self._request_lock:
                 for request in self._requests:
                     if (request.get("invoke") == invoke and request.get("awaiting")
-                            and request.get("dest") == src):
+                            and request.get("dest") == src
+                            and request.get("route") == source):
+                        if pdu_type == 0x30 and apdu[0] & 0x08:
+                            apdu = self._segment(request, apdu)
+                            if apdu is None:
+                                return True          # more to come
                         request["response"] = apdu
                         request["awaiting"] = False
                         self._requests.remove(request)
@@ -687,7 +766,52 @@ class MstpTransport:
                         return True
         return False
 
-    def _record_iam(self, apdu: bytes, src: int):
+    def _segment(self, request: dict, apdu: bytes) -> Optional[bytes]:
+        """One segment of a ComplexACK (clause 5.4.4); the whole ACK once the
+        last has arrived, ``None`` until then.  Called with the request lock held.
+
+        Same rules as the IP client: acknowledge the first segment, the end of
+        each window and the last one, and answer one out of order with a
+        negative SegmentACK naming the last good one.  The SegmentACK waits for
+        the token like any other frame, ahead of the queued requests.
+        """
+        if len(apdu) < 5:
+            return None
+        self.stats["segments"] += 1
+        more = bool(apdu[0] & 0x04)
+        invoke, seq, proposed, service = apdu[1], apdu[2], apdu[3], apdu[4]
+        held = request.get("segments")
+        if held is None:
+            if seq != 0:
+                return None
+            held = request["segments"] = {
+                "data": bytearray(), "count": 0, "start": 0,
+                "window": max(1, min(proposed or 1, SEGMENT_WINDOW))}
+        # Each segment restarts the clock.
+        request["sent_at"] = request["segment_at"] = time.monotonic()
+        request["timeout"] = max(request["timeout"], T_SEGMENT)
+
+        good = seq == held["count"] & 0xFF
+        if good:
+            held["data"] += apdu[5:]
+            held["count"] += 1
+        last = (held["count"] - 1) & 0xFF
+        done = good and not more
+        if (not good or done or held["count"] == 1
+                or (last - held["start"]) & 0xFF >= held["window"]):
+            held["start"] = last
+            self._requests.insert(0, {
+                "apdu": bytes([0x40 if good else 0x42, invoke, last, held["window"]]),
+                "dest": request["dest"], "route": request.get("route"),
+                "expecting_reply": False, "timeout": T_SEGMENT,
+                "event": threading.Event(), "sent": False, "awaiting": False})
+        if done:
+            return bytes([0x30, invoke, service]) + bytes(held["data"])
+        if held["count"] >= MAX_SEGMENTS:
+            return bytes([0x70, invoke, 1])          # Abort buffer-overflow
+        return None
+
+    def _record_iam(self, apdu: bytes, src: int, source: Optional[tuple] = None):
         # Share the IP decoder: an I-Am is an I-Am whichever link it arrived
         # on, and the tag octet before the object identifier must be skipped.
         from .client import parse_iam
@@ -697,7 +821,10 @@ class MstpTransport:
             return
         instance, max_apdu, segmentation, vendor = parsed
         with self._iam_lock:
+            self._routes[(src, instance)] = source
             self._iams.append({
+                "snet": source[0] if source else None,
+                "sadr": source[1] if source else None,
                 "device_instance": instance,
                 "max_apdu": max_apdu,
                 "segmentation": segmentation,
@@ -739,7 +866,10 @@ class MstpTransport:
                     expired.append(request)
         for request in expired:
             self.stats["timeouts"] += 1
-            if request.get("postponed"):
+            if request.get("route"):
+                message = (f"no reply from network {request['route'][0]} through "
+                           f"the router at MAC {request['dest']}")
+            elif request.get("postponed"):
                 message = (f"MAC {request['dest']} postponed its reply and "
                            "never sent it")
             else:
@@ -755,14 +885,17 @@ class MstpTransport:
 
     # -- public API --------------------------------------------------------
     def request(self, apdu: bytes, dest: int, expecting_reply: bool = True,
-                timeout: float = 3.0) -> bytes:
+                timeout: float = 3.0, route: Optional[tuple] = None) -> bytes:
         if not self._running:
             raise MstpError("MS/TP transport is not running")
+        if self.listen_only:
+            raise MstpError("MS/TP is connected in listen-only mode, which never "
+                            "transmits. Reconnect without it to scan or read.")
         request = {
             "apdu": apdu, "dest": dest, "expecting_reply": expecting_reply,
             "timeout": timeout, "event": threading.Event(),
             "response": None, "error": None, "sent": False, "awaiting": False,
-            "invoke": None, "postponed": False,
+            "invoke": None, "postponed": False, "route": route,
         }
         with self._request_lock:
             self._requests.append(request)
@@ -770,7 +903,13 @@ class MstpTransport:
         # on a trunk of slaves the first token takes max_master polls to find
         # there is no other master.
         token_wait = T_NO_TOKEN + (self.max_master + 1) * (T_USAGE_TIMEOUT + 0.01)
-        if not request["event"].wait(timeout + token_wait):
+        limit = timeout + token_wait
+        deadline = time.monotonic() + limit
+        while not request["event"].wait(max(0.0, deadline - time.monotonic())):
+            progress = request.get("segment_at", 0.0) + limit
+            if progress > time.monotonic():
+                deadline = progress          # a long reply is still arriving
+                continue
             self._finish(request)
             if request.get("sent"):
                 raise MstpTimeout(f"no MS/TP reply from MAC {dest}")
@@ -780,7 +919,13 @@ class MstpTransport:
         return request["response"] or b""
 
     def who_is(self, low: Optional[int] = None, high: Optional[int] = None,
-               timeout: float = 3.0) -> list[dict]:
+               timeout: float = 3.0, networks=None,
+               global_broadcast: bool = True) -> list[dict]:
+        """Who-Is on this trunk and, through its routers, beyond it.
+
+        A plain broadcast stops at a router; one addressed to the global network
+        (DNET 0xFFFF) is passed on.  ``networks`` are asked by number as well, for
+        a router that does not forward the global one."""
         from . import encoding as enc
 
         apdu = bytes([0x10, 0x08])
@@ -792,31 +937,79 @@ class MstpTransport:
             self._iams.clear()
         # Asked three times over the window: MS/TP does not retry a broadcast,
         # so one corrupted frame used to hide a device for the whole scan.
+        # The middle one is a plain local broadcast, for devices that ignore a
+        # request carrying a network number.
+        beyond = [(int(net), b"") for net in networks or []]
+        everyone = [(GLOBAL_NETWORK, b"")] if global_broadcast else [None]
         started = time.monotonic()
         for burst in range(3 if timeout >= 1.0 else 1):
             pause = started + burst * timeout / 3.0 - time.monotonic()
             if pause > 0:
                 time.sleep(pause)
-            self.request(apdu, BROADCAST_MAC, expecting_reply=False, timeout=timeout)
+            for route in ([None] if burst == 1 else everyone + beyond):
+                self.request(apdu, BROADCAST_MAC, expecting_reply=False,
+                             timeout=timeout, route=route)
         time.sleep(max(0.0, started + timeout - time.monotonic()))
         with self._iam_lock:
             records = list(self._iams)
-        # By instance *and* MAC: two devices sharing an instance is a fault the
-        # operator has to see, not a repeat to drop.
+        # By instance *and* address: two devices sharing an instance is a fault
+        # the operator has to see, not a repeat to drop.
         unique = {}
         for record in records:
-            unique.setdefault((record["device_instance"], record["mac"]), record)
+            unique.setdefault((record["device_instance"], record["mac"],
+                               record["snet"], record["sadr"]), record)
         return list(unique.values())
 
     def heard(self, within: float = 60.0) -> list[dict]:
         """MACs heard on the trunk lately, lowest first."""
         now = time.monotonic()
-        return [{"mac": mac, "master": seen["master"]}
+        with self._iam_lock:
+            instance = {mac: inst for (mac, inst), route in self._routes.items()
+                        if route is None}
+        return [{"mac": mac, "master": seen["master"], "instance": instance.get(mac)}
                 for mac, seen in sorted(dict(self._heard).items())
                 if now - seen["at"] <= within]
 
+    def route_to(self, mac: int, instance: int) -> Optional[tuple]:
+        """Where *instance* is, reached through *mac*: ``None`` on this trunk,
+        ``(network, mac)`` beyond a router.  Raises ``KeyError`` if never seen."""
+        with self._iam_lock:
+            return self._routes[(mac, instance)]
+
+    def set_route(self, mac: int, instance: int, route: Optional[tuple]) -> None:
+        with self._iam_lock:
+            self._routes[(mac, instance)] = route
+
+    def free_mac(self) -> Optional[int]:
+        """The lowest address nobody has been heard using.  A slave is only
+        heard when a master talks to it, so this is a suggestion."""
+        used = {node["mac"] for node in self.heard(within=600.0)}
+        return next((mac for mac in range(1, 128) if mac not in used), None)
+
+    def advice(self) -> Optional[str]:
+        """What the wire looks like, in words, when it does not look right."""
+        frames, bad = self.stats["frames_received"], self.stats["crc_errors"]
+        if time.monotonic() - self._started_at < 3.0:
+            return None
+        if not self._rx_octets:
+            return ("Nothing heard. Check the wiring, the adapter and that the "
+                    "trunk is powered.")
+        if not frames:
+            return ("Data heard but no valid frames. Usually the wrong baud rate, "
+                    "or the + and \u2212 wires swapped.")
+        if bad > 5 and bad > 0.05 * frames:
+            return (f"{bad} damaged frames against {frames} good ones. Check "
+                    "termination, bias, shielding and for two devices on one MAC.")
+        return None
+
     def status(self) -> dict:
+        loops = list(self._loops)
         return {
+            "listen_only": self.listen_only,
+            "free_mac": self.free_mac(),
+            "advice": self.advice(),
+            "token_loop_ms": (round(1000 * sum(loops) / len(loops))
+                              if loops else None),
             "running": self._running,
             "mac": self.mac,
             "max_master": self.max_master,
@@ -836,14 +1029,65 @@ class MstpClient:
     def __init__(self, transport: MstpTransport):
         self.transport = transport
         self._invoke = 0
+        self._route_lock = threading.Lock()
 
     def _next_invoke(self) -> int:
         self._invoke = (self._invoke % 255) + 1
         return self._invoke
 
-    # ``device`` is accepted for parity with BacnetClient.  On MS/TP a MAC is
-    # one device, so there is no route to choose; the server passes it on
-    # every call, and without it every MS/TP read and write raised TypeError.
+    def _route(self, mac: int, device) -> Optional[tuple]:
+        """How to address *device* at *mac*: ``None`` on the trunk itself,
+        ``(network, mac)`` beyond the router at that MAC.
+
+        A router and everything behind it share one MAC, so a read or write for
+        an instance never seen there (the tool was restarted, say) must not just
+        be sent: it would reach the router's own points.  Ask who has it first.
+        """
+        from .client import BacnetError
+
+        if device is None:
+            return None
+        device = int(device)
+        try:
+            return self.transport.route_to(mac, device)
+        except KeyError:
+            pass
+        with self._route_lock:
+            for net in (GLOBAL_NETWORK, None):
+                try:
+                    return self.transport.route_to(mac, device)
+                except KeyError:
+                    pass
+                from . import encoding as enc
+                self.transport.request(
+                    bytes([0x10, 0x08]) + enc.ctx_uint(0, device)
+                    + enc.ctx_uint(1, device), BROADCAST_MAC,
+                    expecting_reply=False, timeout=1.0,
+                    route=None if net is None else (net, b""))
+                deadline = time.monotonic() + 1.0
+                while time.monotonic() < deadline:
+                    try:
+                        return self.transport.route_to(mac, device)
+                    except KeyError:
+                        time.sleep(0.01)
+            # Nobody claims it.  A device with I-Am switched off still knows its
+            # own name; anything else at this MAC is not the one we were asked for.
+            found = self.identify([mac])
+            if found and found[0]["device_instance"] != device:
+                raise BacnetError(
+                    f"Device {device} was not found at MS/TP MAC {mac}, which is "
+                    f"device {found[0]['device_instance']}. Scan again.")
+            self.transport.set_route(mac, device, None)
+            return None
+
+    def _find(self, mac: int, device) -> Optional[tuple]:
+        from .client import BacnetTimeout
+        try:
+            return self._route(mac, device)
+        except MstpError as exc:
+            raise BacnetTimeout(str(exc)) from exc
+
+    # ``device`` picks between a node on the trunk and the devices behind it.
     def read_property(self, mac: int, obj_type: int, instance: int,
                       prop_id: int, array_index: Optional[int] = None,
                       timeout: float = 3.0, retries: int = 1, device=None):
@@ -851,6 +1095,7 @@ class MstpClient:
         from .client import (MSTP_SEGS_APDU, BacnetError, BacnetTimeout,
                              apdu_failure, confirmed_header, parse_complex_ack)
 
+        route = self._find(mac, device)
         last_error = None
         for _ in range(retries + 1):
             invoke = self._next_invoke()
@@ -860,7 +1105,8 @@ class MstpClient:
             if array_index is not None:
                 apdu += enc.ctx_uint(2, array_index)
             try:
-                response = self.transport.request(apdu, mac, True, timeout)
+                response = self.transport.request(apdu, mac, True, timeout,
+                                                  route=route)
             except MstpError as exc:
                 last_error = BacnetTimeout(str(exc))
                 continue
@@ -894,7 +1140,9 @@ class MstpClient:
                 continue
             if (isinstance(value, dict) and value.get("type") == 8
                     and value.get("instance") != 4194303):
+                self.transport.set_route(mac, value["instance"], None)
                 found.append({"device_instance": value["instance"],
+                              "snet": None, "sadr": None,
                               "max_apdu": None, "segmentation": None,
                               "vendor_id": None, "mac": mac,
                               "address": f"MS/TP {mac}", "port": 0,
@@ -903,31 +1151,25 @@ class MstpClient:
 
     def read_property_multiple(self, mac: int, specs, timeout: float = 4.0,
                                retries: int = 0, device=None):
-        """ReadPropertyMultiple over MS/TP.
-
-        MS/TP frames are capped at 501 octets, so a large response would have to
-        be segmented and this client does not implement segmentation.  Rather
-        than return a half-parsed answer it raises, and the caller falls back to
-        ReadProperty -- which is exactly what a commissioning tool should do on
-        a bus that cannot carry the big response.
-        """
+        """ReadPropertyMultiple over MS/TP.  A reply too long for one 501-octet
+        frame arrives in segments, which the transport puts back together."""
         from .client import (MSTP_SEGS_APDU, BacnetError, BacnetTimeout,
-                             encode_rpm, parse_rpm_ack)
+                             apdu_failure, encode_rpm, parse_rpm_ack)
 
+        route = self._find(mac, device)
         last_error = None
         for _ in range(retries + 1):
             invoke = self._next_invoke()
             apdu = encode_rpm(invoke, specs, MSTP_SEGS_APDU)
             try:
-                response = self.transport.request(apdu, mac, True, timeout)
+                response = self.transport.request(apdu, mac, True, timeout,
+                                                  route=route)
             except MstpError as exc:
                 last_error = BacnetTimeout(str(exc))
                 continue
             if not response:
                 last_error = BacnetTimeout("empty MS/TP response")
                 continue
-            if response[0] & 0x08:
-                raise BacnetError("segmented MS/TP response is not supported")
             pdu_type = response[0] & 0xF0
             if pdu_type == 0x30:
                 if len(response) >= 3 and response[2] == 0x0E:
@@ -961,6 +1203,7 @@ class MstpClient:
         from .client import (MSTP_SEGS_APDU, BacnetError, BacnetTimeout,
                              apdu_failure, confirmed_header)
 
+        route = self._find(mac, device)
         invoke = self._next_invoke()
         apdu = confirmed_header(invoke, 0x0F, MSTP_SEGS_APDU)
         apdu += enc.ctx_objid(0, obj_type, instance)
@@ -971,7 +1214,7 @@ class MstpClient:
         if priority is not None:
             apdu += enc.ctx_uint(4, priority)
         try:
-            response = self.transport.request(apdu, mac, True, timeout)
+            response = self.transport.request(apdu, mac, True, timeout, route=route)
         except MstpTimeout as exc:
             if "waiting for the token" in str(exc):
                 raise BacnetTimeout(f"{exc}. Nothing was sent, so nothing was "

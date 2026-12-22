@@ -236,22 +236,11 @@ def test_mstp_master_without_i_am_is_still_found(server, monkeypatch):
         found = server.mstp_who_is(1.0)
         assert asked == [(2, 8, 4194303, 75)]
         assert [(r["mac"], r["device_instance"]) for r in found] == [(2, 1234)]
-        assert {"mac": 2, "master": True} in transport.status()["heard"]
+        assert {"mac": 2, "master": True,
+                "instance": 1234} in transport.status()["heard"]
     finally:
         transport.stop()
         slave.stop()
-
-
-def test_mstp_routed_i_am_is_not_listed_under_the_router():
-    _trunk, ports = make_trunk(1)
-    transport = MstpTransport(ports[0], mac=1)
-    i_am = bytes([0x10, 0x00, 0xC4, 0x02, 0x00, 0x03, 0xE9,
-                  0x22, 0x01, 0xE0, 0x91, 0x03, 0x21, 0x08])
-    routed = bytes([0x01, 0x08, 0x00, 0x64, 0x01, 0x05]) + i_am   # net 100, MAC 5
-    transport._deliver(FRAME_DATA_NOT_EXPECTING_REPLY, 255, 3, routed)
-    assert transport._iams == [] and transport.stats["routed_ignored"] == 1
-    transport._deliver(FRAME_DATA_NOT_EXPECTING_REPLY, 255, 3, b"\x01\x00" + i_am)
-    assert [r["mac"] for r in transport._iams] == [3]
 
 
 def test_mstp_hears_nodes_that_never_address_us():
@@ -259,4 +248,4 @@ def test_mstp_hears_nodes_that_never_address_us():
     transport = MstpTransport(ports[0], mac=1)
     transport._buffer = build_frame(FRAME_TOKEN, 7, 4)
     assert transport._next_frame()[:3] == (FRAME_TOKEN, 7, 4)
-    assert transport.heard() == [{"mac": 4, "master": True}]
+    assert transport.heard() == [{"mac": 4, "master": True, "instance": None}]

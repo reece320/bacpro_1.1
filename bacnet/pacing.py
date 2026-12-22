@@ -12,6 +12,9 @@ and watches the round trip.  If replies take no longer with more requests in
 flight, the device is overlapping them and the limit rises.  If they take
 proportionally longer, the extra requests are only waiting in the device's
 queue, and the limit settles there (the idea behind TCP Vegas).
+
+The limit a device settled at is kept in the inventory, so the next session
+starts near it instead of feeling its way up from two again.
 """
 from __future__ import annotations
 
@@ -19,10 +22,11 @@ import threading
 import time
 
 START = 2
-CEILING = 16
+CEILING = 32
 MAX_WAIT = 10.0          # a slot is never waited for longer than this
 QUEUED_LOW = 1.0         # fewer requests than this waiting in the device: go up
 QUEUED_HIGH = 2.0        # more than this: come down
+JITTER = 0.010           # round-trip variation that means nothing
 IDLE_RESET = 30.0        # after this long unused, learn the round trip afresh
 RECOVERED = 6.0          # a reply this many times the best RTT was re-sent
 
@@ -36,6 +40,7 @@ class Pacer:
         self._best: dict = {}            # request kind -> quickest round trip
         self._used_at = 0.0
         self._ramping = True
+        self.settled = False             # has a ceiling been found yet?
         self._queued = 0.0
         self._cut_at = 0.0
         self._losses = 0
@@ -80,14 +85,18 @@ class Pacer:
             self._lost()                 # answered, but only after a re-send
             return
         self._losses = 0
-        self._queued = ahead * (1.0 - best / seconds)
+        # A few milliseconds either way is jitter, not a queue.
+        jitter = min(JITTER, best * 0.25)
+        self._queued = ahead * (1.0 - best / max(best, seconds - jitter))
         if self._queued < QUEUED_LOW:
             if ahead < int(self.limit):
                 return                   # a lone read says nothing about more
             step = 1.0 if self._ramping else 1.0 / self.limit
             self.limit = min(float(self.ceiling), self.limit + step)
+            self.settled = self.settled or self.limit >= self.ceiling
             return
         self._ramping = False
+        self.settled = True
         if self._queued > QUEUED_HIGH:
             self.limit = max(1.0, self.limit - 1.0 / self.limit)
 
@@ -96,6 +105,7 @@ class Pacer:
         the device.  Losses in a row, or on a device that was already
         queueing, mean too many requests."""
         self._ramping = False
+        self.settled = True
         self._losses += 1
         now = time.monotonic()
         if (self._losses >= 2 or self._queued >= QUEUED_LOW) and now - self._cut_at > 0.5:

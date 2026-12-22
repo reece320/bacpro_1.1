@@ -832,3 +832,24 @@ a status for every point.
   instance are both listed; MACs heard are shown under the link statistics.
   I-Ams from beyond a router on the trunk are counted, not listed under the
   router's MAC. Tested on the simulated trunk only.
+
+### MS/TP routers and long replies, listen-only, quiet scan (after 1.9.0)
+
+* **Devices beyond a router on an MS/TP trunk** are found, read and written.
+  Scans use the global broadcast and any network numbers in Settings; requests
+  carry the device's network and MAC. A device not seen since connecting is
+  looked up before anything is sent, so a write cannot land on the router's own
+  points instead.
+* **Segmented replies on MS/TP** are reassembled, so a long object list arrives in
+  one request from controllers that support it.
+* **Listen-only** connects to a trunk without ever transmitting: nodes heard,
+  device instances seen in I-Ams, token round trip, a MAC that looks free, and
+  a hint when the baud rate or wiring looks wrong. Scans and reads are refused.
+* **Quiet scan** (Settings, on by default) asks each network once per round
+  instead of up to eight times, in rounds that differ, and keeps asking while
+  replies are being lost. It falls back to the full scan if too little answers.
+  **Deep** next to Scan runs the full scan once.
+* **Pacing** allows for timing jitter, goes up to 32 single reads, and remembers
+  each controller's limit in the inventory for the next session.
+
+The MS/TP features are tested on the simulated trunk only.

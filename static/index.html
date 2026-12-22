@@ -156,6 +156,7 @@
               <button class="btn primary" id="scanBtn">
                 <svg class="ico"><use href="#i-radar"></use></svg> Scan
               </button>
+              <button class="btn" id="deepScanBtn" title="Asks in every form at once. More traffic: use it if a device seems to be missing.">Deep</button>
             </div>
           </div>
           <div class="sb-field" data-field="demo">
@@ -194,10 +195,16 @@
               <span>Max Master</span>
               <input id="maxMasterInput" type="number" min="1" max="127" value="127">
             </label>
+            <label class="check-row" title="Never transmits. Shows who is on the trunk, without joining it.">
+              <input id="listenOnlyInput" type="checkbox"> <span>Listen only (does not join the trunk)</span>
+            </label>
           </div>
           <div class="sb-field" data-field="mstpbtn">
             <button class="btn primary block" id="mstpBtn">
               <svg class="ico"><use href="#i-cable"></use></svg> Connect to bus
+            </button>
+            <button class="btn block" id="mstpScanBtn" style="margin-top:8px" hidden>
+              <svg class="ico"><use href="#i-radar"></use></svg> Scan trunk
             </button>
             <div class="mstp-status" id="mstpStatus">
               <span class="muted">Not connected</span>
