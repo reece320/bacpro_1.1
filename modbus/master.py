@@ -966,9 +966,10 @@ class ModbusMaster:
             return result
 
         # Serial: one request at a time, because the bus is shared.  The
-        # probe's own timeout applies and a silent unit is asked once: with
-        # the connection's 2 s timeout and a retry, a 247-unit sweep of a
-        # quiet line took 17 minutes.  A unit whose reply came back garbled
+        # probe's own timeout applies and a silent unit is asked once here
+        # (scan() asks it again after the first pass): with the connection's
+        # 2 s timeout and a retry, a 247-unit sweep of a quiet line took
+        # 17 minutes.  A unit whose reply came back garbled
         # (bad CRC, cut short, another unit's frame) is there but unheard:
         # it is asked once more, and if it garbles again it is reported as
         # garbled rather than counted silent.
@@ -1156,12 +1157,22 @@ class ModbusMaster:
         probe = (function, address, count)
         results: list[dict] = []
         if self.transport.kind == "rtu":
-            for unit in units:
-                results.append(self.probe_unit(unit, timeout, probe))
+            def ask(unit):
+                result = self.probe_unit(unit, timeout, probe)
                 if getattr(self.transport, "link_state", "up") != "up":
                     # Every unit would look absent: say what really happened.
                     raise mc.LinkLostError(self.transport.link_error
                                            or "The RS-485 converter stopped responding.")
+                return result
+
+            results = [ask(unit) for unit in units]
+            # One frame lost to noise is enough to miss a unit.  The silent
+            # ones are asked once more, after the pass rather than at once, so
+            # that a burst of noise does not take both requests.
+            for index, first in enumerate(results):
+                if first["status"] == "absent":
+                    results[index] = ask(first["unit"])
+                    results[index]["retried"] = True
             return results
 
         results = self._sweep_tcp(units, timeout, probe, max(1, int(workers)))

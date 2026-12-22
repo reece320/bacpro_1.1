@@ -535,10 +535,9 @@ behind the silent one's requests; if the device refuses the new one because it h
 freed the old one yet, the unit is asked again a quarter of a second later. Any unit still
 refused is asked once more at the end on bacpro's own connection, rather than written off
 at the first refusal. (v1.9 opened a new connection for every unit, 32 at once.) RTU
-sweeps are sequential, because the bus is. A silent unit is
-asked once (a second try would double a 247-unit sweep), so a unit that misses its one
-reply on a noisy line is counted as silent: scan again, or read the unit directly, before
-you decide it is not there. A unit whose reply comes back garbled (bad CRC, cut short, or
+sweeps are sequential, because the bus is. A unit that is silent is asked once more after the
+first pass, so one lost frame does not hide it; a full 247-unit sweep of a quiet line takes
+about twice as long as one pass, so narrow the range when you know it. A unit whose reply comes back garbled (bad CRC, cut short, or
 another unit's frame) is asked a second time; if it garbles again it is listed as
 **garbled**, which usually means the baud rate or parity is wrong, or the line is noisy.
 

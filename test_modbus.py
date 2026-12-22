@@ -362,7 +362,7 @@ def test_rtu_speed_and_framing():
         online = [r["unit"] for r in results if r["online"]]
         check("RTU sweep finds units 1 and 5", online == [1, 5], str(online))
         check("RTU sweep: absent units cost the sweep timeout, not 2 x 2 s",
-              elapsed < 8 * 0.15 + 2.0, f"{elapsed:.2f}s")
+              elapsed < 2 * 8 * 0.15 + 2.0, f"{elapsed:.2f}s")   # two passes
         check("RTU sweep identifies the units",
               all(r.get("identification") for r in results if r["online"]),
               str([r.get("identification") for r in results if r["online"]]))
