@@ -75,3 +75,13 @@ def test_a_refused_broadcast_does_not_fail_a_registration(client):
     bbmd = Bbmd(0x0060, 0)     # Distribute-Broadcast NAK, then the registration's OK
     assert client.register_foreign_device(bbmd.address)["ok"]
     bbmd.close()
+
+
+def test_a_refusal_is_not_called_a_length_error():
+    """bacpro said "incorrect length" for every BVLC NAK, for example when the
+    foreign device entry to delete was not in the table."""
+    from bacnet.client import BVLC_RESULT_CODES
+
+    refusals = {code: text for code, text in BVLC_RESULT_CODES.items() if code}
+    assert set(refusals) == {0x10, 0x20, 0x30, 0x40, 0x50, 0x60}
+    assert all("refused" in text and "length" not in text for text in refusals.values())

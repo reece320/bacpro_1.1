@@ -21,6 +21,12 @@ Fixes from a full review of 1.10.0. Each has a test that failed before it.
   background.
 - bacpro no longer closes itself while its page is only minimised or in a
   background tab (when it runs in a browser window it cannot track).
+- A BBMD that refuses a request is reported as refusing it. bacpro said
+  "incorrect length", which the reply does not mean.
+
+Tests: bacpro now also runs against bacnet-stack over BACnet/IP, through its
+BBMD and its MS/TP router, on a private network with real broadcasts, and
+tshark reads the captures (tests/test_interop_bacnet_stack.py, Linux CI).
 
 ## 1.10.0 (22 December 2026)
 

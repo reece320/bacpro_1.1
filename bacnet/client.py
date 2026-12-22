@@ -42,17 +42,16 @@ BVLC_BROADCAST = 0x0B
 from .errors import (ABORT_REASONS, ERROR_CLASSES, ERROR_CODES,  # noqa: E402,F401
                      REJECT_REASONS, abort_text, error_text, reject_text)
 
-# BVLC-Result codes (ASHRAE 135 Table 5-1)
+# BVLC-Result codes, as bacnet-stack's bvlc.h and Wireshark name them.  Each NAK
+# only says that the BBMD refused, never why.  [clause not verified]
 BVLC_RESULT_CODES = {
     0x0000: "successful completion",
-    0x0010: "write-BDT: incorrect length",
-    0x0011: "write-BDT: register foreign device full",
-    0x0020: "read-BDT: incorrect length",
-    0x0030: "register-foreign-device: incorrect length",
-    0x0031: "register-foreign-device: unsupported",
-    0x0040: "read-FDT: incorrect length",
-    0x0050: "delete-FDT-entry: incorrect length",
-    0x0060: "distribute-broadcast: incorrect length",
+    0x0010: "the BBMD refused to write its broadcast distribution table",
+    0x0020: "the BBMD refused to read out its broadcast distribution table",
+    0x0030: "the BBMD refused the foreign device registration",
+    0x0040: "the BBMD refused to read out its foreign device table",
+    0x0050: "the BBMD refused to delete the entry; it may not be in the table",
+    0x0060: "the BBMD refused to distribute the broadcast",
 }
 
 
