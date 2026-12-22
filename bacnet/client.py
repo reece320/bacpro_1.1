@@ -1427,6 +1427,42 @@ class BacnetClient:
                 return match["sock"]
         return None
 
+    def _other_senders(self, host: str, heard) -> list:
+        """The adapters' sockets worth trying for *host* after the best ones.
+
+        A reply comes back to the adapter the request left from, so an
+        adapter on another network only makes a silent controller cost one
+        more datagram per attempt.  Those are left out when it is certain:
+
+        * *host* is on an adapter's own subnet: only the adapters on it;
+        * an adapter's own socket heard the device (*heard*): none.
+
+        Otherwise every adapter is tried.  The routing table's choice alone is
+        not certain: with two default gateways it may name Wi-Fi for a
+        controller only the BACnet adapter's gateway reaches.
+        """
+        real = [e for e in self.socks
+                if e.get("role") == "send" and not e.get("loopback")]
+        try:
+            target = ipaddress.ip_address(host)
+        except ValueError:
+            return [e["sock"] for e in real]
+        on_link = []
+        for entry in real:
+            if not (entry.get("ip") and entry.get("netmask")):
+                continue
+            try:
+                net = ipaddress.ip_network(f"{entry['ip']}/{entry['netmask']}", strict=False)
+            except ValueError:
+                continue
+            if target in net:
+                on_link.append(entry["sock"])
+        if on_link:
+            return on_link
+        if heard is not None and heard.get("role") == "send":
+            return []
+        return [e["sock"] for e in real]
+
     def _os_source_ip(self, host: str):
         """The local address the OS routing table picks for *host*, or None.
 
@@ -1533,8 +1569,8 @@ class BacnetClient:
         # specific binding -- the server.  A controller then answered Who-Is
         # (a broadcast, which every listener receives) and "ignored" every
         # read.  After it: the socket that heard the device, the receiver
-        # (some stacks only answer requests sourced from 47808), then every
-        # adapter in turn for a multi-homed host.
+        # (some stacks only answer requests sourced from 47808), then the
+        # other adapters that could reach it (_other_senders).
         #
         # While another program shares the port (``shared_receiver``) the
         # receiver is left out: its replies go to <IP>:47808, which Windows
@@ -1542,15 +1578,14 @@ class BacnetClient:
         # them, and that program gets a Complex-ACK under an invoke ID bacpro
         # chose -- one it may match to a request of its own.
         sources = [self._sender_for(host)]
+        heard = None
         if route.get("local_port"):
-            for entry in self.socks:
-                if entry.get("port") == route["local_port"]:
-                    sources.append(entry["sock"])
-                    break
+            heard = next((e for e in self.socks
+                          if e.get("port") == route["local_port"]), None)
+            if heard:
+                sources.append(heard["sock"])
         sources.append(recv["sock"] if recv else self.sock)
-        for entry in self.socks:
-            if entry.get("role") == "send" and not entry.get("loopback"):
-                sources.append(entry["sock"])
+        sources.extend(self._other_senders(host, heard))
         unique = []
         for sock in sources:
             if sock is not None and all(sock is not u for u in unique):
