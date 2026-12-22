@@ -686,6 +686,14 @@ bacpro uses a fixed three-pane console layout:
 * **Modbus traffic** — a hex log of every request and response, with timings.
 * **Point drawer** — full point detail, priority array, and command panel. Until the
   priority array has been read its slots show as unknown, never as NULL.
+* **Update by change of value (COV)** — in **Settings → Polling**, off by default. BACnet/IP
+  controllers that support it report changes of the points on screen (32 at most) within
+  about a second, and the full poll runs five times less often. Each point takes a place in
+  the controller's own subscription table, which the BMS front end also uses, so bacpro
+  gives them back when the points leave the screen or bacpro closes, and within two minutes
+  if the laptop is simply unplugged. If a controller has no room, bacpro gives back every
+  place it took and goes on polling. A change smaller than the point's COV increment, a
+  point off the screen, or a controller that has gone quiet shows at the next full poll.
 * **Saved point lists** — bacpro keeps each controller's point names on disk, so a
   controller you have opened before shows its points at once and its values as they
   arrive. The header says **Saved list · checking names** until every name has been read
@@ -793,6 +801,7 @@ fastest way to learn the tool, and it is what the automated tests run against.
 ```
 run.py                  Desktop launcher: local server + app window, single instance
 server.py               Flask API + static hosting
+cov.py                  Change-of-value subscriptions for the points on screen
 settings.py             User settings: discovered object types, poll interval
 bacpro.spec             PyInstaller build definition
 build_windows.bat       One-click Windows build
@@ -920,6 +929,7 @@ unaffected; a web page open in the same browser cannot drive a scan or a write.
 | GET | `/api/diagnose` | Why a device that answered Who-Is ignores reads (`address`): which routes were tried and what came back |
 | GET | `/api/device` | Full object inventory for one device. `stats.list_state` is `unchecked` while the names come from a list saved by an earlier session; `quick=1` returns such a list before its values (`stats.values_pending`) |
 | POST | `/api/read` | Read one property (`address`, `object_type`, `instance`, `property`, optional `array_index`, `device_instance`) |
+| POST | `/api/cov` | Keep the points on screen (`points`: `[[type, instance], …]`) subscribed and return what changed after `since`; `state` is `off`, `starting`, `on` or `refused` |
 | POST | `/api/point/check` | Read one point's name and state labels again and correct the saved list (nothing is written). Answers `changed`, `was` and `point` |
 | GET | `/api/priority` | Read a point's 16-slot priority array (`commandable: false`, no array, for a value object that has none) |
 | GET | `/api/binary_texts` | Active_Text / Inactive_Text of a binary object (BI, BO, BV) |

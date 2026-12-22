@@ -77,6 +77,10 @@ MAX_SEGS_MAX_APDU = (0b110 << 4) | 0b0101
 MSTP_SEGS_APDU = 0b0011
 
 
+SUBSCRIBE_COV = 5            # confirmed service choice (bacpypes3 ConfirmedServiceChoice)
+UNCONFIRMED_COV = 2          # unconfirmed service choice
+
+
 def confirmed_header(invoke: int, service: int,
                      segs_apdu: int = MAX_SEGS_MAX_APDU) -> bytes:
     """The four octets that open every Confirmed-Request APDU we send.
@@ -284,6 +288,53 @@ def _decode_value_at(data: bytes, pos: int):
                 return value, n
         p = n
     raise ValueError("unterminated constructed value")
+
+
+@_malformed_is_value_error
+def parse_cov_notification(payload: bytes) -> dict:
+    """Decode the service data of a COV notification.
+
+    Raises ``ValueError`` when it is cut short or not laid out as one: a value
+    from half a notification must not reach the screen.
+    """
+    def number(pos, tag_number):
+        tag, context, length, voff, nxt = _tag_at(payload, pos)
+        if not context or tag != tag_number or not 1 <= length <= 4 or nxt > len(payload):
+            raise ValueError(f"expected context tag {tag_number} in a COV notification")
+        return int.from_bytes(payload[voff:voff + length], "big"), nxt
+
+    process_id, pos = number(0, 0)
+    device, pos = number(pos, 1)
+    monitored, pos = number(pos, 2)
+    remaining, pos = number(pos, 3)
+    tag, context, length, _voff, pos = _tag_at(payload, pos)
+    if not (context and tag == 4 and length == 6):
+        raise ValueError("COV notification has no list of values")
+    values = {}
+    while True:
+        tag, context, length, _voff, nxt = _tag_at(payload, pos)
+        if context and tag == 4 and length == 7:
+            break
+        prop, pos = number(pos, 0)
+        tag, context, length, _voff, nxt = _tag_at(payload, pos)
+        index = None
+        if context and tag == 1:
+            index, pos = number(pos, 1)
+        tag, context, length, _voff, _nxt = _tag_at(payload, pos)
+        if not (context and tag == 2 and length == 6):
+            raise ValueError("COV notification has a property without a value")
+        value, pos = enc._decode_value(payload, pos)
+        if index is None:
+            values[prop] = value
+        if pos < len(payload):
+            tag, context, length, _voff, _nxt = _tag_at(payload, pos)
+            if context and tag == 3 and length < 6:         # its priority
+                _priority, pos = number(pos, 3)
+    if device >> 22 != 8:
+        raise ValueError("COV notification does not name a device")
+    return {"process_id": process_id, "device": device & 0x3FFFFF,
+            "object_type": monitored >> 22, "object_instance": monitored & 0x3FFFFF,
+            "time_remaining": remaining, "values": values}
 
 
 @_malformed_is_value_error
@@ -619,6 +670,9 @@ class BacnetClient:
         self.pace_source = None
         self._gates: dict = {}
         self._windows: dict = {}
+        # Called with (address, parse_cov_notification's dict) for each
+        # UnconfirmedCOVNotification; it decides whether anyone asked for it.
+        self.cov_listener = None
         self._gate_lock = threading.Lock()
         self._suspects: dict = {}
         self._source_ips: dict = {}
@@ -1105,6 +1159,12 @@ class BacnetClient:
 
         if pdu_type == 0x10 and len(apdu) >= 2 and apdu[1] == 0x00:
             self._handle_iam(apdu, addr, info, via, local_port)
+            return
+
+        if pdu_type == 0x10 and len(apdu) >= 2 and apdu[1] == UNCONFIRMED_COV:
+            listener = self.cov_listener
+            if listener is not None:
+                listener(addr, parse_cov_notification(apdu[2:]))
             return
 
         if pdu_type == 0x30 and (apdu[0] & 0x08):
@@ -2994,6 +3054,25 @@ class BacnetClient:
     # ------------------------------------------------------------------
     # WriteProperty
     # ------------------------------------------------------------------
+    def subscribe_cov(self, address: tuple, obj_type: int, instance: int,
+                      process_id: int, lifetime: Optional[int],
+                      device: Optional[int] = None) -> None:
+        """Ask for unconfirmed notifications for *lifetime* seconds, or cancel
+        them (``lifetime=None``).  Asking again renews, so a retry is safe.
+        """
+        if lifetime is not None and int(lifetime) < 1:
+            # 0 means "for ever": a subscription bacpro might never cancel.
+            raise ValueError("a COV subscription needs a lifetime")
+
+        def build(invoke):
+            apdu = (confirmed_header(invoke, SUBSCRIBE_COV) + enc.ctx_uint(0, process_id)
+                    + enc.ctx_objid(1, obj_type, instance))
+            if lifetime is not None:
+                apdu += enc.ctx_bool(2, False) + enc.ctx_uint(3, int(lifetime))
+            return apdu
+        self._transact(build, address, 1.5, 1 if lifetime is not None else 0,
+                       f"SubscribeCOV {obj_type}:{instance}", device=device)
+
     def write_property(self, address: tuple, obj_type: int, instance: int,
                        prop_id: int, value, priority=None,
                        array_index=None, timeout=None, retries: int = 0,

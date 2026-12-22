@@ -28,6 +28,7 @@ from bacnet.constants import (
 )
 
 import audit_log
+import cov
 import inventory as inv
 import paths
 import settings
@@ -255,6 +256,10 @@ ip_client = BacnetClient(port=_SAVED_BACNET_PORT, bacnet_port=_SAVED_BACNET_PORT
 # Every BACnet/IP request obeys the "Network load" setting (requests in flight
 # per controller, per router, per routed controller); read at each request.
 ip_client.pace_source = lambda: settings.get("net_pace", "balanced")
+# Change-of-value updates for the points on screen, when the operator has
+# turned them on.
+COV = cov.CovManager(ip_client.subscribe_cov)
+ip_client.cov_listener = COV.note
 
 # ---------------------------------------------------------------------------
 # UDP 47808 ownership (ported from claude/vigilant-pasteur-20dy6u, 041569a)
@@ -2807,6 +2812,33 @@ def _save_device_cache(key: str, meta: dict, inst: int) -> None:
         pass
 
 
+def _with_report(row: dict, values: dict) -> dict:
+    """*row* with what the controller reported for it (COV)."""
+    row = dict(row)
+    present = values.get(PROPERTIES["present-value"])
+    if present is not None:
+        row["present_value"] = json_safe(present)
+        row["present_value_display"] = format_value(
+            present, row["type"], row.get("state_text"), row.get("binary_text"))
+        row["stale"] = False
+    flags = values.get(PROPERTIES["status-flags"])
+    if flags is not None:
+        row["status_flags"] = json_safe(flags)
+        row["status"] = status_from_flags(flags) or row.get("status")
+    return row
+
+
+def _with_reports(key: str, rows: list, since: float) -> list:
+    """*rows* of a sweep that began at *since*, with every later report.
+
+    A sweep of a large controller takes seconds: a point that changed after
+    its batch was read would go back to its old value until the next one.
+    """
+    late = {point: values for point, values, at in COV.changes(key, 0)[1] if at > since}
+    return [_with_report(o, late[(o["type"], o["instance"])])
+            if (o["type"], o["instance"]) in late else o for o in rows]
+
+
 # What a saved list can be wrong about.  Values, status and units are not
 # here: every poll reads those.
 LIST_FIELDS = ("name", "description", "state_text", "binary_text")
@@ -3060,8 +3092,10 @@ def load_device(address, inst: int, refresh: bool = False,
         # link.
         subset = [o for o in meta["objects"] if o["type"] in only_types]
         mark = liveness_mark(key)
+        sweep_started = time.time()
         fresh = {(o["type"], o["instance"]): o
-                 for o in read_live_batch(address, subset, device=inst)}
+                 for o in _with_reports(key, read_live_batch(address, subset, device=inst),
+                                        sweep_started)}
         live_objects = []
         for o in meta["objects"]:
             updated = fresh.get((o["type"], o["instance"]))
@@ -3073,7 +3107,8 @@ def load_device(address, inst: int, refresh: bool = False,
     else:
         mark = liveness_mark(key)
         sweep_started = time.time()
-        live_objects = read_live_batch(address, meta["objects"], device=inst)
+        live_objects = _with_reports(
+            key, read_live_batch(address, meta["objects"], device=inst), sweep_started)
         sweep_ms = round((time.time() - sweep_started) * 1000)
         stale = device_silent(key) or silent_since(key, mark)
         # Keep the cache in step with what the operator is now looking at, so
@@ -4268,6 +4303,39 @@ def api_read():
         return jsonify({"error": str(exc)}), 502
 
 
+@app.route("/api/cov", methods=["POST"])
+def api_cov():
+    """Keep the points on screen subscribed, and return what has changed.
+
+    The console calls this about once a second; it costs no network traffic
+    once the subscriptions are made.  ``since`` is the last ``seq`` it had.
+    """
+    body = request.get_json(silent=True) or {}
+    try:
+        kind, addr = resolve_address(body["address"])
+        inst, since = int(body["instance"]), int(body.get("since") or 0)
+        points = [(int(t), int(i)) for t, i in body.get("points") or []]
+    except (ValueError, KeyError, TypeError) as exc:
+        return jsonify({"error": f"bad request: {exc}"}), 400
+    key = f"{kind}:{addr}/{inst}"
+    if not settings.get("poll_cov", False) or kind != "ip" or key not in CACHE:
+        return jsonify({"state": "off", "detail": "", "seq": 0, "rows": []})
+    # Only points of the open list, and only ones that have a value.
+    known = {(o["type"], o["instance"]) for o in CACHE[key]["objects"]
+             if o["type"] in VALUE_TYPES}
+    COV.watch(key, addr, inst, [p for p in points if p in known])
+    state, detail = COV.state(key)
+    seq, changes = COV.changes(key, since)
+    rows = []
+    for (obj_type, instance), values, _at in changes:
+        row = _cached_point(key, obj_type, instance)
+        if row is None:
+            continue
+        row.update(_with_report(row, values))
+        rows.append(dict(row))
+    return jsonify({"state": state, "detail": detail, "seq": seq, "rows": rows})
+
+
 @app.route("/api/point/check", methods=["POST"])
 def api_point_check():
     """Read one point's name and state labels again (nothing is written).
@@ -4636,6 +4704,9 @@ def api_write():
     if priority_array is not None:
         active_priority = next((slot + 1 for slot, v in enumerate(priority_array)
                                 if v is not None), None)
+
+    # A report from before the write must not bring the old value back.
+    COV.forget(f"{kind}:{addr}/{device_instance}", (obj_type, instance))
 
     # Keep the cached row in step so a poll that reuses the cache in the next
     # couple of seconds shows the value we just wrote, not the pre-write one.
@@ -5079,6 +5150,10 @@ def shutdown() -> None:
     not answer, or on an MS/TP request that holds the line.
     """
     log = logging.getLogger("bacpro")
+    try:
+        COV.stop()
+    except Exception as exc:  # noqa: BLE001
+        log.warning("shutdown: cancelling COV subscriptions failed: %s", exc)
     try:
         ip_client.stop_foreign_registration(unregister=True)
     except Exception as exc:  # noqa: BLE001

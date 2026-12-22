@@ -48,6 +48,7 @@
     net_pace: "balanced",
     poll_ms: POLL_MS,
     poll_pause_hidden: true,
+    poll_cov: false,
     disc_timeout: 3,
     disc_global: true,
     disc_networks: "",
@@ -5133,6 +5134,12 @@ async function loadDevice(refresh) {
         { key: "poll_ms", label: "Refresh interval", type: "number", scale: 1000,
           min: 1, max: 60, step: 1, unit: "s" },
         { key: "poll_pause_hidden", label: "Pause while the window is in the background", type: "toggle" },
+        { key: "poll_cov", label: "Update by change of value (COV)", type: "toggle",
+          hint: "BACnet/IP controllers that support it report changes of the points on screen "
+            + "(32 at most) as they happen, and the full poll runs five times less often. "
+            + "Each point takes a place in the controller's own subscription table, which the "
+            + "BMS front end uses too: leave it off where that table may be nearly full. "
+            + "Changes smaller than a point's COV increment show at the next poll." },
       ],
     },
     {
@@ -5802,7 +5809,14 @@ async function loadDevice(refresh) {
     if (view === "settings") loadSettings();
     applySidebar();
     if (view === "modbus") renderModbusPanel();
-    renderMain();
+    // Saving settings drops the point list, which may have been read under
+    // the old ones: read it again on the way back, not at the next poll.
+    if (view === "devices" && state.selected && !state.data && !state.loading &&
+        !state.loadError) {
+      loadDevice(false);
+    } else {
+      renderMain();
+    }
     if (view === "modbus") modSchedule();
   }
 
@@ -6148,7 +6162,9 @@ async function loadDevice(refresh) {
     // slow device (an MS/TP trunk behind a router, an old controller) is
     // never kept more than ~20% busy by polling, whatever the interval.
     const sweep = (state.data && state.data.stats && state.data.stats.sweep_ms) || 0;
-    return Math.min(60000, Math.max(bySize, sweep * 4));
+    // While the controller reports the points on screen itself, the full poll
+    // is only the safety net.
+    return Math.min(60000, Math.max(bySize, sweep * 4) * (covOn() ? 5 : 1));
   }
 
   // The live poll's timer.  Each tick arms the next from the open
@@ -6174,7 +6190,92 @@ async function loadDevice(refresh) {
     if (!bar) return;
     const ms = delay == null ? pollDelayMs() : delay;
     const secs = Math.round(ms / 100) / 10;
-    bar.textContent = state.live ? `Live polling ${secs} s` : "Live polling paused";
+    bar.textContent = !state.live ? "Live polling paused"
+      : covOn() ? `Change of value \u00b7 polling ${secs} s` : `Live polling ${secs} s`;
+  }
+
+  /* --------------------------------------------------- change of value (COV) */
+  const COV_ASK_MS = 1000;
+  const cov = { key: "", state: "off", seq: 0, busy: false, told: "" };
+
+  function covOn() {
+    return cov.state === "on" && !!state.selected && cov.key === String(state.selected.key);
+  }
+
+  // The open point first, then the rows in view.
+  function pointsOnScreen() {
+    const keys = state.point ? [`${state.point.type}:${state.point.instance}`] : [];
+    const rows = $$("table.points tr.vrow");
+    if (rows.length) {
+      const view = (rows[0].closest(".table-wrap") || $("#main")).getBoundingClientRect();
+      rows.forEach((tr) => {
+        const r = tr.getBoundingClientRect();
+        if (r.bottom > view.top && r.top < view.bottom) keys.push(tr.dataset.key);
+      });
+    }
+    return [...new Set(keys)].map((k) => k.split(":").map(Number));
+  }
+
+  function setCovState(next, detail) {
+    if (cov.state === next) return;
+    cov.state = next;
+    if (next === "refused" && cov.told !== cov.key) {
+      cov.told = cov.key;             // once per controller, not at every retry
+      toast(`This controller does not report changes of value${detail ? ` (${detail})` : ""}. ` +
+            "Polling goes on as usual.", "warn", 7000);
+    }
+    schedulePoll();
+  }
+
+  async function covTick() {
+    const sel = state.selected;
+    const reading = state.data && state.data.stats && state.data.stats.values_pending;
+    if (cfg("poll_cov") !== true || !state.live || !sel || state.view !== "devices" ||
+        !state.data || reading || (cfg("poll_pause_hidden") && document.hidden)) {
+      setCovState("off");
+      return;
+    }
+    if (cov.busy) return;
+    if (cov.key !== String(sel.key)) {
+      Object.assign(cov, { key: String(sel.key), state: "off", seq: 0 });
+    }
+    // A write bumps loadSeq: an answer from before it must not repaint the
+    // point with its old value.  A poll bumps it too; nothing is lost then,
+    // because cov.seq has not moved and the next answer has the same changes.
+    const seq = loadSeq;
+    cov.busy = true;
+    try {
+      const res = await postJson("/api/cov", {
+        address: sel.address, instance: sel.instance, points: pointsOnScreen(), since: cov.seq,
+      });
+      if (state.selected !== sel || !state.data) return;
+      setCovState(res.state, res.detail);
+      if (seq !== loadSeq) return;
+      cov.seq = res.seq;
+      if (res.rows.length) applyChanges(res.rows);
+    } catch {
+      setCovState("off");             // polling says what is wrong
+    } finally {
+      cov.busy = false;
+    }
+  }
+
+  function applyChanges(rows) {
+    const byKey = new Map(rows.map((r) => [`${r.type}:${r.instance}`, r]));
+    (state.data.objects || []).forEach((o) => {
+      const r = byKey.get(`${o.type}:${o.instance}`);
+      if (!r) return;
+      ["present_value", "present_value_display", "status_flags", "status", "stale"]
+        .forEach((f) => { o[f] = r[f]; });
+    });
+    recordHistory(rows);
+    renderMain();
+    if (!state.point) return;
+    const fresh = findObject(state.point.type, state.point.instance);
+    if (fresh) {
+      state.point = fresh;
+      syncDrawer();
+    }
   }
 
   function boot() {
@@ -6243,6 +6344,7 @@ async function loadDevice(refresh) {
       schedulePoll();
     };
     schedulePoll();
+    setInterval(covTick, COV_ASK_MS);
     setInterval(refreshStatus, 6000);
     // Heartbeat: the desktop launcher uses this to notice the page has gone
     // away when it could not track its own app-window process.

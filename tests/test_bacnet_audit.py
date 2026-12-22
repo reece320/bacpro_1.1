@@ -135,9 +135,10 @@ def test_invoke_id_wraps_without_collision(server):
 
 
 def test_no_hidden_write_services():
-    """BS-06/07/09/10 -- only RP (12), RPM (14) and WP (15) are ever requested,
-    and Who-Is (8) is the only unconfirmed service.  No WPM, COV, DCC,
-    ReinitializeDevice or TimeSynchronization path exists to misfire."""
+    """BS-06/07/09/10 -- only RP (12), RPM (14), WP (15) and SubscribeCOV (5,
+    approved by the owner on 22 Dec 2026) are ever requested, and Who-Is (8)
+    is the only unconfirmed service.  No WPM, DCC, ReinitializeDevice or
+    TimeSynchronization path exists to misfire."""
     confirmed, unconfirmed = set(), set()
     for rel in ("bacnet/client.py", "bacnet/mstp.py", "server.py"):
         src = open(os.path.join(ROOT, rel), encoding="utf-8").read()
@@ -152,6 +153,10 @@ def test_no_hidden_write_services():
                 confirmed.add(int(service, 16))
             elif service == "RPM_SERVICE":
                 confirmed.add(0x0E)
+            elif service == "SUBSCRIBE_COV":
+                assert rel == "bacnet/client.py" and calls.count(service) == 1, \
+                    "SubscribeCOV is sent from one place only"
+                confirmed.add(0x05)
             elif service != "service":           # the helper's own parameter
                 confirmed.add(-1)                # unknown: fail loudly
         unconfirmed |= {int(m, 16) for m in re.findall(
@@ -159,7 +164,7 @@ def test_no_hidden_write_services():
     src = open(os.path.join(ROOT, "bacnet/client.py"), encoding="utf-8").read()
     if "def encode_rpm" in src:
         confirmed.add(0x0E)
-    assert confirmed <= {0x0C, 0x0E, 0x0F}, confirmed
+    assert confirmed <= {0x05, 0x0C, 0x0E, 0x0F}, confirmed
     assert unconfirmed <= {0x08}, unconfirmed
 
 

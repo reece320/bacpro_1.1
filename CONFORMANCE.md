@@ -98,7 +98,8 @@ the virtual RS-485 hub need POSIX ptys.
 | SVC-6 | Each WriteProperty goes out exactly once, on the route a read proved, with one answer | Pass | tests/test_pcap_tshark.py::test_routed_requests_carry_dnet_and_dadr [tshark] (writes counted on the wire); tests/test_mstp_timing.py::test_no_collisions_and_every_write_is_one_frame [measured]; tests/test_conformance_audit.py::test_write_never_redirected_to_another_port [own] | bacpro safety rule (DEFECTS.md) |
 | SVC-7 | Value objects without a Priority_Array get a direct write (no priority) after an explicit confirmation, and no relinquish | Pass | tests/test_no_priority_array.py::test_a_confirmed_direct_write_is_sent_without_a_priority_and_recorded_as_direct [bacpypes3]; tests/test_no_priority_array.py::test_a_relinquish_is_refused_before_anything_is_sent [bacpypes3] | Priority_Array is optional on value objects (bacpypes3's have none); clause not verified. See also 135-2024 note R24-2 |
 | SVC-8 | DeviceCommunicationControl, ReinitializeDevice | Not supported | tests/test_bacnet_audit.py::test_no_hidden_write_services [own] | Excluded by the brief ("do not build") |
-| SVC-9 | SubscribeCOV, ReadRange, WritePropertyMultiple, Who-Has, alarm and event services, TimeSynchronization | Not supported | none | Proposed in BACKLOG.md |
+| SVC-9 | ReadRange, WritePropertyMultiple, Who-Has, alarm and event services, TimeSynchronization | Not supported | none | Proposed in BACKLOG.md |
+| SVC-10 | SubscribeCOV asks for unconfirmed notifications with a lifetime, renews and cancels; UnconfirmedCOVNotification is read | Pass | tests/test_cov.py::test_bacpypes3_reads_bacpros_subscribe_and_cancel [bacpypes3]; tests/test_cov.py::test_bacpro_reads_a_notification_bacpypes3_built [bacpypes3]; tests/test_cov.py::test_a_change_reaches_the_console_without_a_poll [bacpypes3] | clause not verified. Off by default; 32 points at most. ConfirmedCOVNotification and SubscribeCOVProperty are not supported |
 
 ## 6. Objects and properties as bacpro shows them
 
@@ -198,7 +199,7 @@ BTL-format PICS and makes no listing claim.
 | Product | bacpro commissioning tool, version from the `VERSION` file (1.9.0 at the start of this audit) |
 | Product description | A Windows/Linux desktop tool for commissioning: it discovers BACnet/IP, BACnet MS/TP and Modbus TCP/RTU devices, reads points and writes them with confirmation |
 | BACnet standardized device profile | None claimed. bacpro is a client and has no Device object (APDU-8) |
-| BIBBs (as a client; no claim of conformance; names as bacnet-stack's source uses them) | DS-RP-A, DS-RPM-A, DS-WP-A, DM-DDB-A (Who-Is / I-Am). Not supported: DS-WPM-A, DS-WG-A, DM-DOB-A (Who-Has), DM-TS-A, DM-UTC-A, DM-RD-A, AE-N-A, AE-LS-A, and COV, scheduling and trending |
+| BIBBs (as a client; no claim of conformance; names as bacnet-stack's source uses them) | DS-RP-A, DS-RPM-A, DS-WP-A, DM-DDB-A (Who-Is / I-Am). SubscribeCOV with unconfirmed notifications only, so not DS-COV-A. Not supported: DS-WPM-A, DS-WG-A, DM-DOB-A (Who-Has), DM-TS-A, DM-UTC-A, DM-RD-A, AE-N-A, AE-LS-A, and COV, scheduling and trending |
 | Services initiated | Who-Is, ReadProperty, ReadPropertyMultiple, WriteProperty, SegmentACK |
 | Services executed | I-Am (received); over MS/TP, any confirmed request is answered with Reject (unrecognized-service) |
 | Segmentation | Receives segmented responses (window up to 16, 64 segments advertised on BACnet/IP); never sends a segmented request. Over MS/TP: no segmentation, 480 octets |

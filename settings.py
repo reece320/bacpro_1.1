@@ -195,6 +195,9 @@ SPEC = {
     # polling
     "poll_ms": (_clean_poll, DEFAULT_POLL_MS),
     "poll_pause_hidden": (lambda v: _as_bool(v, True), True),
+    # Off by default: a subscription takes a place in the controller's own
+    # table, which the site's BMS front end uses too (cov.py).
+    "poll_cov": (lambda v: _as_bool(v, False), False),
     # discovery
     "disc_timeout": (lambda v: _as_float(v, DEFAULT_TIMEOUT, MIN_TIMEOUT, MAX_TIMEOUT),
                      DEFAULT_TIMEOUT),

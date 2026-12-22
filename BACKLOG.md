@@ -18,7 +18,7 @@ test_bacnet_audit.py::test_no_hidden_write_services keeps them out.
 
 | # | Feature | Gives the technician | Writes to plant? | New dependency | Effort | Proposal |
 |---|---|---|---|---|---|---|
-| 1 | SubscribeCOV (DS-COV-A) | Values that change at once, with far fewer requests on a busy trunk | No (a subscription is state in the device) | None | M | Build next |
+| 1 | SubscribeCOV (DS-COV-A) | Values that change at once, with far fewer requests on a busy trunk | No (a subscription is state in the device) | None | M | Built 22 Dec 2026 (off by default; unconfirmed notifications) |
 | 2 | ReadRange of Trend Logs (T-VMT-A) | The controller's own history beside the live value | No | None | M | Build |
 | 3 | Who-Has (DM-DOB-A) | Find which controller holds a point by name or object id | No | None | S | Build |
 | 4 | Alarm and event summary (AE-INFO-A, AE-ASUM-A) | The controller's active alarms, not only the Status_Flags bit | No | None | M | Build (read side only) |

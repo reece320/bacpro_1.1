@@ -122,6 +122,10 @@ detail and lists what is still open.
   busy (e0dd53f). Balanced holds 4 requests per controller at first and up
   to 8 while the controller keeps up; it drops back to 4 on a lost reply,
   when the controller is out of resources, or when its replies slow down.
+- Optional: update by change of value (Settings, Polling; off by default).
+  Controllers that support COV report the points on screen as they change.
+- Saving settings no longer leaves the open controller blank ("No device
+  selected") until the next poll.
 - A controller opened before shows its saved point list at once. The list is
   marked until its names have been read again; a write from an unchecked list
   first checks the point, and stops if its name or labels have changed. A
