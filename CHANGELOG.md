@@ -124,6 +124,8 @@ detail and lists what is still open.
   when the controller is out of resources, or when its replies slow down.
 - Optional: update by change of value (Settings, Polling; off by default).
   Controllers that support COV report the points on screen as they change.
+- A change made on the Settings page is no longer lost, while Save reported
+  success, when the page redrew itself before you saved.
 - Saving settings no longer leaves the open controller blank ("No device
   selected") until the next poll.
 - A controller opened before shows its saved point list at once. The list is

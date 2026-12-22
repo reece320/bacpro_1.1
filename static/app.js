@@ -1469,7 +1469,12 @@ async function loadDevice(refresh) {
     if (state.view === "commissioning") return renderAuditView();
     if (state.view === "network") return renderNetworkView();
     if (state.view === "modbus") return renderModbusView();
-    if (state.view === "settings") return renderSettingsView();
+    if (state.view === "settings") {
+      // A redraw builds the form again from the saved settings.  Once the
+      // operator has changed something, only Save, Reset or leaving may.
+      if (state.settingsEdited && $("#settingsSave")) return;
+      return renderSettingsView();
+    }
 
     if (!state.selected) {
       if (state.devices.length) return renderSummary();
@@ -5297,6 +5302,7 @@ async function loadDevice(refresh) {
   };
 
   function renderSettingsView() {
+    state.settingsEdited = false;
     const main = $("#main");
     const s = state.settings;
     if (!s && state.settingsError) {
@@ -5388,15 +5394,18 @@ async function loadDevice(refresh) {
     };
     updateCount();
     const markDirty = () => {
+      state.settingsEdited = true;
       const flag = $("#settingsDirty");
       if (flag) flag.textContent = "Unsaved changes";
     };
     main.querySelectorAll("input[data-type]").forEach((box) =>
       box.addEventListener("change", () => { updateCount(); markDirty(); })
     );
-    main.querySelectorAll("[data-key]").forEach((input) =>
-      input.addEventListener("change", markDirty)
-    );
+    // "input" as well: "change" comes only when a text box is left.
+    main.querySelectorAll("[data-key]").forEach((input) => {
+      input.addEventListener("input", markDirty);
+      input.addEventListener("change", markDirty);
+    });
 
     $("#settingsReset").addEventListener("click", resetSettings);
     $("#settingsSave").addEventListener("click", saveSettings);
@@ -5796,6 +5805,7 @@ async function loadDevice(refresh) {
   /* ------------------------------------------------------------------- view */
   function setView(view) {
     state.view = view;
+    if (view !== "settings") state.settingsEdited = false;
     $$(".rail-btn").forEach((btn) =>
       btn.classList.toggle("active", btn.dataset.view === view)
     );
