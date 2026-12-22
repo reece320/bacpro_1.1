@@ -119,7 +119,13 @@ detail and lists what is still open.
 - The BACnet/IP UDP port can be set in Settings (1fb3558).
 - Network load setting (gentle, balanced or fast) for every BACnet/IP
   request (1a5d2d5). Polling never keeps a slow device more than about 20%
-  busy (e0dd53f).
+  busy (e0dd53f). Balanced holds 4 requests per controller at first and up
+  to 8 while the controller keeps up; it drops back to 4 on a lost reply,
+  when the controller is out of resources, or when its replies slow down.
+- A Modbus RTU sweep asks a silent unit again after the first pass
+  (d7ab770). A read no longer goes out from adapters that cannot reach the
+  controller (48d0d28). The API refuses a BBMD registration under 30 s, as
+  Settings does (b3c8e50).
 - Modbus TCP: the unit sweep holds as many connections as Network load
   allows: 1 at Gentle (bacpro's own), 4 at Balanced, 8 at Fast. v1.9
   opened a new connection for every unit, 32 at once, which could push a

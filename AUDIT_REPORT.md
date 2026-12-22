@@ -77,7 +77,9 @@ Each began with a test that failed on the code before the fix.
   again on another connection or after a short wait, rather than read
   absent at the first refusal.
 * BACnet/IP requests in flight are limited by the same setting (1a5d2d5,
-  ported); Balanced stays at 4 per controller (decision A).
+  ported). Balanced starts at 4 per controller and rises to at most 8 while
+  the controller keeps up (the owner's choice of 22 Dec, replacing decision
+  A's fixed 4).
 
 ### Ported from the other branches
 

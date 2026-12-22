@@ -5051,7 +5051,8 @@ async function loadDevice(refresh) {
           options: [["gentle", "Gentle"], ["balanced", "Balanced (recommended)"],
                     ["fast", "Fast"]],
           hint: "Gentle for fragile or busy sites, Fast only on a quiet network. "
-            + "Requests in flight per controller: 1 / 4 / 8; per BACnet router: "
+            + "Requests in flight per controller: 1 / 4, rising to 8 while it keeps up / 8; "
+            + "per BACnet router: "
             + "1 / 2 / 4; per controller behind a router: 1 / 1 / 2. "
             + "Connections a Modbus TCP unit sweep holds: 1 / 4 / 8." },
       ],

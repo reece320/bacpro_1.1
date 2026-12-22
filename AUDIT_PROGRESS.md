@@ -1072,6 +1072,14 @@ skipped.
 * A controller with no I-Am is identified by reading its own Device object
   before anything else is sent to it (stricter than vigilant, which only
   checked at addresses already known to be routers).
+* **Decision A replaced, 22 Dec** ("Do 1,2,3,4 & code signing"): Balanced
+  starts at 4 in flight per controller and rises by one per clean round to
+  8. It returns to 4 for 30 s on an unanswered request, on an abort for
+  buffers or resources, and when replies slow down as the limit rises.
+  Gentle, Fast and routers are unchanged. load_3000 at 40 ms: 2.17 s before,
+  1.31 s now (v1.9 1.20 s); at 200 ms 9.84 s, now 5.77 s (v1.9 5.36 s). With
+  2 % loss it stays at 4 and gains nothing (2.41 s; v1.9 1.60 s): loss is
+  the signal to back off. 8 mutations of the window, all caught.
 * The owner's decision A (21 Dec): Balanced keeps 4 requests in flight per
   controller. The 3,000-point target at 40 ms stays missed.
 * The owner's decision B (21 Dec): the Modbus TCP sweep holds 1, 4 or 8

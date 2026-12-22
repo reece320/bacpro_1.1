@@ -11,6 +11,10 @@ which a request actually goes on the wire.  safety-review's gate sat in
 server.py around ``_transact``, so it counted there; here a request that is
 queued for a slot inside ``_transact`` has not been sent and is not in
 flight.
+
+Balanced's cap was 4 (decision A).  Since 22 Dec 2026 it starts at 4 and may
+rise to 8 on a controller that copes, by the owner's choice; when it rises and
+when it falls is tested in test_adaptive_limit.py.
 """
 import threading
 
@@ -41,7 +45,7 @@ def counted(server):
     settings.update(net_pace="balanced")
 
 
-@pytest.mark.parametrize("pace, limit", [("balanced", 4), ("gentle", 1), ("fast", 8)])
+@pytest.mark.parametrize("pace, limit", [("balanced", 8), ("gentle", 1), ("fast", 8)])
 def test_pace_caps_requests_in_flight_per_controller(server, bsim_factory, counted,
                                                      pace, limit):
     sim = bsim_factory(refuse_rpm=True, latency=0.01)

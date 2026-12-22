@@ -393,6 +393,9 @@ class BacnetError(Exception):
         super().__init__(message)
         self.error_class = error_class
         self.error_code = error_code
+        # The device refused for lack of buffers or resources, not because of
+        # what was asked (the adaptive in-flight limit backs off on it).
+        self.overloaded = False
 
 
 def apdu_failure(apdu: bytes) -> "BacnetError":
@@ -401,11 +404,14 @@ def apdu_failure(apdu: bytes) -> "BacnetError":
     reason = apdu[2] if len(apdu) > 2 else None
     if pdu_type == 0x50:
         return BacnetClient._parse_error(apdu)
+    failure = None
     if pdu_type == 0x60:
-        return BacnetError(f"Request rejected by device ({reject_text(reason)})")
+        failure = BacnetError(f"Request rejected by device ({reject_text(reason)})")
+        failure.overloaded = reason == 1            # buffer-overflow
     if pdu_type == 0x70:
-        return BacnetError(f"Request aborted by device ({abort_text(reason)})")
-    return BacnetError(f"unexpected APDU type 0x{(pdu_type or 0):02X}")
+        failure = BacnetError(f"Request aborted by device ({abort_text(reason)})")
+        failure.overloaded = reason in (1, 9)       # buffer-overflow, out-of-resources
+    return failure or BacnetError(f"unexpected APDU type 0x{(pdu_type or 0):02X}")
 
 
 class BacnetNotLocated(BacnetError):
@@ -463,9 +469,13 @@ class _Gate:
         self.busy = 0
         self.peak = 0
 
-    def acquire(self, limit: int, deadline: float, label: str = "") -> None:
+    def acquire(self, limit, deadline: float, label: str = "") -> None:
+        """Wait for a slot.  *limit* may be a callable: it is asked each time,
+        so a request already queued obeys a limit that has come down since."""
+        def size() -> int:
+            return max(1, int(limit() if callable(limit) else limit))
         with self._cond:
-            while self.busy >= max(1, int(limit)):
+            while self.busy >= size():
                 left = deadline - time.time()
                 if left <= 0:
                     raise BacnetTimeout(
@@ -478,7 +488,63 @@ class _Gate:
     def release(self) -> None:
         with self._cond:
             self.busy = max(0, self.busy - 1)
-            self._cond.notify()
+            # All of them: after a rise there may be room for more than one.
+            self._cond.notify_all()
+
+
+class _Window:
+    """How many requests one controller may hold at once, at Balanced.
+
+    It starts at 4 and rises by one after each full round of clean replies,
+    to 8.  It returns to 4, and stays there for HOLD_SECONDS, when a request
+    goes unanswered, when the controller is out of resources, or when the
+    replies slow down as the limit rises: then the controller is only queuing
+    the extra requests, and they cost it buffers for no gain.
+    """
+    START, CEILING = 4, 8
+    HOLD_SECONDS = 30.0
+    # Slower than this, against the replies at START, is queuing.  A
+    # controller that works on one request at a time answers 1.5 times slower
+    # at 6 than at 4.  The allowance covers timer and scheduling noise.
+    SLOWER, ALLOWANCE = 1.25, 0.008
+
+    def __init__(self):
+        self._lock = threading.Lock()
+        self.limit = self.START
+        self._held_until = 0.0
+        self._reset()
+
+    def _reset(self) -> None:
+        self._round: list = []
+        self._base = None
+
+    def strain(self) -> None:
+        with self._lock:
+            self._back_off()
+
+    def _back_off(self) -> None:
+        self.limit = self.START
+        self._held_until = time.monotonic() + self.HOLD_SECONDS
+        self._reset()
+
+    def clean(self, seconds: float, full: bool) -> None:
+        """A first-time answer took *seconds*; *full* when the limit was in
+        use, so that a quiet spell never raises it."""
+        with self._lock:
+            if not full or time.monotonic() < self._held_until:
+                return
+            self._round.append(seconds)
+            if len(self._round) < self.limit:
+                return
+            typical = sorted(self._round)[len(self._round) // 2]
+            self._round = []
+            if self._base is None:
+                self._base = typical
+            elif (self.limit >= 6
+                  and typical > self._base * self.SLOWER + self.ALLOWANCE):
+                self._back_off()
+                return
+            self.limit = min(self.CEILING, self.limit + 1)
 
 
 class BacnetClient:
@@ -552,6 +618,7 @@ class BacnetClient:
         # the "Network load" setting, so a change applies to the next request).
         self.pace_source = None
         self._gates: dict = {}
+        self._windows: dict = {}
         self._gate_lock = threading.Lock()
         self._suspects: dict = {}
         self._source_ips: dict = {}
@@ -1074,14 +1141,10 @@ class BacnetClient:
                 # a recoverable "that request was too big" (reason 7).  It is
                 # the *third* octet; reading the second one took the invoke ID
                 # for the reason, so the two were told apart at random.
-                reason = apdu[2] if len(apdu) > 2 else None
-                slot["error"] = BacnetError(
-                    f"Request rejected by device ({reject_text(reason)})")
+                slot["error"] = apdu_failure(apdu)
             else:
                 # Abort-PDU (clause 20.1.9): type|server, invoke ID, reason.  [clause not verified]
-                reason = apdu[2] if len(apdu) > 2 else None
-                slot["error"] = BacnetError(
-                    f"Request aborted by device ({abort_text(reason)})")
+                slot["error"] = apdu_failure(apdu)
             slot["event"].set()
 
     @staticmethod
@@ -1659,6 +1722,10 @@ class BacnetClient:
     # * per routed controller: an MS/TP or ARCNET controller answers one
     #   request at a time when the token reaches it.
     #
+    # At Balanced the plain device's 4 is where it starts: it rises to 8 on a
+    # controller that copes and returns to 4 on any strain (_Window).  Gentle,
+    # Fast and everything behind a router keep these fixed limits.
+    #
     # A routed controller that has just gone silent ("suspect") queues on a
     # router lane of its own, so dead VAVs cannot hold the router's slots
     # while the live ones wait (balanced and fast only: gentle is one request
@@ -1681,6 +1748,9 @@ class BacnetClient:
     QUEUE_SECONDS = 120.0
 
     def _limits(self) -> tuple:
+        return self.PACE_LIMITS[self._pace()]
+
+    def _pace(self) -> str:
         pace = getattr(self, "pace", "balanced")
         source = getattr(self, "pace_source", None)
         if source is not None:
@@ -1688,7 +1758,18 @@ class BacnetClient:
                 pace = source() or pace
             except Exception:  # noqa: BLE001 - a broken setting never unlimits
                 pace = "balanced"
-        return self.PACE_LIMITS.get(pace, self.PACE_LIMITS["balanced"])
+        return pace if pace in self.PACE_LIMITS else "balanced"
+
+    def _window(self, address, routed: bool) -> Optional["_Window"]:
+        """The adaptive limit for *address*; None where the limit is fixed."""
+        if routed or self._pace() != "balanced" or self.routes_devices(address):
+            return None
+        try:
+            key = (str(address[0]), int(address[1]))
+        except (TypeError, IndexError, ValueError):
+            return None
+        with self._gate_lock:
+            return self._windows.setdefault(key, _Window())
 
     def _gate(self, key) -> "_Gate":
         with self._gate_lock:
@@ -1717,7 +1798,7 @@ class BacnetClient:
 
     def _acquire_slots(self, address, route, routed: bool, label: str) -> list:
         """Take this request's slots, in a fixed order; return them held."""
-        plain, router, per_device = self._limits()
+        _plain, router, per_device = self._limits()
         try:
             base = (str(address[0]), int(address[1]))
         except (TypeError, IndexError, ValueError):
@@ -1741,7 +1822,15 @@ class BacnetClient:
                     gate, limit = self._gate(base), router
             else:
                 gate = self._gate(base)
-                limit = router if self.routes_devices(address) else plain
+
+                def limit():
+                    # Asked again at each wake: the window can close, and the
+                    # setting can change, while this request is queued.
+                    window = self._window(address, False)
+                    if window is not None:
+                        return window.limit
+                    plain, router, _ = self._limits()
+                    return router if self.routes_devices(address) else plain
             gate.acquire(limit, deadline, label)
             held.append(gate)
         except BaseException:
@@ -1875,13 +1964,18 @@ class BacnetClient:
         if routed:
             timeout = max(float(timeout), self.ROUTED_MIN_TIMEOUT)
         held = self._acquire_slots(address, route, routed, label)
+        window = self._window(address, routed)
         try:
             result = self._transact_once(build_apdu, address, timeout, retries,
                                          label, device=device, write=write)
+            if window is not None and held and self._round_trip.clean:
+                window.clean(self._round_trip.seconds, held[-1].busy >= window.limit)
             if routed:
                 self._mark_suspect(address, route, False)
             return result
         except BacnetError as exc:
+            if window is not None and exc.overloaded:
+                window.strain()
             if routed:
                 # Any answer (even an Error) proves the controller is alive.
                 self._mark_suspect(address, route, isinstance(exc, BacnetTimeout))
@@ -1926,6 +2020,7 @@ class BacnetClient:
         """
         last_error: Optional[Exception] = None
         self._round_trip.seconds = None
+        self._round_trip.clean = False
         plan, pinned = self._send_plan(address, device)
         if not plan:
             plan = [(self.sock, tuple(address), {})]
@@ -2031,6 +2126,9 @@ class BacnetClient:
                     last_error = BacnetTimeout(
                         f"No reply from {address[0]}:{address[1]} for {label} "
                         f"({strategy})")
+                    window = self._window(address, kwargs.get("dnet") is not None)
+                    if window is not None:
+                        window.strain()     # now, not when the retries are spent
                     if pinned and index == 0:
                         # The pinned route has gone quiet.  Drop it and walk
                         # the full ladder on the next pass rather than trust it.
@@ -2060,6 +2158,7 @@ class BacnetClient:
                     _invoke, slot, (sock, dest, kwargs), strategy, started = winner
                     took = time.time() - started
                     self._round_trip.seconds = took
+                    self._round_trip.clean = len(outstanding) == 1
                     self._record_attempt(address, strategy, True, took * 1000)
                     # The device answered on this rung, so it is reachable
                     # this way whatever it said.
