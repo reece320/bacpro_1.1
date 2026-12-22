@@ -241,7 +241,8 @@ def test_a_full_table_gets_every_place_back(manager, problem):
     m = manager(link)
     m.watch("k", ADDR, 1001, _points(20))
     assert _until(lambda: m.state("k")[0] == "refused")
-    assert link.live == set(), "bacpro kept places the site may need"
+    # "refused" shows at once; the worker then cancels them one at a time.
+    assert _until(lambda: not link.live), "bacpro kept places the site may need"
     asked = len(link.log)
     m.watch("k", ADDR, 1001, _points(20))
     time.sleep(0.4)
