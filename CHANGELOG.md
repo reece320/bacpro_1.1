@@ -1,6 +1,8 @@
 # Changelog
 
-## 1.10 (not released: branch audit/v1.10)
+## 1.10.0 (not released: branch audit/v1.10)
+
+VERSION reads 1.10.0; nothing is tagged or merged.
 
 Changes since 1.9.0 (main at c0991fa). Each line names the commit that
 made the change, so you can look up its test. AUDIT_PROGRESS.md has the

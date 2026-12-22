@@ -7,7 +7,7 @@ on one layout check (section 5); each figure says which commit it was
 measured on.
 
 Branch audit/v1.10, against main at c0991fa (v1.9.0). Nothing is merged,
-tagged or released. VERSION still reads 1.9.0.
+tagged or released. VERSION reads 1.10.0 (set for the build; nothing is tagged).
 
 The order follows the brief: safety, then accuracy, then speed, then
 everything not done. CHANGELOG.md lists each change with its commit.
@@ -243,7 +243,7 @@ load_3000 cell (docs/audit/bench_balanced8.json).
 * **No LICENSE file:** the owner has to choose one. docs/audit/LICENSES.md
   lists what the Windows build bundles and their licences.
 * **Code signing for the exe:** not done (no certificate).
-* **VERSION:** still 1.9.0.
+* **VERSION:** 1.10.0, so the exe and installer say what they are. No tag, release or merge.
 
 ## 5. Release gate
 
