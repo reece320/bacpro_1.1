@@ -333,3 +333,24 @@ def test_a_change_from_before_a_write_is_dropped(server, watching, b3, api):
         "instance": 1, "value": 1.9, "confirm_no_priority_array": True, "priority": 8})
     assert res.status_code == 200, res.get_json()
     assert not [r for r in watching(0)["rows"] if (r["type"], r["instance"]) == (2, 1)]
+
+
+def test_order_does_not_depend_on_the_clock_moving(server, manager, monkeypatch):
+    """On Windows, before Python 3.13, time.monotonic() ticks every 15.6 ms.
+    A change reported in the tick a poll began in had the poll's own time, and
+    the poll put the old value back.  Here the clock does not move at all."""
+    link = Link()
+    m = manager(link)
+    m.watch("k", ADDR, 1001, _points(3))
+    assert _until(lambda: len(link.live) == 3)
+    monkeypatch.setattr(server, "COV", m)
+    now = time.monotonic()
+    monkeypatch.setattr(time, "monotonic", lambda: now)
+    rows = [{"type": 2, "instance": 1, "present_value": 1.5}]
+    report = {"process_id": m.process_id, "device": 1001, "object_type": 2,
+              "object_instance": 1, "values": {85: 77.0}}
+    m.note(ADDR, report)
+    began = m.mark()
+    assert server._with_reports("k", rows, began)[0]["present_value"] == 1.5
+    m.note(ADDR, dict(report, values={85: 78.0}))
+    assert server._with_reports("k", rows, began)[0]["present_value"] == 78.0

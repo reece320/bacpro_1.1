@@ -2884,13 +2884,13 @@ def _with_report(row: dict, values: dict) -> dict:
     return row
 
 
-def _with_reports(key: str, rows: list, since: float) -> list:
+def _with_reports(key: str, rows: list, since: int) -> list:
     """*rows* of a sweep that began at *since*, with every later report.
 
     A sweep of a large controller takes seconds: a point that changed after
     its batch was read would go back to its old value until the next one.
     """
-    late = {point: values for point, values, at in COV.changes(key, 0)[1] if at > since}
+    late = {point: values for point, values, _at in COV.changes(key, since)[1]}
     return [_with_report(o, late[(o["type"], o["instance"])])
             if (o["type"], o["instance"]) in late else o for o in rows]
 
@@ -3151,10 +3151,10 @@ def load_device(address, inst: int, refresh: bool = False,
         # link.
         subset = [o for o in meta["objects"] if o["type"] in only_types]
         mark = liveness_mark(key)
-        sweep_started = time.monotonic()
+        reported = COV.mark()
         fresh = {(o["type"], o["instance"]): o
                  for o in _with_reports(key, read_live_batch(address, subset, device=inst),
-                                        sweep_started)}
+                                        reported)}
         live_objects = []
         for o in meta["objects"]:
             updated = fresh.get((o["type"], o["instance"]))
@@ -3165,10 +3165,10 @@ def load_device(address, inst: int, refresh: bool = False,
             meta["loaded_at"] = time.monotonic()
     else:
         mark = liveness_mark(key)
-        sweep_started = time.monotonic()
+        reported, sweep_started = COV.mark(), time.perf_counter()
         live_objects = _with_reports(
-            key, read_live_batch(address, meta["objects"], device=inst), sweep_started)
-        sweep_ms = round((time.monotonic() - sweep_started) * 1000)
+            key, read_live_batch(address, meta["objects"], device=inst), reported)
+        sweep_ms = round((time.perf_counter() - sweep_started) * 1000)
         stale = device_silent(key) or silent_since(key, mark)
         # Keep the cache in step with what the operator is now looking at, so
         # the next poll shows the refreshed values instead of the pre-refresh
@@ -3847,7 +3847,7 @@ def api_devices_recheck():
         out.append(row)
     # Keep the most recent scan in step, so a page reload shows the result.
     with _SCAN_GUARD:
-        latest = max(SCANS.values(), key=lambda job: job["started"], default=None)
+        latest = next(reversed(SCANS.values()), None)    # kept in starting order
     if latest is not None:
         for row in out:
             for existing in latest["rows"].values():
