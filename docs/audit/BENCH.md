@@ -6,7 +6,27 @@ because this kernel has no netem. The docstring at the top of bench.py
 explains each scenario.
 
 * **base** is v1.9.0, main c0991fa (a `git archive` copy).
-* **head** is audit/v1.10 at fbb330a (Phase 5, with the toolbar fix for
+* **head** is audit/v1.10 at acc40b5 (22 Dec 2026: adaptive in-flight
+  limit, checked saved lists, optional COV). `bench_head.json` is this run.
+  Without loss, large lists on a slow link are back near v1.9:
+
+  | | v1.9 | fbb330a | acc40b5 |
+  |---|---|---|---|
+  | load_3000 at 40 ms | 1.20 s | 2.17 s | 1.30 s |
+  | load_3000 at 200 ms | 5.36 s | 9.84 s | 5.80 s |
+  | load_10000 at 40 ms | 3.56 s | 6.81 s | 3.73 s |
+  | load_10000 at 200 ms | 16.07 s | 30.97 s | 16.44 s |
+
+  With 2% loss at 40 and 200 ms there is no gain (load_3000 at 40 ms 2.41 s,
+  v1.9 1.60 s): a lost reply returns the limit to 4 for 30 s.
+  The machine under the session had changed by this run, and base was not
+  measured again on it. At 0 ms load_10000 read 0.98 s against 0.85 s
+  before. Side by side on the new machine, four runs each: load_3000
+  0.35 s at fbb330a and 0.34 s at acc40b5; load_10000 1.10 s and 1.17 s,
+  with the runs overlapping. So most of it is the machine; a cost of a few
+  per cent at 10,000 points is not ruled out.
+  The notes and tables below were written for the runs before this one.
+* The run before was at fbb330a (Phase 5, with the toolbar fix for
   fallback fonts, a CSS change). It is within noise of the eda08a9 run in
   every cell but load_10000 at 0/0 (0.854 s against 0.727 s; v1.9 0.821 s),
   and load_10000 at 0/2 no longer reads slower than v1.9. The eda08a9 run,

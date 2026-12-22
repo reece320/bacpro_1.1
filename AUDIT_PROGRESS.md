@@ -1072,6 +1072,9 @@ skipped.
 * A controller with no I-Am is identified by reading its own Device object
   before anything else is sent to it (stricter than vigilant, which only
   checked at addresses already known to be routers).
+* Full suite, Windows CI (with exe and installer) and Linux CI pass on
+  acc40b5 (runs 50954683580 and 50954686923), 22 Dec. Bench rerun on it
+  (BENCH.md). The owner is taking this build to a site test, read-only.
 * **COV, 22 Dec** (owner: "Do 1,2,3,4"): offered as "instead of polling";
   built off by default and on top of a slower poll. A subscription uses the
   controller's own table, which the site's front end needs, and a controller
