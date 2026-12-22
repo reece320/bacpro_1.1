@@ -181,6 +181,8 @@ detail and lists what is still open.
   builds the exe and installer and smoke-tests what the exe does (ef87a75,
   ec735e0).
 - bacpro.exe carries a version resource read from VERSION (8438ac6).
+- The Windows build signs the exe and the installer when a certificate is
+  set in the repository's secrets; without one it warns and builds unsigned.
 
 ### Documentation
 

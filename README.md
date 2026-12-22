@@ -140,6 +140,15 @@ so there are no binary assets to manage in source control.
 by heuristic scanners. Building with `--onedir` (remove `onefile` behaviour in the spec) or
 signing the binary resolves this.
 
+**Code signing:** the Windows build signs `bacpro.exe` and the installer when the
+repository has two Actions secrets: `BACPRO_SIGN_PFX_BASE64` (the certificate's `.pfx`,
+base64) and `BACPRO_SIGN_PASSWORD`. Without them it builds unsigned files and says so in a
+warning. The secrets are not given to pull-request builds. `tools/sign_windows.ps1` does the
+signing and refuses an expired or untrusted certificate, or a signature with no timestamp.
+Many certificate authorities now keep the key on a hardware token or in their cloud and do
+not issue a `.pfx`; such a certificate needs the provider's own signing step in place of the
+script. The uninstaller inside the installer is not signed.
+
 ---
 
 ## 3. Connecting to a building

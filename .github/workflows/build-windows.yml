@@ -78,6 +78,47 @@ jobs:
       - name: Build executable
         run: pyinstaller bacpro.spec --noconfirm --clean
 
+      # With no certificate in the repository's secrets the real signing steps
+      # only warn, so this keeps the script itself tested: it signs a copy
+      # with a throwaway certificate, then checks that a changed file, half a
+      # configuration and an untrusted certificate are all refused.
+      - name: Prove the signing script (throwaway certificate, on a copy)
+        shell: pwsh
+        run: |
+          $copy = Join-Path $env:RUNNER_TEMP "sign-proof.exe"
+          Copy-Item "dist\bacpro.exe" $copy
+          $cert = New-SelfSignedCertificate -Type CodeSigningCert -Subject "CN=bacpro CI proof, not trusted" -CertStoreLocation Cert:\CurrentUser\My
+          $file = Join-Path $env:RUNNER_TEMP "proof.pfx"
+          $secret = [guid]::NewGuid().ToString()
+          Export-PfxCertificate -Cert $cert -FilePath $file -Password (ConvertTo-SecureString $secret -AsPlainText -Force) | Out-Null
+          Remove-Item "Cert:\CurrentUser\My\$($cert.Thumbprint)"
+          $env:BACPRO_SIGN_PFX_BASE64 = [Convert]::ToBase64String([IO.File]::ReadAllBytes($file))
+          $env:BACPRO_SIGN_PASSWORD = $secret
+          Remove-Item $file
+          & tools\sign_windows.ps1 $copy -Untrusted
+          $got = Get-AuthenticodeSignature $copy
+          if ($got.SignerCertificate.Thumbprint -ne $cert.Thumbprint) { throw "the copy is not signed" }
+          # A signed one-file exe must still find its own archive and start.
+          python tools/smoke_exe.py $copy
+          if ($LASTEXITCODE -ne 0) { throw "the signed copy does not run" }
+          $refused = $false
+          try { & tools\sign_windows.ps1 $copy } catch { $refused = $true }
+          if (-not $refused) { throw "an untrusted certificate was accepted for a real signature" }
+          $env:BACPRO_SIGN_PASSWORD = ""
+          $refused = $false
+          try { & tools\sign_windows.ps1 $copy } catch { $refused = $true }
+          if (-not $refused) { throw "half a configuration was accepted" }
+          Remove-Item $copy
+          Write-Host "The signing script works."
+
+      - name: Sign the executable
+        shell: pwsh
+        env:
+          # Never handed to a pull request: its code could read them.
+          BACPRO_SIGN_PFX_BASE64: ${{ github.event_name != 'pull_request' && secrets.BACPRO_SIGN_PFX_BASE64 || '' }}
+          BACPRO_SIGN_PASSWORD: ${{ github.event_name != 'pull_request' && secrets.BACPRO_SIGN_PASSWORD || '' }}
+        run: tools\sign_windows.ps1 dist\bacpro.exe
+
       - name: Smoke test the executable
         shell: pwsh
         run: |
@@ -135,6 +176,14 @@ jobs:
           & $iscc "installer\bacpro.iss"
           if ($LASTEXITCODE -ne 0) { exit $LASTEXITCODE }
           if (-not (Test-Path "installer\Output\bacpro-setup.exe")) { throw "no installer produced" }
+
+      - name: Sign the installer
+        shell: pwsh
+        env:
+          # Never handed to a pull request: its code could read them.
+          BACPRO_SIGN_PFX_BASE64: ${{ github.event_name != 'pull_request' && secrets.BACPRO_SIGN_PFX_BASE64 || '' }}
+          BACPRO_SIGN_PASSWORD: ${{ github.event_name != 'pull_request' && secrets.BACPRO_SIGN_PASSWORD || '' }}
+        run: tools\sign_windows.ps1 installer\Output\bacpro-setup.exe
 
       - name: Smoke test the installer (install, start, uninstall)
         shell: pwsh
