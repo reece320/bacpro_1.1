@@ -116,7 +116,7 @@ def test_a_retry_is_not_sent_once_the_controller_counts_as_silent(server, bsim_f
     try:
         # Nothing heard for 1.8 s and two misses: silent 0.2 s into the read.
         with server._LIVENESS_GUARD:
-            server._LIVENESS[key] = {"misses": 2, "heard": time.time() - 1.8}
+            server._LIVENESS[key] = {"misses": 2, "heard": time.monotonic() - 1.8}
         assert not server.device_silent(key)
         started = time.time()
         server.read_many(addr, specs, timeout=timeout, device=4004)

@@ -194,8 +194,8 @@ def _message_box(text: str, flags: int = 0x40) -> None:
 
 
 def wait_for_server(host: str, port: int, timeout: float = 30.0) -> bool:
-    deadline = time.time() + timeout
-    while time.time() < deadline:
+    deadline = time.monotonic() + timeout
+    while time.monotonic() < deadline:
         if port_is_open(host, port):
             return True
         time.sleep(0.15)
@@ -451,15 +451,15 @@ def main() -> int:
         else:
             # No trackable window: fall back to the page heartbeat.
             from server import last_seen
-            started = time.time()
+            started = time.monotonic()
             while thread.is_alive():
                 time.sleep(0.5)
                 beat = last_seen()
                 if beat:
-                    if time.time() - beat > args.idle_timeout:
+                    if time.monotonic() - beat > args.idle_timeout:
                         exit_reason = "page closed"
                         break
-                elif time.time() - started > args.idle_timeout:
+                elif time.monotonic() - started > args.idle_timeout:
                     exit_reason = "no page connected"
                     break
     except KeyboardInterrupt:

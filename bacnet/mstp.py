@@ -2226,7 +2226,7 @@ class MstpClient:
         A *write* is sent exactly once, whatever *retries* says: a lost
         SimpleACK does not mean the write was not applied.
         """
-        from .client import BacnetError, BacnetTimeout
+        from .client import BacnetError, BacnetTimeout, BacnetWriteUnconfirmed
 
         transport = self.transport
         # A device heard through a router on the trunk: address the frame to
@@ -2248,7 +2248,7 @@ class MstpClient:
             except MstpReplyLost as exc:
                 # The request was on the wire.
                 if write:
-                    raise BacnetTimeout(
+                    raise BacnetWriteUnconfirmed(
                         f"{label}: {exc}. The write was sent once and its reply was "
                         "lost: the device may have applied it. Read the value back "
                         "before writing again.") from exc

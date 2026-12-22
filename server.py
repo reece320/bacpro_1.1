@@ -21,7 +21,7 @@ from bacnet import BacnetClient, BacnetSimulator, MstpClient, MstpTransport
 from bacnet import encoding as enc
 from bacnet import adapter_check, adapters, firewall, netinfo, rs485
 from bacnet.mstp import choose_mac, probe_baud, survey_line
-from bacnet.client import DEMO_PORT, BacnetError, BacnetTimeout
+from bacnet.client import DEMO_PORT, BacnetError, BacnetTimeout, BacnetWriteUnconfirmed
 from bacnet.constants import (
     ANALOG_TYPES, OBJECT_SHORT, OBJECT_TYPES, PROPERTIES, SEGMENTATION,
     SYSTEM_STATUS, VALUE_TYPES, VENDORS, unit_label,
@@ -240,7 +240,7 @@ def last_seen() -> float:
 
 @app.route("/api/ping", methods=["GET", "POST"])
 def api_ping():
-    LAST_SEEN["time"] = time.time()
+    LAST_SEEN["time"] = time.monotonic()
     return jsonify({"ok": True, "app": APP_NAME, "version": APP_VERSION})
 
 
@@ -322,7 +322,7 @@ def _port_sharers() -> list:
     server, not to bacpro.  Cached for 30 s: listing sockets is not free.
     (vigilant-pasteur 12ef110.)
     """
-    now = time.time()
+    now = time.monotonic()
     cached = PORT_STATE.get("sharers")
     if cached is not None and now - PORT_STATE.get("sharers_at", 0) < 30:
         return cached
@@ -430,7 +430,7 @@ SILENT_SECONDS = 2.0
 _LIVENESS: dict[str, dict] = {}
 _LIVENESS_GUARD = threading.Lock()
 # Counts replies.  "Was anything heard after this mark?" compares counts, not
-# clock readings: on Python 3.11 under Windows time.time() moves in ~15.6 ms
+# clock readings: on Python 3.11 under Windows time.monotonic() moves in ~15.6 ms
 # steps, so a reply and a sweep that started a few milliseconds later had the
 # same timestamp and the sweep looked as if it had heard something.
 _HEARD_COUNT = itertools.count(1)
@@ -438,7 +438,7 @@ _HEARD_COUNT = itertools.count(1)
 
 def _heard(key: str) -> None:
     with _LIVENESS_GUARD:
-        _LIVENESS[key] = {"misses": 0, "heard": time.time(),
+        _LIVENESS[key] = {"misses": 0, "heard": time.monotonic(),
                           "seq": next(_HEARD_COUNT)}
 
 
@@ -455,7 +455,7 @@ def liveness_mark(key: str) -> tuple:
     """Snapshot to pass to ``silent_since`` once a sweep has finished."""
     with _LIVENESS_GUARD:
         entry = _LIVENESS.get(key) or {"misses": 0, "heard": 0.0}
-        return (time.time(), entry["misses"], entry.get("seq", 0))
+        return (time.monotonic(), entry["misses"], entry.get("seq", 0))
 
 
 def silent_since(key: str, mark: tuple) -> bool:
@@ -481,7 +481,7 @@ def device_silent(key: str) -> bool:
         if not entry:
             return False
         return (entry["misses"] >= SILENT_AFTER
-                and time.time() - entry["heard"] >= SILENT_SECONDS)
+                and time.monotonic() - entry["heard"] >= SILENT_SECONDS)
 
 
 def _parallel_read_many(address, groups, key: str, device=None,
@@ -654,7 +654,7 @@ MAX_APDU: dict = {}                  # "<device>" -> octets
 
 def _set_learned(lkey: str, size: int) -> None:
     LEARNED_BATCH[lkey] = int(size)
-    LEARNED_AT[lkey] = time.time()
+    LEARNED_AT[lkey] = time.monotonic()
 
 
 def _learned_size(lkey: str):
@@ -662,8 +662,8 @@ def _learned_size(lkey: str):
     size = LEARNED_BATCH.get(lkey)
     if size is None:
         return None
-    at = LEARNED_AT.setdefault(lkey, time.time())
-    if time.time() - at > LEARN_TTL:
+    at = LEARNED_AT.setdefault(lkey, time.monotonic())
+    if time.monotonic() - at > LEARN_TTL:
         LEARNED_BATCH.pop(lkey, None)
         LEARNED_AT.pop(lkey, None)
         return None
@@ -1337,7 +1337,7 @@ def _round_trip(kind: str, started: float) -> float:
         measured = ip_client.last_round_trip()
         if measured is not None:
             return measured
-    return time.time() - started
+    return time.monotonic() - started
 
 
 def link_rpm(address, specs, timeout=4.0, device=None):
@@ -1415,13 +1415,13 @@ def read_many(address, specs, timeout=None, device=None,
     if not specs:
         return out
     if deadline is None and budget is not None:
-        deadline = time.time() + budget
+        deadline = time.monotonic() + budget
     key = _dev_key(address, device)
     if timeout is None:
         timeout = inv.timeout_for(key, 1.5)
 
     def left():
-        return None if deadline is None else deadline - time.time()
+        return None if deadline is None else deadline - time.monotonic()
 
     if key not in RPM_UNSUPPORTED:
         limit = LEARNED_WIDTH.get(key)
@@ -1448,7 +1448,7 @@ def read_many(address, specs, timeout=None, device=None,
                 if remaining < 0.05:
                     break
                 wait = min(wait, remaining)
-            started = time.time()
+            started = time.monotonic()
             try:
                 result = link_rpm(address, specs, timeout=wait, device=device)
                 # Batch reads are most of the traffic, so they are what the
@@ -1573,7 +1573,7 @@ def _after_silent_rpm(address, specs, key, device, timeout, remaining):
         return None
     pid, index = first
     kind, addr = resolve_address(address)
-    started = time.time()
+    started = time.monotonic()
     try:
         if kind == "mstp":
             if not mstp_connected():
@@ -1600,7 +1600,7 @@ def _after_silent_rpm(address, specs, key, device, timeout, remaining):
         routed = True
     if routed:
         return None
-    left = None if remaining is None else remaining - (time.time() - started)
+    left = None if remaining is None else remaining - (time.monotonic() - started)
     if left is not None and left < 0.05:
         return None
     try:
@@ -1685,7 +1685,7 @@ def _single_reads(address, specs, key, device, deadline, out=None) -> dict:
     per_read = inv.timeout_for(key, 1.5)
     retries = 1
     if deadline is not None:
-        remaining = deadline - time.time()
+        remaining = deadline - time.monotonic()
         if remaining < 0.05:
             return out
         per_read = min(per_read, remaining)
@@ -1710,7 +1710,7 @@ def _single_reads(address, specs, key, device, deadline, out=None) -> dict:
         return job, safe_read(address, t, i, pid, index, per_read, retries, device)
 
     futures = [READ_POOL.submit(one, job) for job in jobs]
-    wait = None if deadline is None else max(0.05, deadline - time.time()) + 0.05
+    wait = None if deadline is None else max(0.05, deadline - time.monotonic()) + 0.05
     try:
         for future in as_completed(futures, timeout=wait):
             job, value = future.result()
@@ -1789,7 +1789,7 @@ def safe_read(address, obj_type, instance, prop, index=None, timeout=None,
     key = _dev_key(address, device)
     if timeout is None:
         timeout = inv.timeout_for(key, 1.5)
-    started = time.time()
+    started = time.monotonic()
     try:
         if kind == "mstp":
             if not mstp_connected():
@@ -2125,12 +2125,28 @@ META_BATCH = 48          # objects per ReadPropertyMultiple request
 # capability map in constants is the primary rule; this is the self-correction
 # for a controller that disagrees with it, so we pay for the discovery once
 # instead of on every poll.
-NO_VALUE_TYPES: set = set()          # (device_key, obj_type)
+NO_VALUE_TYPES: dict = {}            # (device_key, obj_type) -> when it was learned
+NO_VALUE_MISSES: dict = {}           # same key -> sweeps in a row with no answer
+NO_VALUE_SWEEPS = 3                  # silence counts only after this many
+NO_VALUE_TTL = 600.0                 # then the type is asked again
+
+
+def _forget_no_value_types() -> None:
+    NO_VALUE_TYPES.clear()
+    NO_VALUE_MISSES.clear()
 
 
 def _has_value(obj_type: int, key: str) -> bool:
     """Does this object type carry a present-value on this device?"""
-    return obj_type in VALUE_TYPES and (key, obj_type) not in NO_VALUE_TYPES
+    if obj_type not in VALUE_TYPES:
+        return False
+    learned = NO_VALUE_TYPES.get((key, obj_type))
+    if learned is None:
+        return True
+    if time.monotonic() - learned <= NO_VALUE_TTL:
+        return False
+    NO_VALUE_TYPES.pop((key, obj_type), None)
+    return True
 
 
 def _value_props(obj_type: int, key: str) -> list:
@@ -2204,7 +2220,8 @@ def _read_binary_texts(address, object_ids, key: str, batch_size: int,
 
 
 def read_metadata_batch(address, inst: int, object_ids, with_live: bool = False,
-                        device=None) -> list[dict]:
+                        device=None,
+                        unread: Optional[set] = None) -> list[dict]:
     """Names, descriptions (and optionally live values) for many objects.
 
     The batches are independent, so they run concurrently -- see
@@ -2322,6 +2339,8 @@ def read_metadata_batch(address, inst: int, object_ids, with_live: bool = False,
     for obj_type, obj_instance in object_ids:
         values = data.get((obj_type, obj_instance), {})
         name = values.get(PROPERTIES["object-name"])
+        if name is None and unread is not None:
+            unread.add((obj_type, obj_instance))
         description = values.get(PROPERTIES["description"])
         state_text = None
         if (obj_type, obj_instance) in counts:
@@ -2369,6 +2388,39 @@ def read_metadata_batch(address, inst: int, object_ids, with_live: bool = False,
 
 
 LIVE_BATCH = 48          # objects per ReadPropertyMultiple request
+
+
+def _learn_no_value_types(key: str, objects, asked: set, data: dict) -> None:
+    """Self-correction after a sweep the device answered: a type the
+    capability map says has values, but that this controller never gives one
+    for, is left out of the next polls instead of costing each a timeout.
+
+    A lost batch looks almost the same, and dropping its type would freeze
+    those points at their old values with nothing to show it.  So a type that
+    has ever shown a value is never dropped, and one that was not answered at
+    all has to stay silent for several sweeps in a row.
+    """
+    if not any(data.values()):
+        return
+    types: dict = {}
+    for obj in objects:
+        point = (obj["type"], obj["instance"])
+        if point not in asked:
+            continue
+        got = data.get(point) or {}
+        seen = types.setdefault(obj["type"], {"value": False, "answered": False})
+        seen["value"] |= (got.get(PROPERTIES["present-value"]) is not None
+                          or obj.get("present_value") is not None)
+        seen["answered"] |= bool(got)
+    for obj_type, seen in types.items():
+        entry = (key, obj_type)
+        if seen["value"]:
+            NO_VALUE_MISSES.pop(entry, None)
+            continue
+        NO_VALUE_MISSES[entry] = NO_VALUE_MISSES.get(entry, 0) + 1
+        if seen["answered"] or NO_VALUE_MISSES[entry] >= NO_VALUE_SWEEPS:
+            NO_VALUE_MISSES.pop(entry, None)
+            NO_VALUE_TYPES[entry] = time.monotonic()
 
 
 def read_live_batch(address, objects, device=None) -> list[dict]:
@@ -2439,27 +2491,8 @@ def read_live_batch(address, objects, device=None) -> list[dict]:
         except (IndexError, TypeError):
             pass
 
-    # Self-correction: if a type the capability map says has values came back
-    # with nothing at all for every one of its objects -- while other types in
-    # the same pass answered fine, so the device is definitely talking to us --
-    # then this controller does not answer present-value for that type.
-    # Remember it so the next poll skips it instead of paying the timeout again.
-    seen: dict = {}
-    answered_elsewhere = False
-    for obj in ([] if silent else objects):
-        t = obj["type"]
-        got = data.get((t, obj["instance"]), {})
-        hit = got.get(PROPERTIES["present-value"]) is not None
-        if got:
-            answered_elsewhere = True
-        if t not in VALUE_TYPES:
-            continue
-        hits, total = seen.get(t, (0, 0))
-        seen[t] = (hits + (1 if hit else 0), total + 1)
-    if answered_elsewhere:
-        for t, (hits, total) in seen.items():
-            if total and hits == 0:
-                NO_VALUE_TYPES.add((key, t))
+    if not silent:
+        _learn_no_value_types(key, objects, asked, data)
 
     out = []
     for obj in objects:
@@ -2617,6 +2650,7 @@ def _walk_device(address, kind: str, addr: str, inst: int, with_live: bool = Tru
     truncated = reported > count
 
     kind_key = _dev_key(address, inst)
+    incomplete = False
     if whole_list is not None:
         object_ids = whole_list[:count]
     else:
@@ -2627,6 +2661,13 @@ def _walk_device(address, kind: str, addr: str, inst: int, with_live: bool = Tru
         values = _read_indexed_parallel(address, inst, PROPERTIES["object-list"],
                                         range(1, count + 1), batch_size, kind_key,
                                         device=inst)
+        # A lost batch is a gap in the list: read it again before going on.
+        gaps = [i for i in range(1, count + 1) if values.get(i) is None]
+        if gaps:
+            values.update(_read_indexed_parallel(
+                address, inst, PROPERTIES["object-list"], gaps, batch_size, kind_key,
+                device=inst))
+            incomplete = any(values.get(i) is None for i in gaps)
         object_ids = []
         for index in range(1, count + 1):
             value = values.get(index)
@@ -2651,19 +2692,32 @@ def _walk_device(address, kind: str, addr: str, inst: int, with_live: bool = Tru
 
     # Metadata *and* live values in one pass, a batch of objects per request.
     # Splitting these into two passes was half the first-load time.
+    unread: set = set()
     objects = read_metadata_batch(address, inst, object_ids, with_live=with_live,
-                                  device=inst)
+                                  device=inst, unread=unread)
+    if unread:
+        # Every object has a name: these were lost on the way.  Once more.
+        lost = [point for point in object_ids if point in unread]
+        unread = set()
+        again = {(o["type"], o["instance"]): o for o in
+                 read_metadata_batch(address, inst, lost, with_live=with_live,
+                                     device=inst, unread=unread)}
+        objects = [again.get((o["type"], o["instance"]), o) for o in objects]
+        incomplete = incomplete or bool(unread)
     objects.sort(key=lambda item: (item["type"], item["instance"]))
 
     return {
         "objects": objects,
-        "loaded_at": time.time(),
+        "loaded_at": time.monotonic(),
         "reported_count": reported,
         "truncated": truncated,
         "skipped_types": skipped,
         "database_revision": revision,
-        "list_state": "checked",
+        # Points or names still missing: the background check reads the list
+        # again, and a write reads its point's name first.
+        "list_state": "unchecked" if incomplete else "checked",
         "list_changes": 0,
+        "incomplete": incomplete,
     }
 
 
@@ -2781,6 +2835,8 @@ def _load_device_cache(key: str, address, inst: int):
 
 
 def _save_device_cache(key: str, meta: dict, inst: int) -> None:
+    if meta.get("incomplete"):
+        return                              # never offer a list with holes later
     path = _device_cache_path(key)
     try:
         os.makedirs(os.path.dirname(path), exist_ok=True)
@@ -2854,7 +2910,7 @@ CHECK_RETRY_SECONDS, CHECK_RETRY_MAX = 60.0, 3600.0
 def _start_list_check(key: str, address, kind: str, addr: str, inst: int,
                       meta: dict) -> None:
     """Read the names of an unchecked list again, in the background, once."""
-    if meta.get("list_state") != "unchecked" or time.time() < meta.get("check_after", 0):
+    if meta.get("list_state") != "unchecked" or time.monotonic() < meta.get("check_after", 0):
         return
     with _CHECKING_GUARD:
         if key in _CHECKING:
@@ -2867,7 +2923,7 @@ def _start_list_check(key: str, address, kind: str, addr: str, inst: int,
         except Exception:  # noqa: BLE001 - it stays unchecked, and says so
             wait = min(meta.get("check_wait", CHECK_RETRY_SECONDS / 2) * 2, CHECK_RETRY_MAX)
             meta["check_wait"] = wait
-            meta["check_after"] = time.time() + wait
+            meta["check_after"] = time.monotonic() + wait
         finally:
             with _CHECKING_GUARD:
                 _CHECKING.discard(key)
@@ -2901,6 +2957,8 @@ def _with_live_fields(new: dict, old) -> dict:
 
 def _check_saved_list(key: str, address, kind: str, addr: str, inst: int, meta: dict) -> None:
     fresh = _walk_device(address, kind, addr, inst, with_live=False)
+    if fresh["incomplete"]:
+        raise RuntimeError("part of the list was not read")
     with _load_lock(key):
         if CACHE.get(key) is not meta:
             return                          # cleared or replaced meanwhile
@@ -2982,7 +3040,7 @@ def load_device(address, inst: int, refresh: bool = False,
         entry = CACHE.get(key)
         if entry is None:
             return None
-        if force and time.time() - entry.get("loaded_at", 0) > fresh_window:
+        if force and time.monotonic() - entry.get("loaded_at", 0) > fresh_window:
             return None
         return entry
 
@@ -3045,7 +3103,8 @@ def load_device(address, inst: int, refresh: bool = False,
             "reported_count": meta.get("reported_count", len(rows)),
             "truncated": False, "skipped_types": meta.get("skipped_types", 0),
             "stale": False, "sweep_ms": None, "values_pending": True,
-            "list_state": meta.get("list_state", "checked"), "list_changes": 0}}
+            "list_state": meta.get("list_state", "checked"), "list_changes": 0,
+            "incomplete": False}}
 
     # Refresh also asks whether the controller has been reprogrammed since its
     # list was read: the list was otherwise kept for the whole session.
@@ -3083,7 +3142,7 @@ def load_device(address, inst: int, refresh: bool = False,
     sweep_ms = None
     if walked_now and has_live:
         live_objects = [dict(o) for o in meta["objects"]]
-    elif not refresh and time.time() - meta.get("loaded_at", 0) <= fresh_window and has_live:
+    elif not refresh and time.monotonic() - meta.get("loaded_at", 0) <= fresh_window and has_live:
         live_objects = [dict(o) for o in meta["objects"]]
     elif only_types:
         # Refresh just the point types the operator is looking at.  The rest of
@@ -3092,7 +3151,7 @@ def load_device(address, inst: int, refresh: bool = False,
         # link.
         subset = [o for o in meta["objects"] if o["type"] in only_types]
         mark = liveness_mark(key)
-        sweep_started = time.time()
+        sweep_started = time.monotonic()
         fresh = {(o["type"], o["instance"]): o
                  for o in _with_reports(key, read_live_batch(address, subset, device=inst),
                                         sweep_started)}
@@ -3103,20 +3162,20 @@ def load_device(address, inst: int, refresh: bool = False,
         stale = device_silent(key) or silent_since(key, mark)
         meta["objects"] = [dict(o) for o in live_objects]
         if not stale:
-            meta["loaded_at"] = time.time()
+            meta["loaded_at"] = time.monotonic()
     else:
         mark = liveness_mark(key)
-        sweep_started = time.time()
+        sweep_started = time.monotonic()
         live_objects = _with_reports(
             key, read_live_batch(address, meta["objects"], device=inst), sweep_started)
-        sweep_ms = round((time.time() - sweep_started) * 1000)
+        sweep_ms = round((time.monotonic() - sweep_started) * 1000)
         stale = device_silent(key) or silent_since(key, mark)
         # Keep the cache in step with what the operator is now looking at, so
         # the next poll shows the refreshed values instead of the pre-refresh
         # ones it was holding.
         meta["objects"] = [dict(o) for o in live_objects]
         if not stale:
-            meta["loaded_at"] = time.time()
+            meta["loaded_at"] = time.monotonic()
 
     if not stale:
         _start_list_check(key, address, kind, addr, inst, meta)
@@ -3148,6 +3207,7 @@ def load_device(address, inst: int, refresh: bool = False,
             "values_pending": False,
             "list_state": meta.get("list_state", "checked"),
             "list_changes": meta.get("list_changes", 0),
+            "incomplete": bool(meta.get("incomplete")),
         },
     }
 
@@ -3188,7 +3248,7 @@ STATUS_LABELS = {
 
 
 def _scan_log(job: dict, kind: str, message: str, **extra):
-    entry = {"t": round(time.time() - job["started"], 3), "kind": kind,
+    entry = {"t": round(time.monotonic() - job["started"], 3), "kind": kind,
              "message": message}
     entry.update(extra)
     job["log"].append(entry)
@@ -3289,7 +3349,7 @@ def _auto_foreign(saved: Optional[dict] = None) -> Optional[str]:
     if current and current.get("bbmd") == f"{target[0]}:{target[1]}":
         return None
     if (_AUTO_FOREIGN["target"] == target
-            and time.time() - _AUTO_FOREIGN["failed_at"] < AUTO_FOREIGN_RETRY):
+            and time.monotonic() - _AUTO_FOREIGN["failed_at"] < AUTO_FOREIGN_RETRY):
         return None
     ttl = int(saved.get("route_ttl") or 300)
     try:
@@ -3302,7 +3362,7 @@ def _auto_foreign(saved: Optional[dict] = None) -> Optional[str]:
     if ok:
         _AUTO_FOREIGN.update(target=None, failed_at=0.0, error=None)
         return f"Registered with BBMD {raw} as a foreign device (TTL {ttl} s)"
-    _AUTO_FOREIGN.update(target=target, failed_at=time.time(), error=message)
+    _AUTO_FOREIGN.update(target=target, failed_at=time.monotonic(), error=message)
     return f"Automatic BBMD registration with {raw} failed: {message}"
 
 
@@ -3459,7 +3519,7 @@ def _presence(job: dict, params: dict) -> None:
     job["total"] = sum(1 for row in job["rows"].values()
                        if row["status"] == "probing")
     _recount(job)
-    job["presence_ms"] = round((time.time() - job["started"]) * 1000)
+    job["presence_ms"] = round((time.monotonic() - job["started"]) * 1000)
     _scan_log(job, "phase",
               f"Presence complete in {job['presence_ms']} ms: "
               f"{job['counts']['discovered']} device(s) answered")
@@ -3506,7 +3566,7 @@ def _enrich(job: dict, params: dict) -> None:
             row["detail"] = summary.get("detail")
             _scan_log(job, "read",
                       f"{row['instance']} {row['name']} \u2014 "
-                      f"{row['status']} in {round((time.time() - job['started']) * 1000)} ms",
+                      f"{row['status']} in {round((time.monotonic() - job['started']) * 1000)} ms",
                       instance=row["instance"])
         else:
             row["status"] = "refused" if error and (
@@ -3530,12 +3590,12 @@ def _enrich(job: dict, params: dict) -> None:
                   f"{job['counts']['unreadable']} unreadable, "
                   f"{job['counts']['conflict']} conflicts, "
                   f"{job['counts']['silent']} silent")
-    job["finished"] = time.time()
+    job["finished"] = time.monotonic()
     inv.save()
 
 
 def _prune_scans() -> None:
-    now = time.time()
+    now = time.monotonic()
     with _SCAN_GUARD:
         stale = [sid for sid, job in SCANS.items()
                  if job.get("finished") and now - job["finished"] > SCAN_TTL]
@@ -3553,7 +3613,7 @@ def start_scan(params: dict) -> dict:
     _prune_scans()
     job = {
         "id": uuid.uuid4().hex[:12],
-        "started": time.time(),
+        "started": time.monotonic(),
         "finished": None,
         "phase": "presence",
         "cancelled": False,
@@ -3573,7 +3633,7 @@ def start_scan(params: dict) -> dict:
     except Exception as exc:  # noqa: BLE001 - a failed scan is a result, not a crash
         job["phase"] = "failed"
         job["error"] = str(exc)
-        job["finished"] = time.time()
+        job["finished"] = time.monotonic()
         _scan_log(job, "error", str(exc))
         return job
     threading.Thread(target=_enrich, args=(job, params), daemon=True,
@@ -3591,7 +3651,7 @@ def scan_payload(job: dict, log_tail: int = 60) -> dict:
         "cancelled": job["cancelled"],
         "error": job["error"],
         "transport": job["transport"],
-        "elapsed_ms": round((time.time() - job["started"]) * 1000),
+        "elapsed_ms": round((time.monotonic() - job["started"]) * 1000),
         "presence_ms": job["presence_ms"],
         "total": job["total"],
         "completed": job["completed"],
@@ -3936,7 +3996,7 @@ def api_discover():
         timeout = 3.0
     timeout = min(max(timeout, 1.0), 15.0)
     transport = request.args.get("transport", "auto")
-    started = time.time()
+    started = time.monotonic()
     raw_ranges = (request.args.get("instances") or "").strip()
     ranges = parse_instance_ranges(raw_ranges)
     problem = instance_ranges_error(raw_ranges)
@@ -4068,7 +4128,7 @@ def api_discover():
     return jsonify({
         "devices": devices,
         "instances": [[low, high] for low, high in ranges],
-        "elapsed_ms": round((time.time() - started) * 1000),
+        "elapsed_ms": round((time.monotonic() - started) * 1000),
         "transport": "mstp" if scan_uses_mstp(transport) else "ip",
         "demo_target": bool(simulator.running and ip_client.demo_target
                                 and not mstp_connected()),
@@ -4145,7 +4205,7 @@ def api_settings():
         if (after.get("enabled_types") != before.get("enabled_types")
                 or after.get("cache_hours") != before.get("cache_hours")):
             CACHE.clear()
-            NO_VALUE_TYPES.clear()
+            _forget_no_value_types()
         audit({"time": time.time(), "action": "settings",
                "changed": sorted(k for k in after if after.get(k) != before.get(k))})
     return _settings_payload()
@@ -4194,7 +4254,7 @@ def api_settings_reset():
     """Factory defaults for every key, then drop the stale object lists."""
     _apply_bacnet_port(settings.reset())
     CACHE.clear()
-    NO_VALUE_TYPES.clear()
+    _forget_no_value_types()
     audit({"time": time.time(), "action": "settings-reset"})
     # Not api_settings(): inside this POST it would run an empty update and
     # log a second, empty "settings" entry.
@@ -4214,7 +4274,7 @@ def api_cache_clear():
     removed = 0
     if what in ("all", "memory"):
         CACHE.clear()
-        NO_VALUE_TYPES.clear()
+        _forget_no_value_types()
         RPM_UNSUPPORTED.clear()
         MERGED_UNSUPPORTED.clear()
     if what in ("all", "disk"):
@@ -4494,6 +4554,73 @@ def has_priority_array(address, obj_type, instance, device):
     return True
 
 
+# Seconds the read-back after a lost write reply may take.
+UNCONFIRMED_BUDGET = 3.0
+
+
+def _same_written(obj_type: int, one, other) -> bool:
+    """Would both values go on the wire as the same octets?"""
+    try:
+        return enc.encode_write_value(obj_type, one) == enc.encode_write_value(obj_type, other)
+    except Exception:  # noqa: BLE001 - not a value of this type: not the same
+        return False
+
+
+def _settle_unconfirmed(wkey, address, obj_type, instance, prop, device, value,
+                        slots, owned, stamp, relinquish) -> str:
+    """After a write whose reply was lost: read back what it was meant to
+    change, record which priorities bacpro may hold, and say what was found.
+
+    A slot that cannot be read counts as held.  One that reads back empty, or
+    with a value bacpro did not write, does not: releasing it later could drop
+    another system's command.
+    """
+    direct = slots == [None]
+    wanted = PROPERTIES["present-value"] if direct else PROPERTIES["priority-array"]
+    if prop != PROPERTIES["present-value"]:
+        return ""
+    got = None
+    try:
+        got = read_props(address, obj_type, instance, [wanted], device=device,
+                         budget=UNCONFIRMED_BUDGET).get(wanted)
+    except Exception:  # noqa: BLE001 - said below: it could not be read back
+        log.debug("read-back after a lost write reply failed", exc_info=True)
+    if direct:
+        if got is None:
+            said, held = "The point could not be read back.", True
+        else:
+            held = _same_written(obj_type, got, value)
+            said = f"Read back: the present value is {format_value(got, obj_type)}."
+        if held:
+            WRITTEN[wkey] = {"priority": None, "priorities": [], "value": json_safe(value),
+                             "time": stamp, "direct": True, "unconfirmed": True}
+        return said
+    landed = True                           # unless the slot shows otherwise
+    if not isinstance(got, list) or not got:
+        if relinquish:
+            return "The priority array could not be read back."      # still held, as before
+        keep, said = owned | set(slots), "The priority array could not be read back."
+    else:
+        array = (got + [None] * 16)[:16]
+        said = "Read back: " + ", ".join(
+            f"priority {p} " + ("is empty" if array[p - 1] is None
+                                else f"holds {format_value(array[p - 1], obj_type)}")
+            for p in slots) + "."
+        landed = not relinquish and _same_written(obj_type, array[slots[0] - 1], value)
+        keep = {p for p in owned if p not in slots or array[p - 1] is not None}
+        if landed:
+            keep |= set(slots)
+    if not keep:
+        WRITTEN.pop(wkey, None)
+    elif landed:
+        WRITTEN[wkey] = {"priority": slots[0], "priorities": sorted(keep),
+                         "value": json_safe(value), "time": stamp, "unconfirmed": True}
+    else:
+        WRITTEN[wkey] = dict(WRITTEN.get(wkey) or {}, priorities=sorted(keep),
+                             priority=min(keep))
+    return said
+
+
 @app.route("/api/write", methods=["POST"])
 def api_write():
     body = request.get_json(silent=True) or {}
@@ -4611,7 +4738,7 @@ def api_write():
         # never record one as held.
         direct, priority, owned = True, None, set()
 
-    started = time.time()
+    started = time.monotonic()
     entry = {
         "time": time.strftime("%H:%M:%S"),
         "timestamp": time.time(),
@@ -4628,6 +4755,7 @@ def api_write():
     }
     if direct:
         entry["direct"] = True
+    lost_reply = False
     try:
         if relinquish:
             cleared, failures = [], []
@@ -4638,6 +4766,7 @@ def api_write():
                     cleared.append(slot)
                 except Exception as exc:  # noqa: BLE001 - keep clearing the rest
                     failures.append(f"P{slot}: {exc}")
+                    lost_reply = lost_reply or isinstance(exc, BacnetWriteUnconfirmed)
             entry["priorities_cleared"] = cleared
             if failures:
                 entry["priorities_failed"] = failures
@@ -4651,11 +4780,24 @@ def api_write():
     except Exception as exc:  # noqa: BLE001
         entry["outcome"] = "failed"
         entry["error"] = str(exc)
-        entry["elapsed_ms"] = round((time.time() - started) * 1000)
+        if lost_reply or isinstance(exc, BacnetWriteUnconfirmed):
+            # Not "failed": the plant may have moved.  Look, say what is
+            # there, and keep hold of a slot bacpro may be commanding.
+            entry["outcome"] = "unconfirmed"
+            entry["may_have_applied"] = True
+            entry["error"] += " " + _settle_unconfirmed(
+                wkey, address, obj_type, instance, prop, device,
+                None if relinquish else value, slots if relinquish else [priority],
+                owned, entry["time"], relinquish)
+        entry["elapsed_ms"] = round((time.monotonic() - started) * 1000)
         audit(entry)
-        return jsonify({"error": str(exc), "audit": entry}), 502
+        row = _cached_point(f"{kind}:{addr}/{device_instance}", obj_type, instance)
+        if row is not None:
+            row["written"] = WRITTEN.get(wkey)
+        return jsonify({"error": entry["error"], "audit": entry,
+                        "written": WRITTEN.get(wkey)}), 502
 
-    entry["elapsed_ms"] = round((time.time() - started) * 1000)
+    entry["elapsed_ms"] = round((time.monotonic() - started) * 1000)
     audit(entry)
 
     # Remember that this point was touched by hand, so the table can badge it,

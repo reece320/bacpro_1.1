@@ -749,7 +749,9 @@ The **Command log** (the rail's list icon) is the record of what bacpro changed 
 It lists every write and relinquish, Modbus write and connect, settings change and reset,
 cache clear, BBMD registration, MS/TP connect and adapter check, newest first. Each entry
 says when, what, on which device and point, the value and priority where there is one,
-and the outcome. A write whose reply was lost says it may have applied: check the point.
+and the outcome. A BACnet write whose reply was lost is **unconfirmed**, not failed: the
+controller may have carried it out. The entry says what bacpro found when it read the
+point back. A Modbus write in that state is logged as failed and says it may have applied.
 
 * Each entry is written to `audit.jsonl` in the data folder the moment it happens, so it
   survives closing bacpro or a crash. The data folder is `%LOCALAPPDATA%\bacpro` on

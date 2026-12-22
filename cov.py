@@ -111,7 +111,7 @@ class CovManager:
                 return
             self._seq += 1
             before = self._values.get((key, point), (0, {}, 0))[1]
-            self._values[(key, point)] = (self._seq, {**before, **report["values"]}, time.time())
+            self._values[(key, point)] = (self._seq, {**before, **report["values"]}, time.monotonic())
 
     # -------------------------------------------------------------- the worker
     def _wanted(self) -> list:

@@ -1,5 +1,27 @@
 # Changelog
 
+## Unreleased
+
+Fixes from a full review of 1.10.0. Each has a test that failed before it.
+
+- A BACnet write whose reply was lost is logged as "unconfirmed", not
+  "failed": the controller may have carried it out. bacpro reads the point
+  back, says what the priority now holds, and keeps track of a slot it may be
+  commanding, so the point is badged and "relinquish all" releases it.
+- A point type is no longer dropped from every later poll because one batch
+  was lost. Its old values then stayed on screen without the "last" mark.
+- Setting the PC clock back no longer stops polling, or stretches timeouts
+  and quarantines: durations and deadlines do not use the wall clock.
+- A BBMD's reply only answers the request sent to that BBMD. A late OK from
+  one could report a registration with another as successful.
+- A controller that returns to an earlier address is known at that address,
+  not at the one it left. An inventory saved in the old order is put right.
+- Points or names lost while a list is first read are read again. If some
+  are still missing the list says so, is not saved, and is completed in the
+  background.
+- bacpro no longer closes itself while its page is only minimised or in a
+  background tab (when it runs in a browser window it cannot track).
+
 ## 1.10.0 (22 December 2026)
 
 Changes since 1.9.0 (main at c0991fa). Each line names the commit that

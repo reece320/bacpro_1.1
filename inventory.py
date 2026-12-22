@@ -143,15 +143,15 @@ def breaker_state(key: str) -> dict:
     with _BREAK_GUARD:
         entry = dict(_BREAKERS.get(key)
                      or {"fails": 0, "open_until": 0.0, "reason": None})
-    entry["open"] = bool(entry["open_until"] and time.time() < entry["open_until"])
-    entry["retry_in"] = round(max(0.0, entry["open_until"] - time.time()), 1)
+    entry["open"] = bool(entry["open_until"] and time.monotonic() < entry["open_until"])
+    entry["retry_in"] = round(max(0.0, entry["open_until"] - time.monotonic()), 1)
     return entry
 
 
 def breaker_allows(key: str) -> bool:
     """False while a device is quarantined after repeated failures."""
     state = breaker_state(key)
-    return not (state["open_until"] and time.time() < state["open_until"])
+    return not (state["open_until"] and time.monotonic() < state["open_until"])
 
 
 def breaker_fail(key: str, reason: str = "") -> dict:
@@ -160,7 +160,7 @@ def breaker_fail(key: str, reason: str = "") -> dict:
         entry["fails"] += 1
         entry["reason"] = reason or entry["reason"]
         if entry["fails"] >= BREAK_THRESHOLD:
-            entry["open_until"] = time.time() + BREAK_SECONDS
+            entry["open_until"] = time.monotonic() + BREAK_SECONDS
         return dict(entry)
 
 
@@ -239,7 +239,11 @@ def observe(instance: int, address: str, port: int, transport: str,
                 break
         if current is None:
             current = _binding(address, port, transport)
-            record["bindings"].append(current)
+        else:
+            # The last binding is the current one, everywhere it is read: a
+            # controller back at an old address has moved there again.
+            record["bindings"].remove(current)
+        record["bindings"].append(current)
         current["last_seen"] = now
         # Keep the list short: the last ten addresses are plenty of history and
         # stop a flapping DHCP lease from growing the file forever.
@@ -297,6 +301,11 @@ def forget(instance: int) -> None:
 # ---------------------------------------------------------------------------
 # Persistence
 # ---------------------------------------------------------------------------
+def _binding_age(binding: dict) -> float:
+    seen = binding.get("last_seen")
+    return float(seen) if isinstance(seen, (int, float)) else 0.0
+
+
 def load() -> None:
     global _DIRTY
     if not _STORE_PATH or not os.path.exists(_STORE_PATH):
@@ -326,7 +335,12 @@ def load() -> None:
                 instance = int(record["instance"])
             except (KeyError, TypeError, ValueError):
                 continue
-            record.setdefault("bindings", [])
+            # Oldest first: up to 1.10.0 a return to an old address was saved
+            # in that address's old place.
+            saved = record.get("bindings")
+            record["bindings"] = sorted(
+                (b for b in (saved if isinstance(saved, list) else [])
+                 if isinstance(b, dict)), key=_binding_age)
             IDENTITY[instance] = record
         _DIRTY = False
 
@@ -336,7 +350,7 @@ def save(force: bool = False) -> None:
     global _DIRTY, _LAST_SAVE
     if not _STORE_PATH:
         return
-    now = time.time()
+    now = time.monotonic()
     if not force and (not _DIRTY or now - _LAST_SAVE < SAVE_INTERVAL):
         return
     # One writer at a time.  Two saves sharing the .tmp file (a scan finishing
@@ -348,7 +362,7 @@ def save(force: bool = False) -> None:
         with _ID_GUARD:
             if not _DIRTY and not force:
                 return
-            payload = {"version": 1, "saved_at": now,
+            payload = {"version": 1, "saved_at": time.time(),
                        "devices": [json.loads(json.dumps(record))
                                    for record in IDENTITY.values()]}
             _DIRTY = False
