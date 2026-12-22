@@ -122,6 +122,10 @@ detail and lists what is still open.
   busy (e0dd53f). Balanced holds 4 requests per controller at first and up
   to 8 while the controller keeps up; it drops back to 4 on a lost reply,
   when the controller is out of resources, or when its replies slow down.
+- A controller opened before shows its saved point list at once. The list is
+  marked until its names have been read again; a write from an unchecked list
+  first checks the point, and stops if its name or labels have changed. A
+  reprogrammed controller used to keep its old names for up to a week.
 - A Modbus RTU sweep asks a silent unit again after the first pass
   (d7ab770). A read no longer goes out from adapters that cannot reach the
   controller (48d0d28). The API refuses a BBMD registration under 30 s, as

@@ -131,6 +131,7 @@ bacpypes3, pymodbus, tshark, or a browser driven against them.
 | 06a7ec7 | A failed read on a device a BBMD relayed said "Replies must go back through the BBMD". Requests go to the device's own address, and the message now says so. |
 | cb4fc4c | A device opened while the scan was still reading it kept the name "Device-&lt;instance&gt;" in every write confirmation. |
 | cd5c42f | The table and the CSV showed a binary point as On/Off only; the controller's Active_Text and Inactive_Text were in the drawer alone. They now show as "On (Occupied)" (Phase 5 item 7, checked against a bacpypes3 device). |
+| (22 Dec) | A saved point list was reused for a week whenever the controller had the same number of objects. A controller reprogrammed with the same count kept its old names and state labels, on screen, in exports and in the write confirmation. The Database_Revision is compared too now, every name is read again in the background, and a write from an unchecked list first reads that point again. |
 
 The simulator itself encoded four things wrongly, and bacpro's lenient
 decoder had hidden them (82abab7). The interop suite found them. Since

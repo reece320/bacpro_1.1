@@ -973,7 +973,7 @@ class BacnetSimulator:
         if prop == P_SEGMENTATION:
             return 3, "enum"
         if prop == P_DATABASE_REVISION:
-            return 1, "unsigned"
+            return device.get("database_revision", 1), "unsigned"
         if prop == P_OBJECT_LIST:
             items = self._object_list(device)
             if index is None:

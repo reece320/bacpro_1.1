@@ -1261,9 +1261,27 @@ async function loadDevice(refresh) {
         refresh: refresh ? "1" : "0",
       });
       if (refreshTypes) params.set("types", refreshTypes.join(","));
+      // Opening: a point list saved by an earlier session is shown at once,
+      // and the values are asked for straight after.
+      if (!refresh && !state.data) params.set("quick", "1");
       const data = await api("/api/device?" + params.toString());
       if (seq !== loadSeq) return;   // superseded by a newer request
+      const before = state.data && state.data.stats;
       state.data = data;
+      if (data.stats && data.stats.values_pending) {
+        adoptDeviceName(data);
+        $("#statusUpdated").textContent = "Reading values\u2026";
+        renderMain();
+        renderDevices();
+        setTimeout(() => { if (seq === loadSeq) loadDevice(false); }, 0);
+        return;
+      }
+      if (before && before.list_state === "unchecked" && data.stats.list_state === "checked" &&
+          data.stats.list_changes) {
+        const n = data.stats.list_changes;
+        toast(`${n} point${n === 1 ? " has" : "s have"} changed on the controller since its ` +
+              "list was saved. The list is now up to date.", "warn", 9000);
+      }
       adoptDeviceName(data);
       // A device that stopped answering comes back in one probe with its last
       // values, flagged stale.  Say so, and keep those repeats out of the
@@ -1391,6 +1409,12 @@ async function loadDevice(refresh) {
     return device.key || String(device.instance);
   }
 
+  // The names on screen come from a list saved by an earlier session, and have
+  // not all been read from the controller again yet.
+  function listUnchecked() {
+    return !!(state.data && state.data.stats && state.data.stats.list_state === "unchecked");
+  }
+
   function deviceChips(device) {
     // Each chip carries its own text as a tooltip: the header cuts chips
     // that do not fit on one line.
@@ -1402,6 +1426,8 @@ async function loadDevice(refresh) {
               conflict: "Conflict", silent: "Silent" }[device.status] || device.status
           )}</span>`
         : "") +
+      (listUnchecked()
+        ? '<span class="chip amber">Saved list \u00b7 checking names</span>' : "") +
       `<span class="chip blue">${esc(device.vendor)}</span>` +
       `<span class="chip">${esc(device.model)}</span>` +
       `<span class="chip ${device.system_status === "Operational" ? "ok" : ""}">${esc(device.system_status)}</span>` +
@@ -1415,11 +1441,13 @@ async function loadDevice(refresh) {
   }
 
   function statsTiles(stats) {
+    // Not 0 while the values are still being read: nobody has looked yet.
+    const count = (n) => (stats.values_pending ? "\u2026" : n || 0);
     return (
       statTile("Objects", stats.objects || 0, "") +
-      statTile("Alarms", stats.alarms || 0, stats.alarms ? "alarm" : "") +
-      statTile("Faults", stats.faults || 0, stats.faults ? "fault" : "") +
-      statTile("Overridden", stats.overrides || 0, stats.overrides ? "override" : "")
+      statTile("Alarms", count(stats.alarms), stats.alarms ? "alarm" : "") +
+      statTile("Faults", count(stats.faults), stats.faults ? "fault" : "") +
+      statTile("Overridden", count(stats.overrides), stats.overrides ? "override" : "")
     );
   }
 
@@ -3255,6 +3283,44 @@ async function loadDevice(refresh) {
     }
   }
 
+  // Before a confirmation names a point from a list that has not been checked:
+  // read its name and state labels again.  False (nothing is written) when
+  // they differ, so that the operator looks at the point again, or when they
+  // could not be read.
+  async function pointIsAsListed(o) {
+    let live;
+    try {
+      live = (await postJson("/api/point/check", {
+        address: state.selected.address,
+        device_instance: state.selected.instance,
+        object_type: o.type,
+        instance: o.instance,
+      })).point;
+    } catch (err) {
+      toast(`${o.name} could not be checked against the controller, so nothing was written: ` +
+            err.message, "error", 9000);
+      return false;
+    }
+    // Compared with what is on screen, not with the server's list: that may
+    // have been corrected since this row was drawn.
+    const fields = ["name", "description", "state_text", "binary_text"];
+    const same = (a, b) => JSON.stringify(a || null) === JSON.stringify(b || null);
+    if (fields.every((f) => same(o[f], live[f]))) return true;
+    const old = o.name;
+    const row = findObject(o.type, o.instance) || o;
+    fields.forEach((f) => { row[f] = live[f]; o[f] = live[f]; });
+    renderMain();
+    if (state.point && state.point.type === o.type && state.point.instance === o.instance) {
+      openDrawer(row);
+    }
+    toast(old === live.name
+      ? `The labels of ${old} have changed on the controller. Nothing was written: check the ` +
+        "point, then write again."
+      : `The controller now calls this point ${live.name}, not ${old}. Nothing was written: ` +
+        "check that it is the one you want, then write again.", "warn", 12000);
+    return false;
+  }
+
   async function submitWriteOnce(o, relinquish) {
     const direct = isDirectWrite(o);
     if (direct && relinquish) {
@@ -3279,6 +3345,7 @@ async function loadDevice(refresh) {
       else if (o.type === 19) value = Number(raw);
       else if (o.type === 0 || o.type === 1 || o.type === 2) value = Number(raw);
     }
+    if (listUnchecked() && !(await pointIsAsListed(o))) return;
     // The confirmation is not optional: a write changes real plant.  It names
     // everything the operator needs to catch a wrong target -- controller,
     // instance, address, object, point, value and priority.
@@ -5146,7 +5213,8 @@ async function loadDevice(refresh) {
       fields: [
         { key: "cache_hours", label: "Trust cached object lists for", type: "number",
           min: 0, max: 720, step: 1, unit: "h",
-          hint: "0 disables the disk cache entirely." },
+          hint: "A saved list is shown at once and its names are checked again in the "
+            + "background. 0 disables the disk cache entirely." },
         { key: "export_format", label: "Export format", type: "select",
           options: [["csv", "CSV"], ["json", "JSON"]] },
       ],
@@ -5767,6 +5835,14 @@ async function loadDevice(refresh) {
 
   function exportCsv() {
     if (!state.data) return;
+    if (state.data.stats && state.data.stats.values_pending) {
+      toast("The values are still being read. Export again in a moment.", "warn");
+      return;
+    }
+    if (listUnchecked()) {
+      toast("Exported from a saved list: its point names have not all been checked against " +
+            "the controller yet.", "warn", 7000);
+    }
     const name = state.selected ? state.selected.device.name.replace(/[^\w-]+/g, "_") : "device";
     const table = tablePoints();
     if (cfg("export_format") === "json") {

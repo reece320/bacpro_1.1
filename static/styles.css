@@ -283,6 +283,7 @@ button { cursor: pointer; }
 .chip.ok { background: #e6f5ec; color: #146c3c; }
 .chip.red { background: #fdecea; color: #a11a12; }
 .chip.blue { background: #e8f1fa; color: #14568c; }
+.chip.amber { background: #fdf1d8; color: #7a4b00; }
 .chip.mono { font-family: var(--mono); font-weight: 500; }
 .header-actions { margin-left: auto; display: flex; gap: 6px; }
 

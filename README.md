@@ -686,6 +686,13 @@ bacpro uses a fixed three-pane console layout:
 * **Modbus traffic** — a hex log of every request and response, with timings.
 * **Point drawer** — full point detail, priority array, and command panel. Until the
   priority array has been read its slots show as unknown, never as NULL.
+* **Saved point lists** — bacpro keeps each controller's point names on disk, so a
+  controller you have opened before shows its points at once and its values as they
+  arrive. The header says **Saved list · checking names** until every name has been read
+  again in the background; if any point has changed, bacpro corrects the list and says how
+  many. Until then a write first reads that point's name and state labels again, and stops
+  if they differ or cannot be read. A controller whose object count or database revision
+  has changed is read in full. **Refresh** looks at both again.
 * **Status bar** — transport, port, device count, poll state, last update time.
 * **Modbus view** — connection bar, unit scan, register viewer/writer, slave simulator.
 * **Network view** — transport and MS/TP statistics, plus the BBMD / foreign-device card.
@@ -911,8 +918,9 @@ unaffected; a web page open in the same browser cannot drive a scan or a write.
 | POST | `/api/devices/recheck` | Re-read the Device object of the listed controllers (`devices`) without a new Who-Is; reads only |
 | GET | `/api/inventory` | The saved device registry, with each device's address history |
 | GET | `/api/diagnose` | Why a device that answered Who-Is ignores reads (`address`): which routes were tried and what came back |
-| GET | `/api/device` | Full object inventory for one device |
+| GET | `/api/device` | Full object inventory for one device. `stats.list_state` is `unchecked` while the names come from a list saved by an earlier session; `quick=1` returns such a list before its values (`stats.values_pending`) |
 | POST | `/api/read` | Read one property (`address`, `object_type`, `instance`, `property`, optional `array_index`, `device_instance`) |
+| POST | `/api/point/check` | Read one point's name and state labels again and correct the saved list (nothing is written). Answers `changed`, `was` and `point` |
 | GET | `/api/priority` | Read a point's 16-slot priority array (`commandable: false`, no array, for a value object that has none) |
 | GET | `/api/binary_texts` | Active_Text / Inactive_Text of a binary object (BI, BO, BV) |
 | POST | `/api/write` | WriteProperty with priority / relinquish (409 `no_priority_array` until `confirm_no_priority_array: true` on a value object without a priority array) |

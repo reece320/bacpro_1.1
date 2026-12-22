@@ -2504,14 +2504,44 @@ def _batches(items, size: int):
         yield items[start:start + size]
 
 
-def _walk_device(address, kind: str, addr: str, inst: int) -> dict:
-    """Read a device's whole object list and every object's metadata + value."""
+def _list_stamp(address, inst: int) -> tuple:
+    """(object count, Database_Revision) of a controller, in one request.
+
+    The count is None when it could not be read.  The revision is None when it
+    could not be read or the controller does not take ReadPropertyMultiple: it
+    is not worth a request of its own there.
+    """
+    count_spec = (PROPERTIES["object-list"], 0)
+    count = revision = None
+    if _dev_key(address, inst) not in RPM_UNSUPPORTED:
+        try:
+            got = read_props(address, 8, inst,
+                             [count_spec, PROPERTIES["database-revision"]], device=inst)
+        except Exception:  # noqa: BLE001 - the plain read below still tries
+            got = {}
+        count, revision = got.get(count_spec), got.get(PROPERTIES["database-revision"])
+    if not _is_count(count):
+        count = safe_read(address, 8, inst, PROPERTIES["object-list"], 0,
+                          timeout=None, retries=0, device=inst)
+    return (count if _is_count(count) else None,
+            revision if _is_count(revision) else None)
+
+
+def _is_count(value) -> bool:
+    return isinstance(value, int) and not isinstance(value, bool)
+
+
+def _walk_device(address, kind: str, addr: str, inst: int, with_live: bool = True) -> dict:
+    """Read a device's whole object list and every object's metadata + value.
+
+    ``with_live=False`` leaves the values out (the check of a saved list).
+    """
     # One small RPM first.  It costs one round trip on a normal device, and it
     # is how a device that silently ignores RPM is recognised in seconds;
     # otherwise the first wide metadata batch would find out only after a
     # long chain of halvings and timeouts (vigilant-pasteur 12ef110).
     key = _dev_key(address, inst)
-    count = None
+    count = revision = None
     if key not in RPM_WORKS and key not in RPM_UNSUPPORTED:
         mark = liveness_mark(key)
         # The probe also asks for the object count (Object_List[0]): the
@@ -2519,12 +2549,15 @@ def _walk_device(address, kind: str, addr: str, inst: int) -> dict:
         # first open (Phase 4 bench).
         count_spec = (PROPERTIES["object-list"], 0)
         try:
-            first = read_props(address, 8, inst, [PROPERTIES["object-name"], count_spec],
-                               device=inst)
+            first = read_props(address, 8, inst,
+                               [PROPERTIES["object-name"], count_spec,
+                                PROPERTIES["database-revision"]], device=inst)
         except Exception:  # noqa: BLE001 - the walk below reports real failures
             first = {}
-        if isinstance(first.get(count_spec), int) and not isinstance(first.get(count_spec), bool):
+        if _is_count(first.get(count_spec)):
             count = first[count_spec]
+        if _is_count(first.get(PROPERTIES["database-revision"])):
+            revision = first[PROPERTIES["database-revision"]]
         if (first.get(PROPERTIES["object-name"]) is None
                 and silent_since(key, mark) and device_silent(key)):
             # The RPM and the plain read after it both went unanswered, and
@@ -2540,9 +2573,11 @@ def _walk_device(address, kind: str, addr: str, inst: int) -> dict:
     # Every read here names the device.  Behind a BACnet router the address
     # is the router's, and a read without the instance went to whichever
     # controller had answered last -- so only that one could ever be opened.
+    #
+    # The revision comes with the count, before the walk: read afterwards, a
+    # change made during the walk would pass for the list just read.
     if count is None:
-        count = safe_read(address, 8, inst, PROPERTIES["object-list"], 0,
-                          timeout=None, retries=0, device=inst)
+        count, revision = _list_stamp(address, inst)
     whole_list = None
     if isinstance(count, int) and count > 64:
         whole = safe_read(address, 8, inst, PROPERTIES["object-list"], None,
@@ -2611,7 +2646,7 @@ def _walk_device(address, kind: str, addr: str, inst: int) -> dict:
 
     # Metadata *and* live values in one pass, a batch of objects per request.
     # Splitting these into two passes was half the first-load time.
-    objects = read_metadata_batch(address, inst, object_ids, with_live=True,
+    objects = read_metadata_batch(address, inst, object_ids, with_live=with_live,
                                   device=inst)
     objects.sort(key=lambda item: (item["type"], item["instance"]))
 
@@ -2621,6 +2656,9 @@ def _walk_device(address, kind: str, addr: str, inst: int) -> dict:
         "reported_count": reported,
         "truncated": truncated,
         "skipped_types": skipped,
+        "database_revision": revision,
+        "list_state": "checked",
+        "list_changes": 0,
     }
 
 
@@ -2631,8 +2669,16 @@ def _walk_device(address, kind: str, addr: str, inst: int) -> dict:
 # between sessions, but they were only ever held in memory.  Every app restart
 # re-walked every controller from scratch -- the slowest part of the load.  The
 # walk is now written to the user's data directory and reused when the device
-# still reports the same object count, so reopening a commissioned controller
-# costs one count read plus the value sweep, not a full metadata walk.
+# still reports the same object count and Database_Revision, so reopening a
+# commissioned controller shows its points after one read.
+#
+# They do change, though: a controller reprogrammed with the same number of
+# objects kept its old names here for a week, and the write confirmation names
+# the point from this list.  Neither number is proof (the revision is optional
+# reading here, and nothing says it moves when only a label is edited), so a
+# saved list is "unchecked" until every name has been read again in the
+# background (_check_saved_list), and the console checks a point by itself
+# (/api/point/check) before it asks to confirm a write from an unchecked list.
 # ---------------------------------------------------------------------------
 DEVICE_CACHE_TTL = 7 * 24 * 3600.0
 
@@ -2698,27 +2744,34 @@ def _load_device_cache(key: str, address, inst: int):
     if not isinstance(objects, list) or not objects:
         return None
     # One cheap read tells us whether the point set is unchanged.  If the
-    # controller was reprogrammed the count moves and we re-walk instead of
-    # showing a stale object list.
+    # controller was reprogrammed one of them moves, and we re-walk instead of
+    # showing a stale object list.  A list saved before the revision was kept,
+    # or from a controller that gives none, goes by the count alone.
     try:
-        count = safe_read(address, 8, inst, PROPERTIES["object-list"], 0,
-                          timeout=None, retries=0, device=inst)
+        count, revision = _list_stamp(address, inst)
     except Exception:  # noqa: BLE001
         return None
-    if count != blob.get("count"):
+    if count is None or count != blob.get("count"):
+        return None
+    if None not in (revision, blob.get("database_revision")) \
+            and revision != blob["database_revision"]:
         return None
     _restore_learned(key, blob.get("learned"), blob.get("max_width"))
     for o in objects:
         o["present_value"] = None
         o["present_value_display"] = "\u2014"
         o["status_flags"] = None
+        o["status"] = "Unknown"
     return {
         "objects": objects,
         "loaded_at": 0.0,
         "reported_count": blob.get("count"),
         "truncated": False,
         "skipped_types": blob.get("skipped_types", 0),
+        "database_revision": revision,
         "from_disk": True,
+        "list_state": "unchecked",
+        "list_changes": 0,
     }
 
 
@@ -2735,6 +2788,7 @@ def _save_device_cache(key: str, meta: dict, inst: int) -> None:
             "saved_at": time.time(),
             "instance": inst,
             "count": meta.get("reported_count"),
+            "database_revision": meta.get("database_revision"),
             "skipped_types": meta.get("skipped_types", 0),
             "enabled": sorted(settings.enabled_types()),
             # Persist the RPM batch width this controller accepted, so the
@@ -2753,14 +2807,144 @@ def _save_device_cache(key: str, meta: dict, inst: int) -> None:
         pass
 
 
+# What a saved list can be wrong about.  Values, status and units are not
+# here: every poll reads those.
+LIST_FIELDS = ("name", "description", "state_text", "binary_text")
+# Leaf work waits in BATCH_POOL, never here, so a check cannot starve a poll.
+CHECK_POOL = ThreadPoolExecutor(max_workers=4, thread_name_prefix="listcheck")
+_CHECKING: set = set()
+_CHECKING_GUARD = threading.Lock()
+# A check that could not be finished is tried again after this long, then
+# after twice as long each time, to an hour.
+CHECK_RETRY_SECONDS, CHECK_RETRY_MAX = 60.0, 3600.0
+
+
+def _start_list_check(key: str, address, kind: str, addr: str, inst: int,
+                      meta: dict) -> None:
+    """Read the names of an unchecked list again, in the background, once."""
+    if meta.get("list_state") != "unchecked" or time.time() < meta.get("check_after", 0):
+        return
+    with _CHECKING_GUARD:
+        if key in _CHECKING:
+            return
+        _CHECKING.add(key)
+
+    def run():
+        try:
+            _check_saved_list(key, address, kind, addr, inst, meta)
+        except Exception:  # noqa: BLE001 - it stays unchecked, and says so
+            wait = min(meta.get("check_wait", CHECK_RETRY_SECONDS / 2) * 2, CHECK_RETRY_MAX)
+            meta["check_wait"] = wait
+            meta["check_after"] = time.time() + wait
+        finally:
+            with _CHECKING_GUARD:
+                _CHECKING.discard(key)
+    CHECK_POOL.submit(run)
+
+
+def _lost_in_reading(old: dict, new: dict) -> bool:
+    """True when *new* lacks what *old* has because it was not read: a lost
+    reply must not replace a good name with bacpro's own placeholder."""
+    placeholder = f"{new['short']}-{new['instance']}"
+    return ((new["name"] == placeholder and old["name"] != placeholder)
+            or any(old.get(f) and not new.get(f) for f in ("state_text", "binary_text")))
+
+
+def _with_live_fields(new: dict, old) -> dict:
+    """*new*'s names with the value *old* already shows."""
+    row = dict(new)
+    for field in ("present_value", "units_id", "units", "status_flags", "status", "stale",
+                  "written"):
+        if old and field in old:
+            row[field] = old[field]
+    row.setdefault("present_value", None)
+    row.setdefault("status_flags", None)
+    row.setdefault("status", "Unknown")
+    row["present_value_display"] = (
+        "\u2014" if row["present_value"] is None
+        else format_value(row["present_value"], row["type"], row.get("state_text"),
+                          row.get("binary_text")))
+    return row
+
+
+def _check_saved_list(key: str, address, kind: str, addr: str, inst: int, meta: dict) -> None:
+    fresh = _walk_device(address, kind, addr, inst, with_live=False)
+    with _load_lock(key):
+        if CACHE.get(key) is not meta:
+            return                          # cleared or replaced meanwhile
+        old = {(o["type"], o["instance"]): o for o in meta["objects"]}
+        rows, changes = [], 0
+        for item in fresh["objects"]:
+            before = old.pop((item["type"], item["instance"]), None)
+            if before is not None and _lost_in_reading(before, item):
+                raise RuntimeError("part of the list was not read")
+            if before is None or any((before.get(f) or None) != (item.get(f) or None)
+                                     for f in LIST_FIELDS):
+                changes += 1
+            rows.append(_with_live_fields(item, before))
+        changes += len(old)                 # points that are gone
+        fresh.update(objects=rows, loaded_at=meta.get("loaded_at", 0.0),
+                     list_changes=changes)
+        # A new object, not an edit of the old one: a poll that is reading now
+        # writes its rows, with the old names, into the one it started from.
+        CACHE[key] = fresh
+        _save_device_cache(key, fresh, inst)
+
+
+def check_point(address, inst: int, obj_type: int, instance: int) -> dict:
+    """Read one point's name and labels again and correct the list with them.
+
+    Raises when they could not be read: the caller must not go on as if the
+    point had been checked.
+    """
+    kind, addr = resolve_address(address)
+    key = f"{kind}:{addr}/{inst}"
+    old = _cached_point(key, obj_type, instance)
+    if old is None:
+        raise RuntimeError("This point is not in the open controller's list.")
+    # On its own first: it raises where a batch would leave a gap.
+    link_read(addr, obj_type, instance, PROPERTIES["object-name"], device=inst,
+              timeout=max(0.75, inv.timeout_for(key, 1.5)))
+    new = read_metadata_batch(addr, inst, [(obj_type, instance)], device=inst)[0]
+    if _lost_in_reading(old, new):
+        # Gone from the controller, or just not read?  Only its own refusal
+        # says they are gone.
+        prop, index = ((PROPERTIES["state-text"], 1) if old.get("state_text")
+                       else (ACTIVE_TEXT, None))
+        try:
+            link_read(addr, obj_type, instance, prop, index=index, device=inst)
+        except BacnetTimeout:
+            raise
+        except BacnetError:
+            pass
+        else:
+            raise RuntimeError("The point could not be read in full. Try again.")
+    changed = any((old.get(f) or None) != (new.get(f) or None) for f in LIST_FIELDS)
+    was = {f: old.get(f) for f in LIST_FIELDS}
+    row = _with_live_fields(new, old)
+    row["commandable"] = old.get("commandable", new["commandable"])
+    with _load_lock(key):
+        current = _cached_point(key, obj_type, instance)
+        if current is not None:
+            current.update({f: row[f] for f in LIST_FIELDS + ("present_value_display",)})
+    return {"changed": changed, "was": was, "point": row}
+
+
 def load_device(address, inst: int, refresh: bool = False,
-                only_types=None) -> dict:
+                only_types=None, quick: bool = False) -> dict:
+    """The points of a controller and their values.
+
+    ``quick``: when the list comes from an earlier session, return it before
+    any value is read (``values_pending``); the caller asks again for them.
+    """
     kind, addr = resolve_address(address)
     key = f"{kind}:{addr}/{inst}"
     # A refresh that lands within a couple of seconds of a completed walk is
     # almost always a double-click or a poll racing a button press.  Reuse the
     # result instead of walking the device again.
     fresh_window = 2.0
+
+    opened_now = CACHE.get(key) is None
 
     def cached(force: bool):
         entry = CACHE.get(key)
@@ -2816,6 +3000,29 @@ def load_device(address, inst: int, refresh: bool = False,
                 # next concurrent poll re-reads the disk and re-does the live
                 # pass instead of sharing this one.
                 CACHE[key] = meta
+
+    if quick and opened_now and not refresh and meta.get("from_disk") \
+            and not meta.get("loaded_at"):
+        rows = sorted((dict(o) for o in meta["objects"]),
+                      key=lambda item: (item["type"], item["instance"]))
+        return {"objects": rows, "stats": {
+            "objects": len(rows),
+            "points": sum(1 for o in rows if o["type"] != 8),
+            # Not 0: nobody has looked yet.
+            "alarms": None, "faults": None, "overrides": None,
+            "reported_count": meta.get("reported_count", len(rows)),
+            "truncated": False, "skipped_types": meta.get("skipped_types", 0),
+            "stale": False, "sweep_ms": None, "values_pending": True,
+            "list_state": meta.get("list_state", "checked"), "list_changes": 0}}
+
+    # Refresh also asks whether the controller has been reprogrammed since its
+    # list was read: the list was otherwise kept for the whole session.
+    if refresh and not opened_now and meta.get("list_state") == "checked" \
+            and meta.get("database_revision") is not None:
+        count, revision = _list_stamp(address, inst)
+        if None not in (count, revision) and \
+                (count, revision) != (meta.get("reported_count"), meta["database_revision"]):
+            meta["list_state"] = "unchecked"
 
     # A walk now returns metadata *and* live values, so a load that just
     # completed does not need a second full sweep.  Only a later poll does.
@@ -2876,6 +3083,9 @@ def load_device(address, inst: int, refresh: bool = False,
         if not stale:
             meta["loaded_at"] = time.time()
 
+    if not stale:
+        _start_list_check(key, address, kind, addr, inst, meta)
+
     # Flag the points the operator has written this session.  Done on the way
     # out so a poll can never clear the badge.
     for o in live_objects:
@@ -2900,6 +3110,9 @@ def load_device(address, inst: int, refresh: bool = False,
             "skipped_types": meta.get("skipped_types", 0),
             "stale": stale,
             "sweep_ms": sweep_ms,
+            "values_pending": False,
+            "list_state": meta.get("list_state", "checked"),
+            "list_changes": meta.get("list_changes", 0),
         },
     }
 
@@ -3850,7 +4063,8 @@ def api_device():
             only_types = None
     try:
         payload = load_device(address, instance, refresh=refresh,
-                              only_types=only_types)
+                              only_types=only_types,
+                              quick=request.args.get("quick") == "1")
     except Exception as exc:  # noqa: BLE001
         return jsonify({"error": str(exc)}), 502
 
@@ -4050,6 +4264,27 @@ def api_read():
         value = link_read(address, obj_type, instance, prop,
                           index=body.get("array_index"), device=device)
         return jsonify({"value": json_safe(value)})
+    except Exception as exc:  # noqa: BLE001
+        return jsonify({"error": str(exc)}), 502
+
+
+@app.route("/api/point/check", methods=["POST"])
+def api_point_check():
+    """Read one point's name and state labels again (nothing is written).
+
+    The console calls it before it asks to confirm a write to a point whose
+    name comes from a list saved by an earlier session.
+    """
+    body = request.get_json(silent=True) or {}
+    try:
+        address = body["address"]
+        obj_type, instance = int(body["object_type"]), int(body["instance"])
+        inst = int(body["device_instance"])
+        resolve_address(address)
+    except (ValueError, KeyError, TypeError) as exc:
+        return jsonify({"error": f"bad request: {exc}"}), 400
+    try:
+        return jsonify(check_point(address, inst, obj_type, instance))
     except Exception as exc:  # noqa: BLE001
         return jsonify({"error": str(exc)}), 502
 
