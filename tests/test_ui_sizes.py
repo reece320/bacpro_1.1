@@ -70,7 +70,12 @@ def _fallback_fonts():
         return []
     out = subprocess.run(["fc-list", ":", "family"], capture_output=True, text=True).stdout
     have = {name.strip() for line in out.splitlines() for name in line.split(",")}
-    return [f for f in wanted if f in have]
+    found = [f for f in wanted if f in have]
+    # Windows' taller lines, simulated where Segoe UI is not installed (CI on
+    # Windows failed 9 rows in Segoe UI while every Linux font passed).
+    if "Liberation Sans" in have:
+        found.append("Segoe UI metrics")
+    return found
 
 
 FONTS = _fallback_fonts()

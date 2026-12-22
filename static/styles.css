@@ -388,6 +388,12 @@ table.points tbody tr.vrow .point-name { max-width: none; }
 
 /* sortable column headers */
 table.points thead th.sortable { cursor: pointer; user-select: none; white-space: nowrap; }
+/* The boxes that frame the point list take a fixed line height rather than
+   the font's own ("normal"), so their height does not follow its metrics:
+   Segoe UI's lines are about 10 % taller than Inter's, which cost a row of
+   points at 1280x720 on Windows.  1.2 is Inter's own. */
+.device-title h1, .tabs button, .filter-chip, .bar-select, .search-box input,
+.device-title .chip, .live-pill, table.points thead th, .table-foot { line-height: 1.2; }
 table.points thead th.sortable:hover { color: var(--ink); background: #eef3f8; }
 table.points thead th.sorted { color: var(--blue); }
 .sort-arrow { display: inline-block; width: 8px; margin-left: 3px; opacity: .35; font-size: 9px; }

@@ -10,6 +10,7 @@ const { chromium } = require("playwright");
 
 const [base, target, axePath, fontsJson] = process.argv.slice(2);
 const FONTS = JSON.parse(fontsJson || "[]");
+const SEGOE_METRICS = "Segoe UI metrics";
 const AXE = fs.readFileSync(axePath, "utf8");
 const TAGS = ["wcag2a", "wcag2aa", "wcag21a", "wcag21aa", "wcag22aa"];
 const SIZES = [
@@ -166,7 +167,15 @@ async function fullRows(page) {
     const at = (what) => `1280x720 in ${font}: ${what}`;
     try {
       await page.goto(base + "/");
-      await page.addStyleTag({ content: `:root { --font: "${font}", sans-serif !important; }` });
+      // "Segoe UI metrics": Liberation Sans with Segoe UI's line metrics
+      // (ascent 2210, descent 514 per 2048 units, no line gap), so a machine
+      // without Segoe UI still measures Windows' taller lines.
+      await page.addStyleTag({ content: font === SEGOE_METRICS
+        ? ["400", "600 700"].map((w) => `@font-face { font-family: "${font}"; font-weight: ${w}; ` +
+            `src: local("Liberation Sans${w === "400" ? "" : " Bold"}"); ascent-override: 107.91%; ` +
+            "descent-override: 25.1%; line-gap-override: 0%; }").join(" ") +
+          `:root { --font: "${font}", sans-serif !important; }`
+        : `:root { --font: "${font}", sans-serif !important; }` });
       await page.fill("#targetsInput", target);
       await page.click("#scanBtn");
       await page.waitForSelector('.sum-row[data-inst="1001"]', { timeout: 30000 });
