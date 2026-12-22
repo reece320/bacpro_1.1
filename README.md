@@ -1,5 +1,7 @@
 # bacpro
 
+[![Tests](https://github.com/reece320/bacpro_1.1/actions/workflows/tests.yml/badge.svg?branch=main)](https://github.com/reece320/bacpro_1.1/actions/workflows/tests.yml)
+
 **A lightweight BACnet commissioning console for your laptop — discover devices, browse points, and write values over BACnet/IP or RS-485 MS/TP — with a full Modbus TCP/RTU master and slave simulator built in.**
 
 bacpro is a single-file desktop application. It speaks BACnet natively: the whole protocol
@@ -37,6 +39,20 @@ below. No point data is read until you open a controller.*
 10. [Safety](#10-safety)
 11. [Architecture](#11-architecture)
 12. [Troubleshooting](#12-troubleshooting)
+
+---
+
+## Documentation
+
+| Document | What it covers |
+|---|---|
+| [GITHUB.md](GITHUB.md) | Getting `bacpro.exe` from GitHub Actions, click by click |
+| [BUILD.md](BUILD.md) | Every way to build the executable |
+| [CHANGELOG.md](CHANGELOG.md) | What changed in 1.10 |
+| [docs/HISTORY.md](docs/HISTORY.md) | Release notes, 1.2 to 1.9 |
+| [TEST_PLAN.md](TEST_PLAN.md) · [TEST_REPORT.md](TEST_REPORT.md) · [DEFECTS.md](DEFECTS.md) | The December 2026 audit: cases, results and fixes |
+| [PHASE0_INVENTORY.md](PHASE0_INVENTORY.md) | Feature inventory taken for that audit |
+| [Design notes](docs/bacnet-modbus-discovery-tool-design.md) | The thinking behind the discovery pipeline |
 
 ---
 

@@ -15,7 +15,7 @@ Date: 2026-12-14 · Commit audited: `3c747f7` · Environment: Linux, Python 3.13
 | Persistence | `inventory.py`, `settings.py` | `inventory.json` (device registry keyed by instance), `settings.json`, per-device point cache. `BACPRO_DATA_DIR` overrides the location. |
 | Front end | `static/index.html`, `app.js` (4.5k LOC vanilla JS), `styles.css` | Single-page console. Polls the API. |
 | Build | `bacpro.spec`, `build_*.sh/.bat`, `installer/bacpro.iss`, `.github/workflows/build-windows.yml` | PyInstaller one-file build. CI runs all 10 test files. |
-| Dead code | `client.py` (repo root) | A stale older copy of `bacnet/client.py` that nothing imports. |
+| Dead code | `client.py` (repo root) | A stale older copy of `bacnet/client.py` that nothing imported. Since removed. |
 
 Runtime dependencies: flask, pyserial, psutil. Test-time dependencies: bacpypes3 and pymodbus (used as independent reference stacks).
 
