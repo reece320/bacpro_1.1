@@ -210,7 +210,7 @@ def test_modbus_over_ptys():
         check("RTU sweep finds units 1 and 9",
               sorted(u["unit"] for u in scan.get("online") or []) == [1, 9], scan)
         check(f"RTU sweep of 12 units in {elapsed:.1f} s (absent units cost the sweep "
-              "timeout only)", elapsed < 10 * 0.2 + 3.0, elapsed)
+              "timeout only, twice)", elapsed < 2 * 10 * 0.2 + 3.0, elapsed)
         check("no bus collisions", hub.collisions == 0, hub.collisions)
     finally:
         client.post("/api/modbus/disconnect")
