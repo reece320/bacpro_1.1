@@ -1022,20 +1022,20 @@ class ModbusMaster:
         """Ask one unit id whether it exists (single explicit read)."""
         old_timeout = self.timeout
         self.timeout = timeout
-        started = time.monotonic()
+        started = time.perf_counter()
         try:
             values = self.read(function, address, count, unit=unit,
                                timeout=timeout, retries=0)
             return {"unit": unit, "online": True, "response": "data",
-                    "values": values, "ms": round((time.monotonic() - started) * 1000)}
+                    "values": values, "ms": round((time.perf_counter() - started) * 1000)}
         except mc.ModbusException as exc:
             online, status = self._exception_status(exc.code)
             return {"unit": unit, "online": online, "response": "exception",
                     "status": status, "error": str(exc), "code": exc.code,
-                    "ms": round((time.monotonic() - started) * 1000)}
+                    "ms": round((time.perf_counter() - started) * 1000)}
         except Exception as exc:  # noqa: BLE001
             return {"unit": unit, "online": False, "response": "timeout",
-                    "error": str(exc), "ms": round((time.monotonic() - started) * 1000)}
+                    "error": str(exc), "ms": round((time.perf_counter() - started) * 1000)}
         finally:
             self.timeout = old_timeout
 

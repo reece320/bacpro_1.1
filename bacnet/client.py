@@ -2155,7 +2155,10 @@ class BacnetClient:
                     npdu = self._npdu(apdu, expecting_reply=True, **kwargs)
                     frame = self._bvlc(BVLC_UNICAST, npdu)
                     strategy = self._strategy_name(kwargs)
-                    started = time.monotonic()
+                    # Not monotonic(): on Windows that ticks every 15.6 ms
+                    # before Python 3.13, and one tick looks like strain to
+                    # the adaptive limit (_Window).
+                    started = time.perf_counter()
                     try:
                         sock.sendto(frame, dest)
                     except OSError as exc:
@@ -2168,7 +2171,7 @@ class BacnetClient:
                         if not isinstance(last_error, BacnetTimeout):
                             last_error = BacnetError(f"Send failed: {exc}")
                         self._record_attempt(address, strategy, False,
-                                             (time.monotonic() - started) * 1000)
+                                             (time.perf_counter() - started) * 1000)
                         continue
                     outstanding.append((invoke, slot, (sock, dest, kwargs),
                                         strategy, started))
@@ -2225,7 +2228,7 @@ class BacnetClient:
                     winner = settled()       # landed while we were deciding
                 if winner is not None:
                     _invoke, slot, (sock, dest, kwargs), strategy, started = winner
-                    took = time.monotonic() - started
+                    took = time.perf_counter() - started
                     self._round_trip.seconds = took
                     self._round_trip.clean = len(outstanding) == 1
                     self._record_attempt(address, strategy, True, took * 1000)
@@ -2238,7 +2241,7 @@ class BacnetClient:
                     return slot["value"]
                 for _invoke, _slot, _rung, strategy, started in outstanding[first:]:
                     self._record_attempt(address, strategy, False,
-                                         (time.monotonic() - started) * 1000)
+                                         (time.perf_counter() - started) * 1000)
                 if write:
                     break
                 carry = False
@@ -2356,7 +2359,7 @@ class BacnetClient:
             apdu += enc.ctx_uint(1, 77)          # object-name
             frame = self._bvlc(BVLC_UNICAST,
                                self._npdu(apdu, expecting_reply=True, **kwargs))
-            started = time.monotonic()
+            started = time.perf_counter()
             outcome = "no reply"
             value = None
             try:
@@ -2388,7 +2391,7 @@ class BacnetClient:
                 "source_port": sock.getsockname()[1] if sock else None,
                 "routed": kwargs.get("dnet") is not None,
                 "outcome": outcome,
-                "ms": round((time.monotonic() - started) * 1000, 1),
+                "ms": round((time.perf_counter() - started) * 1000, 1),
                 "value": value,
             })
         worked = next((r for r in results if r["outcome"] == "ok"), None)

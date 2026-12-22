@@ -1337,7 +1337,7 @@ def _round_trip(kind: str, started: float) -> float:
         measured = ip_client.last_round_trip()
         if measured is not None:
             return measured
-    return time.monotonic() - started
+    return time.perf_counter() - started
 
 
 def link_rpm(address, specs, timeout=4.0, device=None):
@@ -1448,7 +1448,7 @@ def read_many(address, specs, timeout=None, device=None,
                 if remaining < 0.05:
                     break
                 wait = min(wait, remaining)
-            started = time.monotonic()
+            started = time.perf_counter()
             try:
                 result = link_rpm(address, specs, timeout=wait, device=device)
                 # Batch reads are most of the traffic, so they are what the
@@ -1573,7 +1573,7 @@ def _after_silent_rpm(address, specs, key, device, timeout, remaining):
         return None
     pid, index = first
     kind, addr = resolve_address(address)
-    started = time.monotonic()
+    started = time.perf_counter()
     try:
         if kind == "mstp":
             if not mstp_connected():
@@ -1600,7 +1600,7 @@ def _after_silent_rpm(address, specs, key, device, timeout, remaining):
         routed = True
     if routed:
         return None
-    left = None if remaining is None else remaining - (time.monotonic() - started)
+    left = None if remaining is None else remaining - (time.perf_counter() - started)
     if left is not None and left < 0.05:
         return None
     try:
@@ -1789,7 +1789,7 @@ def safe_read(address, obj_type, instance, prop, index=None, timeout=None,
     key = _dev_key(address, device)
     if timeout is None:
         timeout = inv.timeout_for(key, 1.5)
-    started = time.monotonic()
+    started = time.perf_counter()
     try:
         if kind == "mstp":
             if not mstp_connected():
@@ -3996,7 +3996,7 @@ def api_discover():
         timeout = 3.0
     timeout = min(max(timeout, 1.0), 15.0)
     transport = request.args.get("transport", "auto")
-    started = time.monotonic()
+    started = time.perf_counter()
     raw_ranges = (request.args.get("instances") or "").strip()
     ranges = parse_instance_ranges(raw_ranges)
     problem = instance_ranges_error(raw_ranges)
@@ -4128,7 +4128,7 @@ def api_discover():
     return jsonify({
         "devices": devices,
         "instances": [[low, high] for low, high in ranges],
-        "elapsed_ms": round((time.monotonic() - started) * 1000),
+        "elapsed_ms": round((time.perf_counter() - started) * 1000),
         "transport": "mstp" if scan_uses_mstp(transport) else "ip",
         "demo_target": bool(simulator.running and ip_client.demo_target
                                 and not mstp_connected()),
@@ -4738,7 +4738,7 @@ def api_write():
         # never record one as held.
         direct, priority, owned = True, None, set()
 
-    started = time.monotonic()
+    started = time.perf_counter()
     entry = {
         "time": time.strftime("%H:%M:%S"),
         "timestamp": time.time(),
@@ -4789,7 +4789,7 @@ def api_write():
                 wkey, address, obj_type, instance, prop, device,
                 None if relinquish else value, slots if relinquish else [priority],
                 owned, entry["time"], relinquish)
-        entry["elapsed_ms"] = round((time.monotonic() - started) * 1000)
+        entry["elapsed_ms"] = round((time.perf_counter() - started) * 1000)
         audit(entry)
         row = _cached_point(f"{kind}:{addr}/{device_instance}", obj_type, instance)
         if row is not None:
@@ -4797,7 +4797,7 @@ def api_write():
         return jsonify({"error": entry["error"], "audit": entry,
                         "written": WRITTEN.get(wkey)}), 502
 
-    entry["elapsed_ms"] = round((time.monotonic() - started) * 1000)
+    entry["elapsed_ms"] = round((time.perf_counter() - started) * 1000)
     audit(entry)
 
     # Remember that this point was touched by hand, so the table can badge it,
