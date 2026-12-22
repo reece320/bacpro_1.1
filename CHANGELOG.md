@@ -1,6 +1,6 @@
 # Changelog
 
-## Unreleased
+## 1.10.1 (not released yet)
 
 - Press / to go to the point search. Every time on screen is in 24-hour form.
 - The menu says BACnet, not BacNet.
