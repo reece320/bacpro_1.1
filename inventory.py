@@ -345,6 +345,12 @@ def load() -> None:
         _DIRTY = False
 
 
+def flush() -> None:
+    """Write whatever the interval between saves has held back (at exit)."""
+    if _DIRTY:
+        save(force=True)
+
+
 def save(force: bool = False) -> None:
     """Write the registry, at most once every few seconds unless forced."""
     global _DIRTY, _LAST_SAVE

@@ -90,16 +90,24 @@ class ModbusException(ModbusError):
 # ---------------------------------------------------------------------------
 # CRC-16 / Modbus  (poly 0xA001 reflected, init 0xFFFF, no final XOR)
 # ---------------------------------------------------------------------------
+def _crc16_step(crc: int) -> int:
+    """Eight shifts of the Modbus CRC register (polynomial 0xA001)."""
+    for _ in range(8):
+        crc = (crc >> 1) ^ 0xA001 if crc & 1 else crc >> 1
+    return crc
+
+
+# One entry per octet: line detection checks a CRC at every offset of what it
+# has heard, so the bit-by-bit loop was most of its work.
+_CRC16_TABLE = [_crc16_step(i) for i in range(256)]
+
+
 def crc16(data: bytes) -> int:
     crc = 0xFFFF
+    table = _CRC16_TABLE
     for byte in data:
-        crc ^= byte
-        for _ in range(8):
-            if crc & 1:
-                crc = (crc >> 1) ^ 0xA001
-            else:
-                crc >>= 1
-    return crc & 0xFFFF
+        crc = (crc >> 8) ^ table[(crc ^ byte) & 0xFF]
+    return crc
 
 
 def append_crc(pdu: bytes) -> bytes:

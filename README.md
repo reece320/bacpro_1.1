@@ -938,7 +938,7 @@ unaffected; a web page open in the same browser cannot drive a scan or a write.
 | GET | `/api/modbus/traffic` | Last transactions as raw hex (`limit` 1–200) |
 | POST | `/api/modbus/traffic/clear` | Empty the traffic buffer |
 | GET | `/api/interfaces` | Local IPv4 adapters, netmasks and directed broadcast addresses |
-| GET | `/api/discover` | Who-Is scan (`transport`, `timeout`, `targets`, `instances`, `iface`) |
+| GET | `/api/discover` | Who-Is scan (`transport`, `timeout`, `targets`, `instances`, `iface`: an adapter's address, or `all`; without it, the preferred adapter) |
 | POST | `/api/scan/start` | Two-phase scan job, JSON body (same fields); poll `/api/scan/status?id=` |
 | GET | `/api/scan/status` | Progress, rows and log of a scan job (`id`) |
 | POST | `/api/scan/cancel` | Stop a scan job (`id`); rows already found are kept |

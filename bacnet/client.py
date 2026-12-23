@@ -891,6 +891,61 @@ class BacnetClient:
         log.info("took UDP %s back; broadcast I-Am is heard again", self.port)
         return True
 
+    def use_adapter(self, local_ip: str) -> int:
+        """Send from the adapter at *local_ip*, or from every adapter ("").
+
+        Called before each scan, so it also brings the sending sockets up to
+        date with the PC's adapters: a USB network adapter plugged in, or an
+        address changed, after bacpro started had no socket of its own, and
+        a scan of "all adapters" never went out on it.
+        """
+        local_ip = local_ip or ""
+        adapters = netinfo.list_adapters()
+        if local_ip and not any(a.get("ip") == local_ip for a in adapters):
+            local_ip = ""           # from another site: see _open_sockets
+        if local_ip != self.local_ip:
+            return self.set_local_ip(local_ip)
+        if not local_ip:
+            self._sync_senders(adapters)
+        return self.local_port
+
+    def _sync_senders(self, adapters: list) -> None:
+        """Open a sender for each new adapter address and close the senders of
+        addresses the PC no longer has.  The receiver, and every sender whose
+        address is unchanged, stay open: requests in flight are not disturbed.
+        """
+        wanted = {a["ip"]: a for a in adapters if a.get("ip") and not a.get("loopback")}
+        if not wanted:
+            return                  # nothing was listed: keep what works
+        with self._sock_lock:
+            if not self._running:
+                return
+            current = {e["ip"]: e for e in self.socks
+                       if e.get("role") == "send" and not e.get("loopback")}
+            gone = [e for ip, e in current.items() if ip not in wanted]
+            for ip, entry in current.items():
+                if ip in wanted:    # same address, perhaps another mask now
+                    entry["netmask"] = wanted[ip].get("netmask")
+                    entry["broadcast"] = wanted[ip].get("broadcast")
+            added = [entry for entry in (self._bind_sender(a) for ip, a in wanted.items()
+                                         if ip not in current) if entry]
+            if not gone and not added:
+                return
+            # A new list, not an edit: other threads are walking the old one.
+            self.socks = [e for e in self.socks if e not in gone] + added
+            self.local_ports = [e["port"] for e in self.socks]
+            self._source_ips = {}   # the routing table has changed too
+            self._threads = [t for t in self._threads if t.is_alive()]
+            for entry in added:
+                thread = threading.Thread(target=self._recv_loop, args=(entry["sock"],),
+                                          daemon=True)
+                thread.start()
+                self._threads.append(thread)
+            for entry in gone:
+                self._release(entry["sock"])
+        log.info("network adapters changed: now sending from %s, no longer from %s",
+                 [e["ip"] for e in added], [e["ip"] for e in gone])
+
     def set_local_ip(self, local_ip: str) -> int:
         """Re-bind to a different adapter (or back to all of them)."""
         local_ip = local_ip or ""
@@ -2144,7 +2199,14 @@ class BacnetClient:
                 requeue = False
                 for index, (sock, dest, kwargs) in enumerate(plan):
                     invoke = self._next_invoke()
-                    apdu = build_apdu(invoke)
+                    try:
+                        apdu = build_apdu(invoke)
+                    except BaseException:
+                        # Nothing was sent (a value or an object that cannot
+                        # be encoded): give the ID back, or 255 of these leave
+                        # none for any request until bacpro restarts.
+                        self._free_invoke(invoke)
+                        raise
                     slot = {"event": answered, "value": None, "error": None,
                             "sock": sock, "dest": tuple(dest),
                             "kwargs": dict(kwargs),
@@ -2348,15 +2410,15 @@ class BacnetClient:
         results = []
         plan, _pinned = self._send_plan(address, instance, every_source=True)
         for sock, dest, kwargs in plan:
+            # Encoded before an ID is taken: a bad instance must not keep one.
+            what = enc.ctx_objid(0, 8, instance) + enc.ctx_uint(1, 77)   # object-name
             invoke = self._next_invoke()
             slot = {"event": threading.Event(), "value": None, "error": None,
                     "sock": sock, "dest": tuple(dest), "kwargs": dict(kwargs),
                     "service": 0x0C}
             with self._pending_lock:
                 self._pending[invoke] = slot
-            apdu = confirmed_header(invoke, 0x0C)
-            apdu += enc.ctx_objid(0, 8, instance)
-            apdu += enc.ctx_uint(1, 77)          # object-name
+            apdu = confirmed_header(invoke, 0x0C) + what
             frame = self._bvlc(BVLC_UNICAST,
                                self._npdu(apdu, expecting_reply=True, **kwargs))
             started = time.perf_counter()
@@ -2989,6 +3051,10 @@ class BacnetClient:
     # ------------------------------------------------------------------
     # ReadProperty
     # ------------------------------------------------------------------
+    def _free_invoke(self, invoke: int) -> None:
+        with self._pending_lock:
+            self._pending.pop(invoke, None)
+
     def _next_invoke(self) -> int:
         """A free invoke ID, reserved for the caller.
 

@@ -143,9 +143,25 @@ def enc_enum(value: int) -> bytes:
     return tag_header(ENUMERATED, False, len(body)) + body
 
 
+MAX_OBJECT_TYPE = 0x3FF             # 10 bits
+MAX_INSTANCE = 0x3FFFFF             # 22 bits
+
+
+def _objid_octets(obj_type: int, instance: int) -> bytes:
+    """The four octets of an object identifier: 10 bits of type, 22 of instance.
+
+    A number that does not fit is refused, never masked: 4194305 & 0x3FFFFF
+    is instance 1, another object, and a write would land on it.
+    """
+    for name, number, top in (("object type", obj_type, MAX_OBJECT_TYPE),
+                              ("object instance", instance, MAX_INSTANCE)):
+        if isinstance(number, bool) or not isinstance(number, int) or not 0 <= number <= top:
+            raise ValueError(f"{name} must be a whole number 0-{top}, got {number!r}")
+    return struct.pack(">I", (obj_type << 22) | instance)
+
+
 def enc_objid(obj_type: int, instance: int) -> bytes:
-    raw = struct.pack(">I", ((obj_type & 0x3FF) << 22) | (instance & 0x3FFFFF))
-    return tag_header(OBJECTIDENTIFIER, False, 4) + raw
+    return tag_header(OBJECTIDENTIFIER, False, 4) + _objid_octets(obj_type, instance)
 
 
 def enc_bitstring(bits) -> bytes:
@@ -164,8 +180,7 @@ def enc_bitstring(bits) -> bytes:
 # Context-tagged helpers
 # ---------------------------------------------------------------------------
 def ctx_objid(tag: int, obj_type: int, instance: int) -> bytes:
-    raw = struct.pack(">I", ((obj_type & 0x3FF) << 22) | (instance & 0x3FFFFF))
-    return tag_header(tag, True, 4) + raw
+    return tag_header(tag, True, 4) + _objid_octets(obj_type, instance)
 
 
 def ctx_uint(tag: int, value: int) -> bytes:
@@ -623,7 +638,8 @@ def write_value_problem(obj_type: int, value, state_text=None):
         if isinstance(value, bool):
             return "multi-state values are state numbers starting at 1"
         if isinstance(value, str) and state_text:
-            if value.strip().lower() in (s.strip().lower() for s in state_text):
+            # A state whose label was not read is None: it matches nothing.
+            if value.strip().lower() in (s.strip().lower() for s in state_text if s):
                 return None
         try:
             number = float(str(value).strip()) if isinstance(value, str) else float(value)
@@ -685,7 +701,7 @@ def encode_write_value(obj_type: int, value, state_text=None) -> bytes:
     elif obj_type in (13, 14, 19):                   # multi-state
         if isinstance(value, str) and state_text:
             for index, label in enumerate(state_text, start=1):
-                if label.strip().lower() == value.strip().lower():
+                if label and label.strip().lower() == value.strip().lower():
                     return ctx_opening(CTX_VALUE) + enc_unsigned(index) + ctx_closing(CTX_VALUE)
         body = enc_unsigned(int(float(value)))
     elif isinstance(value, bool):

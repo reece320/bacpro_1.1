@@ -177,6 +177,8 @@ def _crc_data_step(data: int, crc: int) -> int:
 # whole table.  (A 256 x 256 table took 65,536 steps, about 30 ms, at every
 # start; tests/test_mstp_crc_table.py checks every pair against the step.)
 _HEADER_TABLE = [_crc_header_step(i, 0) for i in range(256)]
+# The data CRC's step is (crc >> 8) ^ f((crc ^ data) & 0xFF): one table of f.
+_DATA_TABLE = [_crc_data_step(i, 0) for i in range(256)]
 
 
 def crc_header(data: bytes) -> int:
@@ -191,8 +193,9 @@ def crc_header(data: bytes) -> int:
 def crc_data(data: bytes) -> int:
     """16-bit data CRC, already complemented (sent least significant octet first)."""
     crc = 0xFFFF
+    table = _DATA_TABLE
     for byte in data:
-        crc = _crc_data_step(byte, crc)
+        crc = (crc >> 8) ^ table[(crc ^ byte) & 0xFF]
     return crc ^ 0xFFFF
 
 

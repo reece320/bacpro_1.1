@@ -135,7 +135,6 @@
   const state = {
     binaryText: {},          // "device/type:instance" -> {active, inactive}
     noPriorityArray: {},     // "device/type:instance" -> true: value object, writes are direct
-    iface: "",               // local adapter IP to bind the Who-Is socket to
     transport: "ip",
     devices: [],
     selected: null,          // { address, instance, device }
@@ -177,6 +176,8 @@
     instanceQuery: "",
     tab: "points",           // "points" | "info" -- survives polling
     cmdDirty: false,         // true while the operator has typed a value
+    adapters: null,          // the PC's adapters, once listed
+    iface: null,             // adapter chosen in the panel ("" = all); null = the setting
     scan: null,              // last scan payload (phase, counts, log)
     scanTimer: null,         // setInterval handle while a scan is running
     settings: null,          // /api/settings payload
@@ -531,23 +532,32 @@
       state.broadcasts = data.broadcasts || [];
       const sel = $("#ifaceSelect");
       if (!sel) return;
-      const current = state.iface || "";
       sel.innerHTML = '<option value="">All adapters</option>' +
         state.adapters.map((a) =>
           `<option value="${esc(a.ip)}">${esc(a.name)} \u2014 ${esc(a.ip)}/${esc(a.prefix)}` +
           (a.up ? "" : " (down)") + "</option>").join("");
-      sel.value = state.adapters.some((a) => a.ip === current) ? current : "";
-      state.iface = sel.value;
       syncIfaceNote();
     } catch {
       /* an interface list is a nicety -- never block a scan on it */
     }
   }
 
+  // The adapter a scan goes out of: the panel's choice, else the "Preferred
+  // adapter" setting.  Null is every adapter -- also when the one saved is not
+  // on this PC now.
+  function chosenAdapter() {
+    const ip = state.iface === null ? cfg("adapt_iface") : state.iface;
+    return (state.adapters || []).find((a) => a.ip === ip) || null;
+  }
+
+  // The panel shows what the scan will do: it said "All adapters" while the
+  // saved adapter was the one used.
   function syncIfaceNote() {
+    const chosen = chosenAdapter();
+    const sel = $("#ifaceSelect");
+    if (sel) sel.value = chosen ? chosen.ip : "";
     const note = $("#ifaceNote");
     if (!note) return;
-    const chosen = (state.adapters || []).find((a) => a.ip === state.iface);
     if (chosen) {
       note.textContent = `Sending from ${chosen.ip} \u00b7 directed broadcast ${chosen.broadcast}`;
       note.classList.add("pinned");
@@ -586,7 +596,10 @@
       // a router.  It costs one extra datagram and is off only when the
       // operator has explicitly trimmed the panel.
       global: cfg("disc_global") === false ? "0" : "1",
-      iface: state.iface || cfg("adapt_iface") || "",
+      // "all" is said outright: left out, the server falls back to the saved
+      // adapter.  Without an adapter list there is nothing to choose from,
+      // and the saved one stands.
+      iface: state.adapters ? (chosenAdapter() || { ip: "all" }).ip : "",
     };
   }
 
@@ -889,6 +902,9 @@
     state.scanTimer = null;
     try {
       const params = scanParams();
+      // An adapter plugged in since the page opened belongs in the list; the
+      // scan itself finds it either way.
+      loadInterfaces();
       const payload = await api("/api/scan/start", {
         method: "POST",
         headers: { "Content-Type": "application/json" },
@@ -3091,9 +3107,12 @@ async function loadDevice(refresh) {
         `<input id="cmdValue" type="number" step="1"${o.type === 48 ? ' min="0"' : ""} ` +
         `value="${esc(current)}" placeholder="whole number">`;
     } else {
-      const current = typeof o.present_value === "number"
-        ? (Number.isInteger(o.present_value) ? o.present_value : o.present_value.toFixed(2))
-        : "";
+      // The value itself, to the precision its datatype has (REAL: 7 digits,
+      // Double: all): two decimals offered 0.00 for 0.004, so pressing Write
+      // on an untouched box changed the point.
+      const current = typeof o.present_value !== "number" ? ""
+        : o.type === 46 ? String(o.present_value)
+          : String(Number(o.present_value.toPrecision(7)));
       valueControl =
         `<input id="cmdValue" type="number" step="any" value="${esc(current)}" placeholder="value">`;
     }
@@ -5107,6 +5126,7 @@ async function loadDevice(refresh) {
       toast(state.settings.load_error, "warn", 20000);
     }
     applyDensity();
+    syncIfaceNote();
     showPollInterval();
     if (state.view === "settings") renderMain();
   }
@@ -5488,7 +5508,11 @@ async function loadDevice(refresh) {
     const buttons = $$("#settingsSave");
     buttons.forEach((b) => (b.disabled = true));
     try {
+      const adapter = cfg("adapt_iface");
       state.settings = await postJson("/api/settings", body);
+      // A new preferred adapter replaces the one picked in the panel.
+      if (cfg("adapt_iface") !== adapter) state.iface = null;
+      syncIfaceNote();
       // The cached object list was built under the old filter, so the open
       // device must be re-walked for the change to show.
       state.data = null;
@@ -5540,6 +5564,8 @@ async function loadDevice(refresh) {
     if (!ok) return;
     try {
       state.settings = await postJson("/api/settings/reset", {});
+      state.iface = null;
+      syncIfaceNote();
       state.data = null;
       applyDensity();
       schedulePoll();

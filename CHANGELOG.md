@@ -24,6 +24,53 @@ Fixes from a full review of 1.10.0. Each has a test that failed before it.
 - A BBMD that refuses a request is reported as refusing it. bacpro said
   "incorrect length", which the reply does not mean.
 
+Writes (safety):
+
+- An object number that does not fit in BACnet is refused. It was cut to
+  size, so an API write to instance 4194305 went to instance 1. The API also
+  refuses fractions: instance 1.9 was written as 1, and priority 8.7 as 8.
+- "Clear device cache" forgets everything it says it does. It kept which
+  points have a priority array, so after a reprogramming a point that had lost
+  its array could be written, for good, without the warning. That is also
+  forgotten when a controller reports a new Database_Revision.
+- The command box starts from the point's value, not from two decimals of it.
+  For 0.004 it offered 0.00, so Write on an untouched box changed the point.
+- Only a write to Present_Value counts as holding a priority. After an API
+  write to another property, "relinquish all" could release a priority
+  another system had set.
+- A multi-state output with one unread state label can be written again.
+
+Network adapters:
+
+- "All adapters" in the scan panel means all of them. Once an adapter had been
+  used, or a preferred one was saved, scans kept going out of that one only,
+  under the text "Broadcasting on every local subnet".
+- Every IPv4 address of an adapter is scanned. Only the first was, so a second
+  address added for a controller's own subnet was ignored.
+- An adapter plugged in, or an address changed, after bacpro started is used
+  from the next scan. It took a restart.
+
+Reliability:
+
+- A request that cannot be encoded gives its request ID back. After 255 of
+  them no request could be sent until bacpro was restarted.
+- A settings file or request with an infinite number no longer stops bacpro
+  from starting, or answers HTTP 500.
+- A damaged saved point list, or a controller that answers a name with bytes
+  instead of text, no longer stops the controller from being opened.
+- The device inventory is saved in full at exit. Changes made within five
+  seconds of the last save were lost.
+- Clearing the cache during a change-of-value poll, and a wrong router network
+  number for the demo, no longer answer HTTP 500.
+
+Speed:
+
+- State labels are asked for in replies that fit the controller's APDU. In
+  tests/test_full_review.py, 120 multi-state points with 40 states on a
+  480-octet controller take 324 requests and no refusals (592 and 188 before),
+  and nothing learned from refusals slows the later polls.
+- The Modbus and MS/TP checksums use tables: about 8 and 4 times faster.
+
 Tests: bacpro now also runs against bacnet-stack over BACnet/IP, through its
 BBMD and its MS/TP router, on a private network with real broadcasts, and
 tshark reads the captures (tests/test_interop_bacnet_stack.py, Linux CI).

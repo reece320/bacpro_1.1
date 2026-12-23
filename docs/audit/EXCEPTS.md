@@ -115,7 +115,7 @@ Handlers found: 147.
 | `modbus/master.py` `open` | `except OSError: return False` | Connecting the master's own connection ahead of a unit sweep, so a device that takes one connection gives it to the master and not to another lane. If the device refuses, the sweep's first request on that connection reports the refusal and the unit is asked again. |
 | `server.py` `_after_silent_rpm` | `except BacnetTimeout: pass` | Deliberate: a timeout here is the answer (offline, or RPM dropped). See the docstring. |
 | `server.py` `_after_silent_rpm` | `except BacnetTimeout: return 'silent'` | Deliberate: a timeout here is the answer (offline, or RPM dropped). See the docstring. |
-| `server.py` `_apdu_batch_size` | `except Exception: pass` | Falls back to the default batch size. |
+| `server.py` `_max_apdu_for` | `except Exception: pass` | Falls back to the default batch size. |
 | `server.py` `_load_device_cache` | `except (OSError, ValueError): return None` | An unreadable or stale object-list cache is not used; the device is walked again. |
 | `server.py` `_load_device_cache` | `except Exception: return None` | An unreadable or stale object-list cache is not used; the device is walked again. |
 | `server.py` `_read_indexed_parallel` | `except Exception: continue` | A lost batch is a gap: those rows are marked unread (fixed in Phase 3), not given old values. |

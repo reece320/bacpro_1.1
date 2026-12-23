@@ -96,7 +96,7 @@ def _as_bool(raw, default):
 def _as_int(raw, default, low, high):
     try:
         value = int(float(raw))
-    except (TypeError, ValueError):
+    except (TypeError, ValueError, OverflowError):      # int(float("inf")) overflows
         return default
     return max(low, min(high, value))
 
@@ -104,7 +104,7 @@ def _as_int(raw, default, low, high):
 def _as_float(raw, default, low, high):
     try:
         value = float(raw)
-    except (TypeError, ValueError):
+    except (TypeError, ValueError, OverflowError):
         return default
     if value != value:  # NaN
         return default
@@ -131,7 +131,7 @@ def _clean_types(raw):
     for item in raw:
         try:
             value = int(item)
-        except (TypeError, ValueError):
+        except (TypeError, ValueError, OverflowError):
             continue
         # 0-63: the standard object types (48 Positive Integer Value was
         # refused by the old 0-47 limit, so it could never be enabled).
@@ -274,7 +274,7 @@ def load():
                 _STATE[key] = clean(payload[key])
         try:
             version = int(payload.get("version", 1))
-        except (TypeError, ValueError):
+        except (TypeError, ValueError, OverflowError):
             version = 1
         if version < 3 and _STATE["enabled_types"] == OLD_DEFAULT_TYPES:
             _STATE["enabled_types"] = sorted(OLD_DEFAULT_TYPES + NEW_POINT_TYPES)

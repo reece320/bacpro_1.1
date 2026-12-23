@@ -685,7 +685,7 @@ def _learn_width(key: str, width: int) -> None:
         return
     LEARNED_WIDTH[key] = width
     prefix = key + "|"
-    for lkey in [k for k in LEARNED_BATCH if k.startswith(prefix)]:
+    for lkey in [k for k in list(LEARNED_BATCH) if k.startswith(prefix)]:
         try:
             if int(lkey[len(prefix):]) > width:
                 LEARNED_BATCH.pop(lkey, None)
@@ -720,6 +720,10 @@ _PROP_COST = {
     110: 10,   # state-text       (character string, one per request entry)
 }
 _DEFAULT_PROP_COST = 10
+# One State_Text entry in a reply: property and array index (4-5 octets), the
+# value's opening and closing tags (2), the string's own header (2-3) and a
+# label of up to about 16 characters.
+_STATE_TEXT_COST = 26
 
 
 def _prop_cost(prop) -> int:
@@ -745,7 +749,28 @@ def _apdu_batch_size(address, props, cap: int = 64, device=None) -> int:
     if isinstance(props, int):
         props = [None] * max(1, props)
     props = list(props) or [None]
+    max_apdu = _max_apdu_for(address, device)
+    try:
+        key = _dev_key(address, device)
+    except Exception:  # noqa: BLE001
+        key = ""
 
+    # A device that takes only a few properties per object gets its request in
+    # passes; size each pass from its widest (most expensive) properties.
+    width = _effective_width(key, len(props))
+    costs = sorted((_prop_cost(p) for p in props), reverse=True)[:width]
+    per_object = 12 + sum(costs)                       # 12 = object id + framing
+    size = (max_apdu - 32) // per_object
+
+    learned = _learned_size(f"{key}|{width}")
+    if learned:
+        size = min(size, learned)
+    floor = 4 if max_apdu >= 480 else 1
+    return max(floor, min(cap, size))
+
+
+def _max_apdu_for(address, device=None) -> int:
+    """The largest reply this device sends, as far as bacpro knows."""
     # BACnet/IP Annex J mandates 1476 bytes, so that is the honest default for  [clause not verified]
     # a device we have not discovered (loading by address never sees an I-Am).
     # MS/TP and the smaller B-ASC boxes advertise less; once we have heard the
@@ -774,19 +799,8 @@ def _apdu_batch_size(address, props, cap: int = 64, device=None) -> int:
             pass
     if max_apdu is None:
         max_apdu = 480 if kind == "mstp" else 1476
+    return max_apdu
 
-    # A device that takes only a few properties per object gets its request in
-    # passes; size each pass from its widest (most expensive) properties.
-    width = _effective_width(key, len(props))
-    costs = sorted((_prop_cost(p) for p in props), reverse=True)[:width]
-    per_object = 12 + sum(costs)                       # 12 = object id + framing
-    size = (max_apdu - 32) // per_object
-
-    learned = _learned_size(f"{key}|{width}")
-    if learned:
-        size = min(size, learned)
-    floor = 4 if max_apdu >= 480 else 1
-    return max(floor, min(cap, size))
 
 # One object-list walk per device at a time.  The console polls /api/device
 # every few seconds; on a large controller the first walk can still be running
@@ -2219,6 +2233,50 @@ def _read_binary_texts(address, object_ids, key: str, batch_size: int,
     return out
 
 
+def _label(value) -> Optional[str]:
+    """A name, description or state text as text.  A controller that answers
+    with another datatype (an OctetString, say) used to make its whole point
+    list impossible to save or show."""
+    if value is None or isinstance(value, str):
+        return value
+    return str(json_safe(value))
+
+
+def _state_text_layers(counts: dict, max_apdu: int) -> list:
+    """The requests for every state label, each with a reply that fits.
+
+    ``counts`` is ``{(type, instance): number of states}``.  The batches used
+    to hold as many objects as a name-and-value request, whatever the number
+    of states, so the reply for 17 eight-state points was asked for in one
+    1476-octet APDU: the controller refused it, every batch was halved, and
+    the small size learned from that also slowed later polls.
+
+    Returns layers of groups.  An object with more labels than fit continues
+    in the next layer: it must not appear twice in one request, nor in two
+    that run together (their answers are merged per object).
+    """
+    prop = PROPERTIES["state-text"]
+    room = max(1, max_apdu - 32)
+    per_text = _STATE_TEXT_COST
+    most = max(1, (room - 12) // per_text)
+    layers = []
+    todo = {point: list(range(1, count + 1)) for point, count in counts.items()}
+    while todo:
+        groups, group, used = [], [], 0
+        for (obj_type, obj_instance), left in todo.items():
+            now = left[:most]
+            cost = 12 + per_text * len(now)
+            if group and (used + cost > room or len(group) >= META_BATCH):
+                groups.append(group)
+                group, used = [], 0
+            group.append((obj_type, obj_instance, [(prop, i) for i in now]))
+            used += cost
+        groups.append(group)
+        layers.append(groups)
+        todo = {point: left[most:] for point, left in todo.items() if left[most:]}
+    return layers
+
+
 def read_metadata_batch(address, inst: int, object_ids, with_live: bool = False,
                         device=None,
                         unread: Optional[set] = None) -> list[dict]:
@@ -2323,29 +2381,24 @@ def read_metadata_batch(address, inst: int, object_ids, with_live: bool = False,
         if obj_type in (13, 14, 19) and isinstance(count, int) and 0 < count <= 64:
             counts[(obj_type, obj_instance)] = count
 
-    state_groups = []
-    for batch in _batches(list(counts), batch_size):
-        state_groups.append([
-            (obj_type, obj_instance,
-             [(PROPERTIES["state-text"], i)
-              for i in range(1, counts[(obj_type, obj_instance)] + 1)])
-            for obj_type, obj_instance in batch
-        ])
-    state_data = (_parallel_read_many(address, state_groups, key, device=device)
-                  if state_groups else {})
+    state_data: dict = {}
+    for groups in _state_text_layers(counts, _max_apdu_for(address, device)):
+        for point, texts in _parallel_read_many(address, groups, key,
+                                                device=device).items():
+            state_data.setdefault(point, {}).update(texts)
     binary = _read_binary_texts(address, object_ids, key, batch_size, device)
 
     out = []
     for obj_type, obj_instance in object_ids:
         values = data.get((obj_type, obj_instance), {})
-        name = values.get(PROPERTIES["object-name"])
+        name = _label(values.get(PROPERTIES["object-name"]))
         if name is None and unread is not None:
             unread.add((obj_type, obj_instance))
-        description = values.get(PROPERTIES["description"])
+        description = _label(values.get(PROPERTIES["description"]))
         state_text = None
         if (obj_type, obj_instance) in counts:
             texts = state_data.get((obj_type, obj_instance), {})
-            state_text = [texts.get((PROPERTIES["state-text"], i))
+            state_text = [_label(texts.get((PROPERTIES["state-text"], i)))
                           for i in range(1, counts[(obj_type, obj_instance)] + 1)]
             if not any(state_text):
                 # Number_Of_States without State_Text: there are no names.
@@ -2777,10 +2830,26 @@ def _restore_learned(key: str, learned, max_width=None) -> None:
         _learn_width(key, max_width)
 
 
+def _forget_point_facts(key: str) -> None:
+    """The controller has been reprogrammed: which of its points have a
+    priority array, and their Active/Inactive texts, must be read again."""
+    for facts in (PRIORITY_ARRAY_PRESENT, BINARY_TEXT):
+        for item in [k for k in list(facts) if k[0] == key]:
+            facts.pop(item, None)
+
+
 def _device_cache_path(key: str) -> str:
     import hashlib
     digest = hashlib.sha1(key.encode("utf-8")).hexdigest()[:16]
     return os.path.join(_data_dir(), "devices", digest + ".json")
+
+
+def _good_rows(objects) -> bool:
+    """Is this the point list bacpro saves (and not empty)?"""
+    return (isinstance(objects, list) and bool(objects)
+            and all(isinstance(o, dict) and isinstance(o.get("type"), int)
+                    and isinstance(o.get("instance"), int)
+                    and isinstance(o.get("name"), str) for o in objects))
 
 
 def _load_device_cache(key: str, address, inst: int):
@@ -2790,6 +2859,9 @@ def _load_device_cache(key: str, address, inst: int):
             blob = json.load(fh)
     except (OSError, ValueError):
         return None
+    if not isinstance(blob, dict) or not _good_rows(blob.get("objects")) \
+            or not isinstance(blob.get("saved_at"), (int, float)):
+        return None                     # damaged: walk the controller instead
     if blob.get("instance") != inst:
         return None
     ttl = settings.cache_seconds()
@@ -2799,9 +2871,7 @@ def _load_device_cache(key: str, address, inst: int):
         return None
     if blob.get("enabled") != sorted(settings.enabled_types()):
         return None
-    objects = blob.get("objects")
-    if not isinstance(objects, list) or not objects:
-        return None
+    objects = blob["objects"]
     # One cheap read tells us whether the point set is unchanged.  If the
     # controller was reprogrammed one of them moves, and we re-walk instead of
     # showing a stale object list.  A list saved before the revision was kept,
@@ -2810,10 +2880,12 @@ def _load_device_cache(key: str, address, inst: int):
         count, revision = _list_stamp(address, inst)
     except Exception:  # noqa: BLE001
         return None
-    if count is None or count != blob.get("count"):
+    if count is None:
         return None
-    if None not in (revision, blob.get("database_revision")) \
-            and revision != blob["database_revision"]:
+    if count != blob.get("count") or (
+            None not in (revision, blob.get("database_revision"))
+            and revision != blob["database_revision"]):
+        _forget_point_facts(key)
         return None
     _restore_learned(key, blob.get("learned"), blob.get("max_width"))
     for o in objects:
@@ -3114,6 +3186,7 @@ def load_device(address, inst: int, refresh: bool = False,
         if None not in (count, revision) and \
                 (count, revision) != (meta.get("reported_count"), meta["database_revision"]):
             meta["list_state"] = "unchecked"
+            _forget_point_facts(key)
 
     # A walk now returns metadata *and* live values, so a load that just
     # completed does not need a second full sweep.  Only a later poll does.
@@ -3313,7 +3386,7 @@ def _row_from_iam(iam: dict, transport: str) -> dict:
 def _recount(job: dict) -> None:
     counts = {"discovered": 0, "identified": 0, "unreadable": 0, "refused": 0,
               "conflict": 0, "silent": 0, "probing": 0}
-    for row in job["rows"].values():
+    for row in list(job["rows"].values()):
         status = row.get("status") or "probing"
         counts[status] = counts.get(status, 0) + 1
         if status != "silent":
@@ -3385,8 +3458,7 @@ def _presence(job: dict, params: dict) -> None:
                      if instance_in_ranges(iam.get("device_instance"), ranges)]
     else:
         iface = params["iface"]
-        if iface:
-            ip_client.set_local_ip(iface)
+        ip_client.use_adapter(iface)
         # Unicast Who-Is to every known address first: it re-verifies the
         # instance <-> address binding without disturbing the broadcast domain,
         # and it is the cheap half of an incremental scan.  The broadcast pass
@@ -3683,6 +3755,18 @@ def parse_networks(raw) -> list:
     return nets
 
 
+def _iface_param(raw, saved) -> str:
+    """The adapter address to scan from; "" is every adapter.
+
+    "all" is the operator's choice of every adapter.  Nothing given means the
+    saved "Preferred adapter".
+    """
+    raw = str(raw or "").strip()
+    if raw.lower() == "all":
+        return ""
+    return raw or (saved.get("adapt_iface") or "").strip()
+
+
 def _scan_params(source) -> dict:
     raw_ranges = (source.get("instances") or "").strip()
     ranges = parse_instance_ranges(raw_ranges)
@@ -3718,7 +3802,6 @@ def _scan_params(source) -> dict:
             timeout = float(saved.get("disc_timeout") or 3.0)
     timeout = min(max(timeout, 1.0), 15.0)
 
-    raw_iface = (source.get("iface") or "").strip()
     raw_broadcasts = (source.get("broadcasts") or "").strip()
     raw_networks = (source.get("networks") or "").strip()
     broadcasts = [addr.strip() for addr in
@@ -3733,7 +3816,7 @@ def _scan_params(source) -> dict:
         "ranges": ranges,
         "targets": targets,
         "by_ip": scan_by_ip(raw_targets, targets),
-        "iface": raw_iface or (saved.get("adapt_iface") or "").strip(),
+        "iface": _iface_param(source.get("iface"), saved),
         "broadcasts": broadcasts,
         "networks": parse_networks(raw_networks),
         "global": _flag("global", "disc_global"),
@@ -3937,12 +4020,12 @@ def api_simulator_start():
         # shows the same architecture view a real site with ARCNET / MS-TP
         # downstream devices produces.
         body = request.get_json(silent=True) or {}
-        net = body.get("router_net")
+        net = _int_field(body, "router_net", 0, 0, 0xFFFE)
         if net:
-            simulator.router_net = int(net)
+            simulator.router_net = net
             simulator.devices = dict(simulator.devices)
             from bacnet.simulator import _build_routed_devices
-            simulator.devices.update(_build_routed_devices(int(net)))
+            simulator.devices.update(_build_routed_devices(net))
         simulator.start()
         # Only now does a scan include the simulated building.
         ip_client.demo_target = True
@@ -4034,9 +4117,8 @@ def api_discover():
             return jsonify({"error": problem}), 400
         targets = parse_targets(raw_targets)
         by_ip = scan_by_ip(raw_targets, targets)
-        iface = (request.args.get("iface") or saved.get("adapt_iface") or "").strip()
-        if iface:
-            ip_client.set_local_ip(iface)
+        iface = _iface_param(request.args.get("iface"), saved)
+        ip_client.use_adapter(iface)
         if not by_ip:
             foreign_note = _auto_foreign(saved)
         raw_broadcasts = _arg("broadcasts")
@@ -4266,8 +4348,8 @@ def api_cache_clear():
     """Forget everything learned about devices: memory, disk and batching.
 
     Used after a controller is reprogrammed, and by the Settings view's
-    "Clear device cache" button.  The learned RPM batch widths go too -- they
-    describe the old object list and would only cost a reject to unlearn.
+    "Clear device cache" button.  The learned RPM batch sizes and widths go
+    too: they describe the old controller, and a width never expires.
     """
     body = request.get_json(silent=True) or {}
     what = str(body.get("what") or "all").lower()
@@ -4275,8 +4357,12 @@ def api_cache_clear():
     if what in ("all", "memory"):
         CACHE.clear()
         _forget_no_value_types()
-        RPM_UNSUPPORTED.clear()
-        MERGED_UNSUPPORTED.clear()
+        # What each controller can do.  The priority arrays matter most: a
+        # point that lost its array in the new program would be written as if
+        # it still had one, with no warning that the value stays for good.
+        for facts in (PRIORITY_ARRAY_PRESENT, BINARY_TEXT, RPM_UNSUPPORTED,
+                      MERGED_UNSUPPORTED, RPM_STRIKES, RPM_WORKS):
+            facts.clear()
     if what in ("all", "disk"):
         folder = os.path.join(_data_dir(), "devices")
         try:
@@ -4290,7 +4376,8 @@ def api_cache_clear():
         except OSError:
             pass
     if what in ("all", "learned"):
-        LEARNED_BATCH.clear()
+        for sizes in (LEARNED_BATCH, LEARNED_AT, LEARNED_WIDTH, _GOOD_BATCH, MAX_APDU):
+            sizes.clear()
     audit({"time": time.time(), "action": "cache-clear", "what": what,
            "removed": removed})
     return jsonify({"ok": True, "what": what, "removed": removed,
@@ -4330,6 +4417,14 @@ def api_diagnose():
     return jsonify(report)
 
 
+def _object_fields(body) -> tuple:
+    """(object type, instance, property) of a request, each a whole number a
+    BACnet object identifier can carry.  Raises BadInput (HTTP 400)."""
+    return (_int_field(body, "object_type", None, 0, enc.MAX_OBJECT_TYPE),
+            _int_field(body, "instance", None, 0, enc.MAX_INSTANCE),
+            _int_field(body, "property", PROPERTIES["present-value"], 0, enc.MAX_INSTANCE))
+
+
 def _device_arg(raw):
     """A device instance from a request, or None when it was not given."""
     if raw in (None, ""):
@@ -4349,9 +4444,7 @@ def api_read():
     body = request.get_json(silent=True) or {}
     try:
         address = body.get("address", "")
-        obj_type = int(body["object_type"])
-        instance = int(body["instance"])
-        prop = int(body.get("property", PROPERTIES["present-value"]))
+        obj_type, instance, prop = _object_fields(body)
     except (ValueError, KeyError, TypeError) as exc:
         return jsonify({"error": f"bad request: {exc}"}), 400
     device = _device_arg(body.get("device_instance"))
@@ -4378,10 +4471,12 @@ def api_cov():
     except (ValueError, KeyError, TypeError) as exc:
         return jsonify({"error": f"bad request: {exc}"}), 400
     key = f"{kind}:{addr}/{inst}"
-    if not settings.get("poll_cov", False) or kind != "ip" or key not in CACHE:
+    # Looked up once: "Clear device cache" may empty CACHE at any moment.
+    cached = CACHE.get(key)
+    if not settings.get("poll_cov", False) or kind != "ip" or cached is None:
         return jsonify({"state": "off", "detail": "", "seq": 0, "rows": []})
     # Only points of the open list, and only ones that have a value.
-    known = {(o["type"], o["instance"]) for o in CACHE[key]["objects"]
+    known = {(o["type"], o["instance"]) for o in cached["objects"]
              if o["type"] in VALUE_TYPES}
     COV.watch(key, addr, inst, [p for p in points if p in known])
     state, detail = COV.state(key)
@@ -4406,8 +4501,8 @@ def api_point_check():
     body = request.get_json(silent=True) or {}
     try:
         address = body["address"]
-        obj_type, instance = int(body["object_type"]), int(body["instance"])
-        inst = int(body["device_instance"])
+        obj_type, instance, _prop = _object_fields(body)
+        inst = _int_field(body, "device_instance", None, 0, MAX_DEVICE_INSTANCE)
         resolve_address(address)
     except (ValueError, KeyError, TypeError) as exc:
         return jsonify({"error": f"bad request: {exc}"}), 400
@@ -4421,8 +4516,7 @@ def api_point_check():
 def api_priority():
     try:
         address = request.args.get("address", "")
-        obj_type = int(request.args["object_type"])
-        instance = int(request.args["instance"])
+        obj_type, instance, _prop = _object_fields(request.args)
     except (ValueError, KeyError, TypeError) as exc:
         return jsonify({"error": f"bad request: {exc}"}), 400
     device = _device_arg(request.args.get("device"))
@@ -4626,26 +4720,25 @@ def api_write():
     body = request.get_json(silent=True) or {}
     try:
         address = body.get("address", "")
-        obj_type = int(body["object_type"])
-        instance = int(body["instance"])
-        prop = int(body.get("property", PROPERTIES["present-value"]))
+        # Whole numbers in range or nothing: int() turned instance 1.9 into 1
+        # and priority 8.7 into 8, and the write went to another point or slot.
+        obj_type, instance, prop = _object_fields(body)
         priority = body.get("priority")
-        priority = int(priority) if priority not in (None, "", "auto") else None
+        priority = (_int_field(body, "priority", None, 1, 16)
+                    if priority not in (None, "", "auto") else None)
         relinquish = bool(body.get("relinquish"))
         relinquish_all = bool(body.get("relinquish_all")) or (
             relinquish and body.get("relinquish_all") is None)
         value = None if relinquish else body.get("value")
         point_name = body.get("point_name", "")
         device_name = body.get("device_name", "")
-        device_instance = int(body.get("device_instance") or 0)
+        device_instance = _int_field(body, "device_instance", 0, 0, enc.MAX_INSTANCE)
     except (ValueError, KeyError, TypeError) as exc:
         return jsonify({"error": f"bad request: {exc}"}), 400
     # Behind a BACnet router every controller shares the router's address: a
     # write that does not name its device goes to whichever one answered last.
     device = _device_arg(body.get("device_instance"))
 
-    if priority is not None and not 1 <= priority <= 16:
-        return jsonify({"error": "priority must be 1-16"}), 400
     if priority == RESERVED_PRIORITY:
         return jsonify({"error": "Priority 6 is reserved for the device's own "
                                  "minimum on/off timing and is never written "
@@ -4803,7 +4896,11 @@ def api_write():
     # Remember that this point was touched by hand, so the table can badge it,
     # and which priorities bacpro holds, so a relinquish releases exactly
     # those and nothing that belongs to another system.
-    if relinquish:
+    if prop != PROPERTIES["present-value"]:
+        # Not a command: the priority array belongs to Present_Value.  Noting
+        # a slot here made "relinquish all" release one bacpro never wrote.
+        pass
+    elif relinquish:
         left = owned - set(entry.get("priorities_cleared") or [])
         if left:
             WRITTEN[wkey] = dict(held, priorities=sorted(left), priority=min(left))
@@ -4916,6 +5013,8 @@ def _int_field(body, key, default, low, high, what=None):
         raw = default
     if isinstance(raw, bool):
         raise BadInput(f"{what or key} must be a number")
+    if isinstance(raw, float) and raw.is_integer():
+        raw = int(raw)                  # 8.0 is 8; 8.7 is refused, never cut to 8
     try:
         value = int(str(raw).strip(), 10) if not isinstance(raw, int) else raw
     except (TypeError, ValueError):
@@ -5292,6 +5391,9 @@ def shutdown() -> None:
     not answer, or on an MS/TP request that holds the line.
     """
     log = logging.getLogger("bacpro")
+    # Saves are at most one every few seconds: write what the last one skipped
+    # (a recheck just after a scan) before anything below can take its time.
+    inv.flush()
     try:
         COV.stop()
     except Exception as exc:  # noqa: BLE001

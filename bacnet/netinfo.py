@@ -34,12 +34,14 @@ def _prefix_from_mask(mask: str) -> Optional[int]:
 def _from_psutil() -> list[dict]:
     adapters: list[dict] = []
     stats = psutil.net_if_stats() if psutil else {}
-    for name, addrs in (psutil.net_if_addrs() if psutil else {}).items():
-        ip = mask = None
-        for addr in addrs:
-            if addr.family == socket.AF_INET:
-                ip, mask = addr.address, addr.netmask
-                break
+    # One entry per IPv4 address, not per adapter: a second address on the same
+    # NIC (the usual way to reach a controller's factory subnet from a laptop)
+    # is a second subnet, with its own directed broadcast.  Only the first used
+    # to be listed, so a scan never went to the other.
+    pairs = [(name, addr.address, addr.netmask)
+             for name, addrs in (psutil.net_if_addrs() if psutil else {}).items()
+             for addr in addrs if addr.family == socket.AF_INET]
+    for name, ip, mask in pairs:
         if not ip or not mask:
             continue
         prefix = _prefix_from_mask(mask)
